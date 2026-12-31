@@ -194,6 +194,17 @@ fn r2_regression_source() -> String {
         "const r7def = [1]; Object.defineProperty(r7def, '0', { value: 2, writable: false });\n" +
         "const r7dd = Object.getOwnPropertyDescriptor(r7def, '0');\n" +
         "check(r7dd.value === 2 && r7dd.writable === false, 'R7 array explicit defineProperty descriptor');\n" +
+        // P1 (R8): holes in array methods, prototype lookup, sealed delete, and explicit shape descriptors.
+        "const r8h = []; r8h.length = 2;\n" +
+        "let r8seen = 0; r8h.forEach(() => { r8seen += 1; });\n" +
+        "check(r8seen === 0 && r8h.at(0) === undefined && r8h.includes(undefined) === true && r8h.indexOf(undefined) === -1 && r8h.flat().length === 0, 'R8 array method hole semantics');\n" +
+        "check(r8h.pop() === undefined && r8h.length === 1, 'R8 pop translates hole to undefined');\n" +
+        "Object.setPrototypeOf(r8h, { 0: 'inherited' });\n" +
+        "check(r8h[0] === 'inherited', 'R8 hole falls through to prototype');\n" +
+        "Object.seal(r8h); check(delete r8h[0] === true, 'R8 delete absent hole on sealed array succeeds');\n" +
+        "check(r7def[0] === 2, 'R8 get_elem honors explicit shape descriptor');\n" +
+        "let r8ro = false; try { r7def[0] = 9; } catch (e) { r8ro = e instanceof TypeError; }\n" +
+        "check(r8ro && r7def[0] === 2, 'R8 set_elem honors explicit non-writable shape descriptor');\n" +
         // P1 (R3): top-level lexical `let` stays mutable and separate from shadowed configurable read-only global property.
         "Object.defineProperty(globalThis, 'r3lex', { value: 0, writable: false, configurable: true });\n" +
         "let r3lex = 1;\n" +
