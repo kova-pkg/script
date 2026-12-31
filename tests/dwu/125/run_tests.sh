@@ -54,12 +54,12 @@ cp -R "$root/src/vm/shared_memory" "$work/src/vm/"
 cp -R "$root/src/builtins/atomics" "$work/src/builtins/"
 cp "$here"/*.kova "$work/tests/"
 
-cat > "$work/keel.mod" <<'EOF'
-{
+cat > "$work/mod.kova" <<'EOF'
+pub const mod_info = Mod {
     name: "dwu_atomics",
     version: "0.1.0",
-    keel: "0.2.0",
-    paths: ["src", "tests", "keel.mod"],
+    kova: "0.4.5",
+    paths: ["src", "tests", "mod.kova"],
     capabilities: [],
 }
 EOF

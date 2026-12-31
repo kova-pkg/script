@@ -53,7 +53,6 @@ pub const mod_info = Mod {
     capabilities: [],
 }
 EOF
-while IFS= read -r -d '' s; do cp "$s" "${s%.kova}.kova"; done < <(find "$project" -type f -name '*.kova' ! -name 'mod.kova' -print0)
 
 cd "$root"
 before="$(git status --porcelain --untracked-files=all -- src/builtins/temporal tests/dwu/116)"
@@ -67,7 +66,7 @@ echo "==> Checking formatting"
     tests/dwu/116/zoned_arithmetic_test.kova
 
 cd "$project"
-test_files=(tests/temporal_test.kova tests/zoned_arithmetic_test.keel)
+test_files=(tests/temporal_test.kova tests/zoned_arithmetic_test.kova)
 for file in "${test_files[@]}"; do
     echo "==> Checking $file"
     "$compiler" check "$file"

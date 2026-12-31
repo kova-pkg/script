@@ -80,22 +80,12 @@ for source in "$here"/*.kova; do
   copy_keel "$source" "$work/tests/$(basename "${source%.kova}").kova"
 done
 
-cat > "$work/keel.mod" <<'EOF'
-{
+cat > "$work/mod.kova" <<'EOF'
+pub const mod_info = Mod {
     name: "dwu_verifier",
     version: "0.1.0",
-    keel: "0.2.0",
-    paths: ["src", "tests", "keel.mod"],
-    capabilities: [],
-}
-EOF
-
-cat > "$work/kova.mod" <<'EOF'
-{
-    name: "dwu_verifier",
-    version: "0.1.0",
-    kova: "0.2.0",
-    paths: ["src", "tests", "kova.mod"],
+    kova: "0.4.5",
+    paths: ["src", "tests", "mod.kova"],
     capabilities: [],
 }
 EOF

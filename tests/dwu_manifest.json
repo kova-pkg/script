@@ -1,0 +1,208 @@
+{
+  "schema": "kova.script.dwu_manifest.v2",
+  "baseCommit": "5572736",
+  "targetCompiler": "kova 0.5.2 (stage1 self-hosted, KOVA_SOURCE_ROOT=/private/tmp/wt-kova-052/052-preview)",
+  "notes": "Executes every DWU wrapper directly (preserving fmt, skip-rejection, and --sanitize=mem contracts). Only failures with exit code 1 or 2 matching expectedDiagnosticRegex are classified as blocked_kova_052_port; timeouts, crashes, missing files, traps, and unexpected diagnostics are hard FAIL.",
+  "suites": [
+    {
+      "id": "test262_runner_unit",
+      "kind": "node",
+      "command": ["node", "--test", "scripts/test262_runner.test.mjs"],
+      "expectedStatus": "pass",
+      "sourceScope": "scripts/test262_runner.mjs"
+    },
+    {
+      "id": "m0b_guards_unit",
+      "kind": "node",
+      "command": ["node", "--test", "scripts/m0b_guards.test.mjs"],
+      "expectedStatus": "pass",
+      "sourceScope": "scripts/run_dwu_suite.mjs, scripts/test262_runner.mjs, benchmarks/bench_m0.mjs"
+    },
+    {
+      "id": "dwu_017_test262_corpus",
+      "kind": "node",
+      "command": ["node", "--test", "tests/dwu/017/digest_filter.test.mjs", "tests/dwu/017/frontmatter.test.mjs", "tests/dwu/017/manifest.test.mjs"],
+      "expectedStatus": "pass",
+      "sourceScope": "tools/test262_corpus/**"
+    },
+    {
+      "id": "dwu_019_sourcemap_positions",
+      "kind": "node",
+      "command": ["bash", "tests/dwu/019/run-tests.sh"],
+      "expectedStatus": "pass",
+      "sourceScope": "src/sourcemap/positions/**"
+    },
+    {
+      "id": "v2_159_lua_frontend",
+      "kind": "node",
+      "command": ["node", "--test", "tests/v2/159/api.test.mjs", "tests/v2/159/corpus.test.mjs", "tests/v2/159/lexer.test.mjs", "tests/v2/159/parser.test.mjs", "tests/v2/159/resolver.test.mjs"],
+      "expectedStatus": "pass",
+      "sourceScope": "frontends/**"
+    },
+    {
+      "id": "v4_175_eval_model",
+      "kind": "node",
+      "command": ["bash", "tests/v4/175/run_tests.sh"],
+      "expectedStatus": "pass",
+      "sourceScope": "tests/v4/175/**"
+    },
+    {
+      "id": "dwu_034_test262_runner_gate",
+      "kind": "wrapper",
+      "command": ["bash", "tests/dwu/034/run_tests.sh"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0925_internal_import",
+      "expectedDiagnosticRegex": "\\[E0925\\] cannot import internal module `std\\.internal\\.rt`",
+      "reason": "x/script/atom.kova:6:1 imports std.internal.rt (being ported by Script-M0A); smoke-manifest.json also retains pre-4ad7dde harness digest"
+    },
+    {
+      "id": "dwu_018_wire_format",
+      "kind": "wrapper",
+      "command": ["bash", "tests/dwu/018/run.sh"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0201_unresolved_ByteBuffer",
+      "expectedDiagnosticRegex": "error\\[E0201\\]: unresolved type `ByteBuffer`",
+      "reason": "src/bytecode/wire_format/codec.kova:21:12 unresolved type ByteBuffer under Kova 0.5.2"
+    },
+    {
+      "id": "dwu_060_float16",
+      "kind": "wrapper",
+      "command": ["bash", "tests/dwu/060/run_tests.sh"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0925_internal_import",
+      "expectedDiagnosticRegex": "\\[E0925\\] cannot import internal module `std\\.internal\\.rt`",
+      "reason": "tests/dwu/060/binary16_test.kova:5:1 imports std.internal.rt under Kova 0.5.2"
+    },
+    {
+      "id": "dwu_090_property_escape",
+      "kind": "wrapper",
+      "command": ["bash", "tests/dwu/090/run_tests.sh"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "kova_052_fmt_drift",
+      "expectedDiagnosticRegex": "^==> Checking formatting\\r?\\n/[^\\r\\n]+/src/regexp/property_escape/case_fold_data\\.kova\\s*$",
+      "reason": "src/regexp/property_escape/case_fold_data.kova fails Kova 0.5.2 fmt --check (and property_escape.kova imports std.internal.rt)"
+    },
+    {
+      "id": "dwu_091_v_sets",
+      "kind": "wrapper",
+      "command": ["bash", "tests/dwu/091/run_tests.sh"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "kova_052_fmt_drift",
+      "expectedDiagnosticRegex": "^==> Checking formatting\\r?\\n/[^\\r\\n]+/src/regexp/v_sets/casefold\\.kova\\s*$",
+      "reason": "src/regexp/v_sets/casefold.kova fails Kova 0.5.2 fmt --check (and imports std.internal.rt)"
+    },
+    {
+      "id": "dwu_092_text_codec",
+      "kind": "wrapper",
+      "command": ["bash", "tests/dwu/092/run_tests.sh"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0925_internal_import",
+      "expectedDiagnosticRegex": "\\[E0925\\] cannot import internal module `std\\.internal\\.rt`",
+      "reason": "tests/dwu/092/text_codec_test.kova:6:1 imports std.internal.rt under Kova 0.5.2"
+    },
+    {
+      "id": "dwu_093_url",
+      "kind": "wrapper",
+      "command": ["bash", "tests/dwu/093/run_tests.sh"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "kova_052_fmt_drift",
+      "expectedDiagnosticRegex": "^==> Checking formatting\\r?\\n/[^\\r\\n]+/src/builtins/url/unicode_normalization_data\\.kova\\s*$",
+      "reason": "src/builtins/url/unicode_normalization_data.kova fails Kova 0.5.2 fmt --check (and url_encoding.kova imports std.internal.rt)"
+    },
+    {
+      "id": "dwu_094_date",
+      "kind": "wrapper",
+      "command": ["bash", "tests/dwu/094/run_tests.sh"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0200_unresolved_floor",
+      "expectedDiagnosticRegex": "error\\[E0200\\]: unresolved identifier `floor`",
+      "reason": "src/builtins/date/arithmetic.kova:39:21 unresolved identifier floor under Kova 0.5.2"
+    },
+    {
+      "id": "dwu_113_grammar_gate",
+      "kind": "wrapper",
+      "command": ["bash", "tests/dwu/113/run_tests.sh"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "kova_052_fmt_drift",
+      "expectedDiagnosticRegex": "^==> Checking formatting\\r?\\n/[^\\r\\n]+/src/regexp/grammar_gate/legacy_case\\.kova\\s*$",
+      "reason": "Wrapper enforces skip-rejection & --sanitize=mem; blocked at fmt --check on src/regexp/grammar_gate/legacy_case.kova (and v_sets imports std.internal.rt)"
+    },
+    {
+      "id": "dwu_114_shared_memory",
+      "kind": "wrapper",
+      "command": ["bash", "tests/dwu/114/run_tests.sh"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "kova_052_fmt_drift",
+      "expectedDiagnosticRegex": "^==> Checking shared-memory formatting\\r?\\n/[^\\r\\n]+/tests/shared_memory_test\\.kova\\s*$",
+      "reason": "tests/shared_memory_test.kova fails Kova 0.5.2 fmt --check (and SharedMemoryErrorKind requires PartialEq.eq)"
+    },
+    {
+      "id": "dwu_115_weak_liveness",
+      "kind": "wrapper",
+      "command": ["bash", "tests/dwu/115/run_tests.sh"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0201_no_destroy",
+      "expectedDiagnosticRegex": "error\\[E0201\\]: no method `destroy` found for type `vm\\.weak_liveness\\.WeakLiveness`",
+      "reason": "tests/dwu/115/weak_liveness_test.kova:24:11 WeakLiveness has no method destroy under Kova 0.5.2"
+    },
+    {
+      "id": "dwu_116_temporal",
+      "kind": "wrapper",
+      "command": ["bash", "tests/dwu/116/run_tests.sh"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0925_internal_import",
+      "expectedDiagnosticRegex": "\\[E0925\\] cannot import internal module `std\\.internal\\.rt`",
+      "reason": "src/builtins/temporal/date_math.kova:6:1 imports std.internal.rt under Kova 0.5.2"
+    },
+    {
+      "id": "dwu_117_structured_clone",
+      "kind": "wrapper",
+      "command": ["bash", "tests/dwu/117/run_tests.sh"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "kova_052_fmt_drift",
+      "expectedDiagnosticRegex": "^==> Checking formatting\\r?\\n/[^\\r\\n]+/src/builtins/structured_clone/structured_clone\\.kova\\s*$",
+      "reason": "src/builtins/structured_clone/structured_clone.kova fails Kova 0.5.2 fmt --check (and Vec[i64].destroy removed)"
+    },
+    {
+      "id": "dwu_118_verifier",
+      "kind": "wrapper",
+      "command": ["bash", "tests/dwu/118/run_tests.sh"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0201_unresolved_ByteBuffer",
+      "expectedDiagnosticRegex": "error\\[E0201\\]: unresolved type `ByteBuffer`",
+      "reason": "src/bytecode/verifier/verifier.kova:2658:19 unresolved type ByteBuffer under Kova 0.5.2"
+    },
+    {
+      "id": "dwu_125_atomics",
+      "kind": "wrapper",
+      "command": ["bash", "tests/dwu/125/run_tests.sh"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "kova_052_fmt_drift",
+      "expectedDiagnosticRegex": "^==> Checking Atomics formatting\\r?\\n/[^\\r\\n]+/tests/wait_async_test\\.kova\\s*$",
+      "reason": "Wrapper enforces skip-rejection & --sanitize=mem; blocked at fmt --check on tests/wait_async_test.kova (and wait_async.kova imports std.internal.rt)"
+    },
+    {
+      "id": "dwu_126_weak_refs",
+      "kind": "wrapper",
+      "command": ["bash", "tests/dwu/126/run_tests.sh"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0203_mut_receiver",
+      "expectedDiagnosticRegex": "error\\[E0203\\]: method `push` requires a mutable receiver",
+      "reason": "src/builtins/weak_refs/finalization_registry.kova:65:9 push requires mut receiver under Kova 0.5.2"
+    },
+    {
+      "id": "fuel_sandbox",
+      "kind": "kova_test",
+      "files": [
+        "tests/fuel/budget.kova",
+        "tests/fuel/frame.kova",
+        "tests/fuel/interrupt.kova"
+      ],
+      "requireSanitizeMem": true,
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0925_internal_import",
+      "expectedDiagnosticRegex": "\\[E0925\\] cannot import internal module `std\\.internal\\.rt`",
+      "reason": "x/script/diagnostic.kova:8:1 imports std.internal.rt (being ported by Script-M0A)"
+    }
+  ]
+}

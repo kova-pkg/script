@@ -53,12 +53,12 @@ mkdir -p "$work/src/vm/shared_memory" "$work/tests"
 cp "$root"/src/vm/shared_memory/*.kova "$work/src/vm/shared_memory/"
 cp "$here/shared_memory_test.kova" "$work/tests/"
 
-cat > "$work/keel.mod" <<'EOF'
-{
+cat > "$work/mod.kova" <<'EOF'
+pub const mod_info = Mod {
     name: "dwu_shared_memory",
     version: "0.1.0",
-    keel: "0.2.0",
-    paths: ["src", "tests", "keel.mod"],
+    kova: "0.4.5",
+    paths: ["src", "tests", "mod.kova"],
     capabilities: [],
 }
 EOF

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -18,7 +19,7 @@ function usage() {
   console.log(`usage: node scripts/test262_runner.mjs [options]
 
 Options:
-  --cases-dir <dir>          Curated test root (default: tests/test262/cases)
+  --cases-dir <dir>          Curated test root (repeatable; default: tests/test262/cases)
   --test262-dir <dir>        Upstream tc39/test262 checkout or test directory
   --filter <substring>       Run cases whose relative path contains the text
   --concurrency <n>          Parallel workers (default: min(8, CPU count))
@@ -26,6 +27,8 @@ Options:
   --markdown-out <path>      Write the ES2023-ES2026 compatibility matrix
   --strict                   Fail on any non-gap failure or unexpected gap pass
   --require-pass-rate <pct>  Fail when the observed pass rate is below pct
+  --min-pass <n>             Fail when passed case count is below n (coverage-drop guard)
+  --manifest <path>          Fail if pinned manifest count drops or any case is missing
   --keep-bin                 Keep the temporary evaluator binary
   --timeout-ms <n>           Per-case timeout (default: 30000)
   --help                     Show this help`);
@@ -33,7 +36,7 @@ Options:
 
 function parseArgs(argv) {
   const options = {
-    casesDir: null,
+    casesDirs: [],
     test262Dir: null,
     filter: "",
     concurrency: Math.max(1, Math.min(8, os.cpus().length || 1)),
@@ -41,6 +44,8 @@ function parseArgs(argv) {
     markdownOut: null,
     strict: false,
     requirePassRate: null,
+    minPass: null,
+    manifest: null,
     keepBin: false,
     timeoutMs: 30000,
   };
@@ -59,7 +64,7 @@ function parseArgs(argv) {
       usage();
       process.exit(0);
     } else if (flag === "--cases-dir") {
-      options.casesDir = path.resolve(ROOT_DIR, nextValue());
+      options.casesDirs.push(path.resolve(ROOT_DIR, nextValue()));
     } else if (flag === "--test262-dir") {
       options.test262Dir = path.resolve(ROOT_DIR, nextValue());
     } else if (flag === "--filter") {
@@ -80,6 +85,14 @@ function parseArgs(argv) {
         throw new Error("--require-pass-rate must be between 0 and 100");
       }
       options.requirePassRate = value;
+    } else if (flag === "--min-pass") {
+      const value = Number(nextValue());
+      if (!Number.isInteger(value) || value < 0) {
+        throw new Error("--min-pass must be a non-negative integer");
+      }
+      options.minPass = value;
+    } else if (flag === "--manifest") {
+      options.manifest = path.resolve(ROOT_DIR, nextValue());
     } else if (flag === "--keep-bin") {
       options.keepBin = true;
     } else if (flag === "--timeout-ms") {
@@ -781,6 +794,67 @@ function makeJson({ results, editionSummaries, featureSummaries, totals, command
   };
 }
 
+function canonicalizeCaseSources(caseSources) {
+  const seenRoots = new Set();
+  for (const src of caseSources) {
+    const realRoot = fs.realpathSync(src.casesDir);
+    if (seenRoots.has(realRoot)) {
+      throw new Error(`duplicate --cases-dir root: ${src.casesDir} (canonical: ${realRoot})`);
+    }
+    seenRoots.add(realRoot);
+  }
+  return caseSources;
+}
+
+function loadAndDedupeCases(caseSources, filter) {
+  canonicalizeCaseSources(caseSources);
+  const cases = [];
+  const seenIds = new Set();
+  for (const src of caseSources) {
+    const loaded = loadCases(src.casesDir, src.harnessDir, filter);
+    for (const testCase of loaded) {
+      const normalizedId = testCase.relativePath.split(path.sep).join("/");
+      if (seenIds.has(normalizedId)) {
+        throw new Error(`duplicate Test262 case identity across roots: ${normalizedId}`);
+      }
+      seenIds.add(normalizedId);
+      cases.push({ ...testCase, relativePath: normalizedId });
+    }
+  }
+  return cases;
+}
+
+function verifyManifestPins(cases, manifest, { filter = "" } = {}) {
+  const errors = [];
+  const observedMap = new Map(cases.map((tc) => [tc.relativePath, tc]));
+
+  if (Array.isArray(manifest.cases) && !filter) {
+    const missing = manifest.cases.filter((entry) => !observedMap.has(entry));
+    if (missing.length > 0) {
+      errors.push(`manifest coverage drop — ${missing.length} pinned case(s) missing: ${missing.slice(0, 10).join(", ")}`);
+    }
+  }
+  if (Number.isInteger(manifest.minStandaloneCases) && !filter && observedMap.size < manifest.minStandaloneCases) {
+    errors.push(`manifest coverage drop — observed ${observedMap.size} distinct standalone case(s), expected >= ${manifest.minStandaloneCases}`);
+  }
+  if (manifest.sha256 && typeof manifest.sha256 === "object") {
+    for (const testCase of cases) {
+      const expected = manifest.sha256[testCase.relativePath];
+      if (typeof expected !== "string" || !/^[0-9a-f]{64}$/i.test(expected)) {
+        errors.push(`manifest sha256 missing or invalid for case: ${testCase.relativePath}`);
+        continue;
+      }
+      const actual = crypto.createHash("sha256").update(fs.readFileSync(testCase.absolutePath)).digest("hex");
+      if (actual !== expected.toLowerCase()) {
+        errors.push(`manifest sha256 mismatch for ${testCase.relativePath}: expected ${expected}, actual ${actual}`);
+      }
+    }
+  } else {
+    errors.push("manifest is missing required 'sha256' object");
+  }
+  return errors;
+}
+
 async function main() {
   let options;
   try {
@@ -792,32 +866,62 @@ async function main() {
     return;
   }
 
-  let caseSource;
+  let caseSources;
   if (options.test262Dir) {
-    caseSource = resolveExternalTest262(options.test262Dir);
+    caseSources = [resolveExternalTest262(options.test262Dir)];
   } else {
-    caseSource = {
-      casesDir: options.casesDir || DEFAULT_CASES_DIR,
-      harnessDir: DEFAULT_HARNESS_DIR,
-    };
+    const dirs = options.casesDirs.length > 0 ? options.casesDirs : [DEFAULT_CASES_DIR];
+    caseSources = dirs.map((casesDir) => ({ casesDir, harnessDir: DEFAULT_HARNESS_DIR }));
   }
 
-  if (!fs.existsSync(caseSource.casesDir)) {
-    console.error(`error: cases directory not found: ${caseSource.casesDir}`);
-    process.exitCode = 2;
-    return;
-  }
-  if (!fs.existsSync(caseSource.harnessDir)) {
-    console.error(`error: harness directory not found: ${caseSource.harnessDir}`);
-    process.exitCode = 2;
-    return;
+  for (const src of caseSources) {
+    if (!fs.existsSync(src.casesDir)) {
+      console.error(`error: cases directory not found: ${src.casesDir}`);
+      process.exitCode = 2;
+      return;
+    }
+    if (!fs.existsSync(src.harnessDir)) {
+      console.error(`error: harness directory not found: ${src.harnessDir}`);
+      process.exitCode = 2;
+      return;
+    }
   }
 
-  const cases = loadCases(caseSource.casesDir, caseSource.harnessDir, options.filter);
+  let cases;
+  try {
+    cases = loadAndDedupeCases(caseSources, options.filter);
+  } catch (error) {
+    console.error(`error: ${error.message}`);
+    process.exitCode = 1;
+    return;
+  }
   if (cases.length === 0) {
     console.error("error: no Test262 cases matched");
     process.exitCode = 2;
     return;
+  }
+
+  if (options.manifest) {
+    if (!fs.existsSync(options.manifest)) {
+      console.error(`error: manifest file not found: ${options.manifest}`);
+      process.exitCode = 2;
+      return;
+    }
+    const manifest = JSON.parse(fs.readFileSync(options.manifest, "utf8"));
+    const manifestErrors = verifyManifestPins(cases, manifest, { filter: options.filter });
+    if (manifestErrors.length > 0) {
+      for (const err of manifestErrors.slice(0, 20)) {
+        console.error(`error: ${err}`);
+      }
+      if (manifestErrors.length > 20) {
+        console.error(`error: ... and ${manifestErrors.length - 20} more manifest error(s)`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+    if (options.minPass === null && Number.isInteger(manifest.minPass) && !options.filter) {
+      options.minPass = manifest.minPass;
+    }
   }
 
   let build;
@@ -848,7 +952,7 @@ async function main() {
     console.log(`evaluator binary: ${build.binary}`);
   }
 
-  console.log(`Running ${cases.length} case(s) from ${caseSource.casesDir}`);
+  console.log(`Running ${cases.length} case(s) from ${caseSources.map((s) => s.casesDir).join(", ")}`);
   console.log(`Using ${options.concurrency} worker(s), timeout ${options.timeoutMs}ms`);
   const started = process.hrtime.bigint();
   const results = await mapLimit(
@@ -912,6 +1016,15 @@ async function main() {
       process.exitCode = 1;
     }
   }
+  if (options.minPass !== null) {
+    const passedIds = new Set(
+      results.filter((result) => result.outcome === "pass").map((result) => result.relativePath),
+    );
+    if (passedIds.size < options.minPass) {
+      console.error(`error: observed ${passedIds.size} distinct passing case(s), below required --min-pass ${options.minPass}`);
+      process.exitCode = 1;
+    }
+  }
 }
 
 const IS_MAIN = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
@@ -927,6 +1040,8 @@ export {
   executionPlan,
   executeCase,
   isFixtureEntry,
+  loadAndDedupeCases,
   parseFrontmatter,
+  verifyManifestPins,
   walkJavaScriptFiles,
 };

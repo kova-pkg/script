@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   test:
-    name: Acceptance & Test262 Suite (${{ matrix.os }})
+    name: M0 Suite — DWU, Acceptance & Test262 (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -24,14 +24,23 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Install Kova nightly toolchain
+      # Targets Kova 0.5.2+ nightly channel (aligned with feat/port-kova-052).
+      - name: Install Kova nightly toolchain (0.5.2+)
         id: setup-kova
         uses: kova-pl/setup-kova@2bf334b35569735509fa4dd5aec65193d5d4ee77 # v0.4.5
         with:
           channel: nightly
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Run x.script & x.script.ts acceptance suite
+      - name: Run DWU, acceptance, and Test262 conformance suites
         env:
           KOVA_BIN: ${{ steps.setup-kova.outputs.kova-path }}
-        run: ./scripts/test.sh
+        run: ./scripts/run_m0_suite.sh --report-dir .m0-reports
+
+      - name: Upload M0 verification reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m0-reports-${{ matrix.os }}
+          path: .m0-reports/
+          if-no-files-found: ignore
