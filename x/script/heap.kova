@@ -853,10 +853,21 @@ impl Realm {
         }
         let shape_id = self.objects.as_slice()[obj_id as i64].shape_id
         let flags = self.objects.as_slice()[obj_id as i64].flags
-        if let Some(existing) = self.shapes.find_prop(shape_id, key) {
+        let mut eff_key = key
+        let mut existing_opt = self.shapes.find_prop(shape_id, eff_key)
+        if existing_opt == None && !is_symbol_prop_key(key) && !is_weak_atom_key(key) {
+            if let Some(wiid) = self.lookup_weak_atom(self.atoms.resolve(key)) {
+                let wkey = WEAK_ATOM_BIT | wiid.raw
+                if let Some(wp) = self.shapes.find_prop(shape_id, wkey) {
+                    eff_key = wkey
+                    existing_opt = Some(wp)
+                }
+            }
+        }
+        if let Some(existing) = existing_opt {
             let _ = self.objects.as_mut_slice()[obj_id as i64].slots.set(existing.slot as i64, val)
             if existing.attrs != attrs {
-                let next_shape = self.shapes.fork_update_attrs(shape_id, key, attrs)
+                let next_shape = self.shapes.fork_update_attrs(shape_id, eff_key, attrs)
                 self.objects.as_mut_slice()[obj_id as i64].shape_id = next_shape
             }
             return Ok(void)

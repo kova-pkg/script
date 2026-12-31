@@ -968,6 +968,9 @@ impl RegisterVm {
                 return self.push_closure_window(call.callee, exotic_idx, call.receiver, cont, ARG_SRC_REGS, call.arg_base, call.arg_count, 0, false)
             }
             if is_gen {
+                let saved_nr = self.pin_reg_stack()
+                self.push_native_root(call.callee)
+                defer { self.unpin_reg_stack(saved_nr) }
                 let cl_has_this = self.realm.closures.as_slice()[exotic_idx].has_bound_this
                 let cl_bound_this = self.realm.closures.as_slice()[exotic_idx].bound_this
                 let eff_this = if cl_has_this { cl_bound_this } else { call.receiver }
@@ -1978,6 +1981,9 @@ impl RegisterVm {
             ctor_this_initialized: true,
             derived_this_uv: susp_duv,
         })
+        if susp_duv >= 0 {
+            self.realm.active_derived_upvals.push(susp_duv as u32)
+        }
 
         // Handle resume mode (resumed disposal / throw / return).
         if let Some(work) = dispose_work {
@@ -2173,6 +2179,9 @@ impl RegisterVm {
             ctor_this_initialized: !is_derived,
             derived_this_uv: arrow_this_uv,
         })
+        if arrow_this_uv >= 0 {
+            self.realm.active_derived_upvals.push(arrow_this_uv as u32)
+        }
         return PushResult.Pushed
     }
 
@@ -2276,6 +2285,9 @@ impl RegisterVm {
             ctor_this_initialized: !is_derived,
             derived_this_uv: arrow_this_uv,
         })
+        if arrow_this_uv >= 0 {
+            self.realm.active_derived_upvals.push(arrow_this_uv as u32)
+        }
         return PushResult.Pushed
     }
 

@@ -110,6 +110,16 @@ impl AtomTable {
         let _ = t.intern("reject")
         let _ = t.intern("default")
         let _ = t.intern("raw")
+        // Pre-intern fixed virtual exotic property names so dynamic reads
+        // (`buf['byte' + 'Length']`, etc.) always resolve via no-intern lookup.
+        let _ = t.intern("size")
+        let _ = t.intern("byteLength")
+        let _ = t.intern("maxByteLength")
+        let _ = t.intern("resizable")
+        let _ = t.intern("detached")
+        let _ = t.intern("byteOffset")
+        let _ = t.intern("BYTES_PER_ELEMENT")
+        let _ = t.intern("buffer")
 
         // Seed well-known Symbols 0..7 (index 0 unused).
         t.sym_descriptions.push("")

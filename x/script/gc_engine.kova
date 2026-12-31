@@ -12,7 +12,7 @@ import diagnostic
 import heap
 import m1_execution_types
 import m1_memory_types
-import shape
+import shape.{ShapeProp}
 import value
 
 import std.bytes.{Bytes}
@@ -302,6 +302,39 @@ impl Realm {
     pub fn lookup_weak_atom(self, text: String) -> Option[InternId] {
         let bytes = Bytes.from_str(text) catch { return None }
         return self.weak_atoms.lookup(bytes.as_slice())
+    }
+
+    pub fn lookup_weak_atom_key(self, text: String) -> Option[u32] {
+        if let Some(wiid) = self.lookup_weak_atom(text) {
+            return Some(WEAK_ATOM_BIT | wiid.raw)
+        }
+        return None
+    }
+
+    pub fn resolve_prop_key_name(self, key: u32) -> String {
+        if is_symbol_prop_key(key) {
+            return self.atoms.symbol_desc(key & 0x7fffffff)
+        }
+        if is_weak_atom_key(key) {
+            if let Some(s) = self.weak_atoms.view_bytes(InternId { raw: key & 0x3fffffff }, copy_bytes_to_string) {
+                return s
+            }
+            return ""
+        }
+        return self.atoms.resolve(key)
+    }
+
+    pub fn find_shape_prop_with_weak(self, shape_id: u32, key: u32) -> Option[ShapeProp] {
+        if let Some(p) = self.shapes.find_prop(shape_id, key) {
+            return Some(p)
+        }
+        if !is_symbol_prop_key(key) && !is_weak_atom_key(key) {
+            let name = self.atoms.resolve(key)
+            if let Some(wiid) = self.lookup_weak_atom(name) {
+                return self.shapes.find_prop(shape_id, WEAK_ATOM_BIT | wiid.raw)
+            }
+        }
+        return None
     }
 
     pub fn gc_alloc_obj_slot(mut self) -> Result[u32, ScriptError] {
@@ -611,7 +644,32 @@ impl Realm {
         }
     }
 
-    fn gc_pre_reserve_for_collection(mut self) -> bool {
+    pub fn gc_mark_all_weak_map_entries_conservative(mut self) -> void {
+        let obj_len = self.objects.len()
+        let mut i = 0
+        while i < obj_len {
+            let alive = self.objects.as_slice()[i].alive
+            let kind = self.objects.as_slice()[i].exotic_kind
+            let eidx = self.objects.as_slice()[i].exotic_idx as i64
+            if alive != 0 && kind == EXOTIC_MAP && eidx >= 0 && eidx < self.maps.len() {
+                if self.gc_driver.is_marked(GcRef.new(self.gc_tbl_objects, GcSlotId.new(i as u32))) && self.maps.as_slice()[eidx].is_weak {
+                    let elen = self.maps.as_slice()[eidx].entries.len()
+                    let mut ei = 0
+                    while ei < elen {
+                        let pair = self.maps.as_slice()[eidx].entries.iter_get(ei)
+                        if pair.alive {
+                            self.gc_mark_val(pair.key)
+                            self.gc_mark_val(pair.val)
+                        }
+                        ei += 1
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+
+    fn gc_pre_reserve_for_collection(mut self) -> (bool, bool) {
         // Pre-reserve all exotic side-table free-lists while Idle so sweep never allocates.
         self.free_closures.try_reserve_total(self.closures.len()) catch {}
         self.free_native_fns.try_reserve_total(self.native_fns.len()) catch {}
@@ -627,8 +685,14 @@ impl Realm {
         self.free_raw_jsons.try_reserve_total(self.raw_jsons.len()) catch {}
         let gr_len = self.gc_roots.len() as i64
         self.gc_root_scratch.clear()
+        let mut scratch_ok = true
         if self.gc_root_scratch.capacity() < gr_len {
-            self.gc_root_scratch.try_reserve_total(gr_len) catch {}
+            self.gc_root_scratch.try_reserve_total(gr_len) catch {
+                scratch_ok = false
+            }
+        }
+        if !scratch_ok {
+            return (false, false)
         }
         let mut needed: u32 = 0
         let obj_len = self.objects.len()
@@ -645,10 +709,10 @@ impl Realm {
         let cur_cap = self.gc_driver.ephemeron_capacity()
         if needed > cur_cap {
             if let Err(_) = self.gc_driver.reserve_ephemerons(needed - cur_cap) {
-                return false
+                return (true, false)
             }
         }
-        return true
+        return (true, true)
     }
 
     fn gc_trace_object(mut self, oid: u32) -> void {
@@ -812,6 +876,7 @@ impl Realm {
                         self.gc_mark_val(pair.val)
                     } else if pair.key.is_object() {
                         if self.gc_ephemeron_conservative {
+                            self.gc_mark_val(pair.key)
                             self.gc_mark_val(pair.val)
                         } else {
                             let kref = GcRef.new(self.gc_tbl_objects, GcSlotId.new(pair.key.obj_id()))
@@ -819,13 +884,17 @@ impl Realm {
                                 let vref = GcRef.new(self.gc_tbl_objects, GcSlotId.new(pair.val.obj_id()))
                                 if let Err(_) = self.gc_driver.defer_ephemeron(kref, vref) {
                                     self.gc_ephemeron_conservative = true
+                                    self.gc_mark_val(pair.key)
                                     self.gc_mark_val(pair.val)
+                                    self.gc_mark_all_weak_map_entries_conservative()
                                 }
                             } else if pair.val.tag == TAG_HEAP_STR {
                                 let vref = GcRef.new(self.heap_strings.table_id(), GcSlotId.new(pair.val.heap_str_id()))
                                 if let Err(_) = self.gc_driver.defer_ephemeron(kref, vref) {
                                     self.gc_ephemeron_conservative = true
+                                    self.gc_mark_val(pair.key)
                                     self.gc_mark_val(pair.val)
+                                    self.gc_mark_all_weak_map_entries_conservative()
                                 }
                             }
                         }
@@ -1105,7 +1174,11 @@ impl Realm {
         if self.gc_driver.phase() != GcPhase.Idle {
             return GcStats.empty()
         }
-        let eph_ok = self.gc_pre_reserve_for_collection()
+        let (scratch_ok, eph_ok) = self.gc_pre_reserve_for_collection()
+        if !scratch_ok {
+            // Fail-closed: never run GC with an incomplete root set.
+            return GcStats.empty()
+        }
         self.gc_ephemeron_conservative = !eph_ok
         // Pre-reserve dead-slot buffer in Idle so sweep runs with zero allocations.
         let obj_cap = self.gc_driver.table_capacity(self.gc_tbl_objects) as i64

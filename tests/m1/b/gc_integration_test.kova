@@ -183,12 +183,14 @@ fn test_10k_flat_plateau() -> Result[void, String] {
         "total;\n"
     let _ = rt.eval(loop_src) catch e { return Err("10k plateau batch 1: " + e.format()) }
     let auto_runs_1 = rt.vm.realm.counter(4) - base_gc_runs
+    let _ = collect_garbage(mut rt.vm.realm)
     let mid_bytes = rt.vm.realm.gc_stats_snapshot().retained_bytes as i64
     let mid_objs = rt.vm.realm.gc_live_object_slots() as i64
     let mid_strs = rt.vm.realm.gc_live_string_slots() as i64
 
     let _ = rt.eval(loop_src) catch e { return Err("10k plateau batch 2: " + e.format()) }
     let auto_runs_2 = rt.vm.realm.counter(4) - base_gc_runs
+    let _ = collect_garbage(mut rt.vm.realm)
     let end_stats = rt.vm.realm.gc_stats_snapshot()
     let end_bytes = end_stats.retained_bytes as i64
     let end_objs = rt.vm.realm.gc_live_object_slots() as i64
@@ -198,10 +200,10 @@ fn test_10k_flat_plateau() -> Result[void, String] {
         " mid_bytes=" + fmt_i64(mid_bytes) + " end_bytes=" + fmt_i64(end_bytes) +
         " auto_runs_1=" + fmt_i64(auto_runs_1) + " auto_runs_2=" + fmt_i64(auto_runs_2) +
         " col_allocs=" + fmt_i64(end_stats.collection_alloc_count as i64))
-    assert_true(auto_runs_1 >= 2 && auto_runs_2 > auto_runs_1, "automatic GC triggered across both 10k loops without manual forceGc")?
-    assert_true(end_objs <= mid_objs + 64, "live objects plateaued from 10k to 20k")?
-    assert_true(end_strs <= mid_strs + 64, "live heap strings plateaued from 10k to 20k")?
-    assert_true(end_bytes <= mid_bytes + (mid_bytes / 2) + 65536, "retained bytes plateaued from 10k to 20k")?
+    assert_true(auto_runs_1 >= 2 && auto_runs_2 > auto_runs_1 + 1, "automatic GC triggered across both 10k loops without manual forceGc")?
+    assert_true(end_objs <= mid_objs + 8, "post-GC live objects plateaued tightly from 10k to 20k")?
+    assert_true(end_strs <= mid_strs + 8, "post-GC live heap strings plateaued tightly from 10k to 20k")?
+    assert_true(end_bytes <= mid_bytes + 4096, "post-GC retained bytes plateaued tightly from 10k to 20k")?
     assert_true(end_stats.collection_alloc_count == 0, "zero allocations during GC")?
     println("PASS test_10k_flat_plateau")
     return Ok(void)
@@ -340,6 +342,108 @@ fn test_upvalue_oom_no_trap() -> Result[void, String] {
     return Ok(void)
 }
 
+fn test_r2_gc_and_property_regressions() -> Result[void, String] {
+    // R2 P0 #2: derived ctor creates & invokes arrow before super(); arrow pop MUST NOT drop ctor's derived-this root.
+    let mut rt = TsRuntime.create() catch e { return Err(e.format()) }
+    defer { rt.destroy() }
+    let _ = rt.register_fn("forceGc", host_force_gc) catch e { return Err(e.format()) }
+    let _ = rt.register_fn("check", host_check) catch e { return Err(e.format()) }
+    let r2_js =
+        "class BaseR2 { constructor(v) { this.v = v; } }\n" +
+        "class ChildR2 extends BaseR2 {\n" +
+        "  constructor(v) {\n" +
+        "    (() => { return 1; })();\n" +
+        "    forceGc();\n" +
+        "    const noise = []; for (let i = 0; i < 64; i++) { const x = i; noise.push(() => x); }\n" +
+        "    super(v);\n" +
+        "    this.tag = 'ok';\n" +
+        "    check(noise[0]() === 0 && noise[63]() === 63, 'R2 unrelated upvalue untouched');\n" +
+        "  }\n" +
+        "}\n" +
+        "const c2 = new ChildR2(77);\n" +
+        "check(c2.v === 77 && c2.tag === 'ok', 'R2 derived ctor survived arrow pop + GC');\n" +
+        // R2 P1 #6: nullish receiver throws TypeError even for uninterned computed keys.
+        "let threwNull = false;\n" +
+        "try { const nk = 'unint_null_' + 123; null[nk]; } catch (e) { threwNull = e instanceof TypeError; }\n" +
+        "check(threwNull === true, 'R2 null[uninterned] throws TypeError');\n" +
+        "let threwUndef = false;\n" +
+        "try { const uk = 'unint_undef_' + 456; undefined[uk]; } catch (e) { threwUndef = e instanceof TypeError; }\n" +
+        "check(threwUndef === true, 'R2 undefined[uninterned] throws TypeError');\n" +
+        // R2 P1 #7: dynamic reads of virtual exotic properties succeed on a fresh realm.
+        "const ab = new ArrayBuffer(12);\n" +
+        "const ta = new Uint8Array(ab, 4, 5);\n" +
+        "check(ab['byte' + 'Length'] === 12, 'R2 dynamic ArrayBuffer.byteLength');\n" +
+        "check(ta['byte' + 'Offset'] === 4, 'R2 dynamic TypedArray.byteOffset');\n" +
+        "check(ta['buf' + 'fer'] === ab, 'R2 dynamic TypedArray.buffer');\n" +
+        "check((new Set([1, 2]))['si' + 'ze'] === 2, 'R2 dynamic Set.size');\n" +
+        // R2 P1 #9: TypedArray `in` agrees for uninterned and interned indices.
+        "check((2 in ta) === true && ('2' in ta) === true && (5 in ta) === false && ('5' in ta) === false, 'R2 TypedArray in consistent');\n"
+    let _ = rt.eval(r2_js) catch e { return Err("r2_gc_and_property_regressions: " + e.format()) }
+
+    // R2 P1 #8: integer array out-of-range misses MUST NOT grow AtomTable.
+    let _ = rt.eval("const emptyArrR2 = []; function probeIntMiss(s, n) { for (let i = s; i < s + n; i++) { check(emptyArrR2[i] === undefined, 'R2 int miss'); } } probeIntMiss(10000, 1);\n") catch e { return Err("r2_int_miss_setup: " + e.format()) }
+    let int_before = rt.vm.realm.atoms.strings.len()
+    let _ = rt.eval("probeIntMiss(10001, 50);\n") catch e { return Err("r2_int_miss_probe: " + e.format()) }
+    let int_after = rt.vm.realm.atoms.strings.len()
+    if int_after != int_before {
+        return Err("integer array misses grew AtomTable: " + fmt_i64(int_before) + " -> " + fmt_i64(int_after))
+    }
+
+    // R2 P1 #5: weak property key defined via retain_property_atom is visible to computed reads, in, hasOwn, and gOPD,
+    // AND preserves canonical identity if a strong atom with the same name is later interned!
+    let wk_name = "r2_weak_prop_xyz"
+    let wk_val = rt.vm.realm.alloc_heap_str(wk_name) catch e { return Err(e.format()) }
+    let wk_key = match x.script.gc_retain_property_atom_impl(mut rt.vm.realm, wk_val) {
+        x.script.AtomResult.Retained(id) => id,
+        x.script.AtomResult.Found(id) => id,
+        x.script.AtomResult.MemoryLimitExceeded(e) => return Err(e.format()),
+    }
+    let obj_id = rt.vm.realm.alloc_ordinary() catch e { return Err(e.format()) }
+    rt.vm.realm.define_own_prop(obj_id, wk_key, ScriptValue.from_i64(321), 7) catch e { return Err(e.format()) }
+    rt.vm.realm.set_global("r2WeakObj", ScriptValue.from_object(obj_id), false)
+    let _ = rt.eval("const wdyn = 'r2_weak_' + 'prop_xyz'; check(r2WeakObj[wdyn] === 321 && (wdyn in r2WeakObj) === true && Object.hasOwn(r2WeakObj, wdyn) === true && Object.getOwnPropertyDescriptor(r2WeakObj, wdyn).value === 321, 'R2 weak key computed lookup');\n") catch e { return Err("r2_weak_prop_lookup: " + e.format()) }
+    let strong_id = rt.vm.realm.atoms.intern(wk_name)
+    rt.vm.realm.define_own_prop(obj_id, strong_id, ScriptValue.from_i64(654), 7) catch e { return Err(e.format()) }
+    let _ = rt.eval("check(r2WeakObj['r2_weak_prop_xyz'] === 654, 'R2 canonical weak/strong update');\n") catch e { return Err("r2_weak_strong_update: " + e.format()) }
+
+    // R2 P0 #3: public push_call_request generator dispatch keeps callee & captured upvalues alive across GC.
+    let gen_fn_val = rt.eval("function makeR2Gen() { let cap = { msg: 'r2_gen_ok' }; return function* () { yield cap.msg; }; } makeR2Gen();\n") catch e { return Err("r2_gen_setup: " + e.format()) }
+    let gen_res = rt.vm.push_call_request(x.script.CallRequest {
+        kind: 0,
+        callee: gen_fn_val,
+        receiver: ScriptValue.undefined(),
+        arg_base: 0,
+        arg_count: 0,
+        destination: 0,
+    })
+    match gen_res {
+        x.script.PushResult.NativeCompleted(gen_obj) => {
+            rt.vm.realm.set_global("r2GenObj", gen_obj, false)
+            let _ = rt.eval("forceGc(); check(r2GenObj.next().value === 'r2_gen_ok', 'R2 push_call_request generator upvalue survived GC');\n") catch e { return Err("r2_gen_verify: " + e.format()) }
+        },
+        _ => return Err("expected NativeCompleted from push_call_request on generator"),
+    }
+
+    // R2 P0 #1: verify conservative WeakMap marking retains BOTH key and value (no dangling key IDs) under real tight budget.
+    let mut c_realm = Realm.create_with_gc_limit(SandboxLimits.default_limits(), 262144)
+    let wm_key = c_realm.alloc_ordinary() catch e { return Err(e.format()) }
+    let wm_val = c_realm.alloc_ordinary() catch e { return Err(e.format()) }
+    let mut wm_entries = Vec[x.script.MapPair].with_capacity(1)
+    wm_entries.push(x.script.MapPair { alive: true, key: ScriptValue.from_object(wm_key), val: ScriptValue.from_object(wm_val) })
+    let wm_m_idx = c_realm.alloc_map_slot(x.script.OrderedMapCell { is_set: false, is_weak: true, entries: move wm_entries, live_len: 1, active_iters: 0 })
+    let wm_oid = c_realm.alloc_object_with_proto(-1, 6, wm_m_idx) catch e { return Err(e.format()) }
+    c_realm.gc_ephemeron_conservative = true
+    let _ = c_realm.gc_driver.begin_collection(x.gc.GcReason.Explicit)
+    let _ = c_realm.gc_driver.mark(x.gc.GcRef.new(c_realm.gc_tbl_objects, x.gc.GcSlotId.new(wm_oid)))
+    let _ = c_realm.gc_driver.finish_roots()
+    c_realm.gc_mark_all_weak_map_entries_conservative()
+    assert_true(c_realm.gc_driver.is_marked(x.gc.GcRef.new(c_realm.gc_tbl_objects, x.gc.GcSlotId.new(wm_key))), "conservative WeakMap marks key")?
+    assert_true(c_realm.gc_driver.is_marked(x.gc.GcRef.new(c_realm.gc_tbl_objects, x.gc.GcSlotId.new(wm_val))), "conservative WeakMap marks value")?
+    assert_true(rt.vm.realm.gc_stats_snapshot().collection_alloc_count == 0, "zero allocations during GC")?
+    println("PASS test_r2_gc_and_property_regressions")
+    return Ok(void)
+}
+
 fn run_all() -> Result[void, String] {
     let b0 = unsafe { keel_rt_audit_live_bytes() }
     let h0 = unsafe { keel_rt_audit_live_handles() }
@@ -350,6 +454,7 @@ fn run_all() -> Result[void, String] {
     test_emergency_gc_and_oom()?
     test_r1_rooting_and_mixed_strings()?
     test_upvalue_oom_no_trap()?
+    test_r2_gc_and_property_regressions()?
     let db = unsafe { keel_rt_audit_live_bytes() } - b0
     let dh = unsafe { keel_rt_audit_live_handles() } - h0
     println("AUDIT delta_bytes=" + fmt_i64(db) + " delta_handles=" + fmt_i64(dh))
