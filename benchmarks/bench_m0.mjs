@@ -60,13 +60,17 @@ function p95(values) {
   return sorted[Math.ceil(sorted.length * 0.95) - 1];
 }
 
-function parsePeakRssBytes(stderrText) {
-  // macOS `/usr/bin/time -l`: "12345678  maximum resident set size" (bytes)
-  const macMatch = stderrText.match(/(\d+)\s+maximum resident set size/i);
-  if (macMatch) return Number(macMatch[1]);
-  // Linux `/usr/bin/time -v`: "Maximum resident set size (kbytes): 12345" (KiB)
-  const linuxMatch = stderrText.match(/Maximum resident set size \(kbytes\):\s*(\d+)/i);
-  if (linuxMatch) return Number(linuxMatch[1]) * 1024;
+export function parsePeakRssBytes(stderrText, platform = process.platform) {
+  if (platform === "darwin") {
+    // macOS `/usr/bin/time -l`: single line e.g. "  41975808  maximum resident set size" (bytes)
+    const macMatch = stderrText.match(/^[ \t]*(\d+)[ \t]+maximum resident set size[ \t]*$/im);
+    return macMatch ? Number(macMatch[1]) : null;
+  }
+  if (platform === "linux") {
+    // GNU `/usr/bin/time -v` (with LC_ALL=C): single line e.g. "	Maximum resident set size (kbytes): 40992"
+    const linuxMatch = stderrText.match(/^[ \t]*Maximum resident set size \(kbytes\):[ \t]*(\d+)[ \t]*$/im);
+    return linuxMatch ? Number(linuxMatch[1]) * 1024 : null;
+  }
   return null;
 }
 
@@ -74,13 +78,14 @@ function runWithRss(binary) {
   const timeBin = fs.existsSync("/usr/bin/time") ? "/usr/bin/time" : null;
   const started = process.hrtime.bigint();
   let res;
-  if (timeBin) {
+  if (timeBin && (process.platform === "darwin" || process.platform === "linux")) {
     const flag = process.platform === "darwin" ? "-l" : "-v";
     res = spawnSync(timeBin, [flag, binary], {
       cwd: ROOT,
       encoding: "utf8",
       timeout: 300000,
       maxBuffer: 32 * 1024 * 1024,
+      env: { ...process.env, LC_ALL: "C" },
     });
   } else {
     res = spawnSync(binary, [], {
@@ -88,6 +93,7 @@ function runWithRss(binary) {
       encoding: "utf8",
       timeout: 300000,
       maxBuffer: 32 * 1024 * 1024,
+      env: { ...process.env, LC_ALL: "C" },
     });
   }
   const wallMs = Number(process.hrtime.bigint() - started) / 1e6;
@@ -97,7 +103,7 @@ function runWithRss(binary) {
   const jsonStart = res.stdout.indexOf("{");
   if (jsonStart < 0) throw new Error(`benchmark binary emitted no JSON:\n${res.stdout}`);
   const parsed = JSON.parse(res.stdout.slice(jsonStart));
-  const peakRssBytes = parsePeakRssBytes(res.stderr || "");
+  const peakRssBytes = parsePeakRssBytes(res.stderr || "", process.platform);
   return { parsed, wallMs, peakRssBytes };
 }
 
@@ -163,19 +169,18 @@ function renderMarkdown(report, baselineMap) {
     `- Process runs: ${report.runs} (binary built in ${report.build.durationMs} ms, size ${(report.build.binaryBytes / 1024).toFixed(1)} KiB)`,
     `- Process peak RSS (median / max): **${fmtMiB(report.process.peakRssMedianBytes)}** / ${fmtMiB(report.process.peakRssMaxBytes)}`,
     "",
-    "| Workload | Iterations/run | Median (µs) | P95 (µs) | Delta vs Baseline |" .replace(
-      "Delta vs Baseline |",
-      baselineMap ? "Delta vs Baseline |" : "Run Spread (µs) |",
-    ),
+    `| Workload | Iterations/run | Median of run medians (µs) | P95 of run P95s (µs) | ${baselineMap ? "Delta vs Baseline" : "Run Spread (µs)"} |`,
     "| --- | ---: | ---: | ---: | ---: |",
   ];
   for (const b of report.workloads) {
     const base = baselineMap?.get(b.name);
     const tail = baselineMap
-      ? fmtDelta(b.median_us, base?.median_us)
-      : `${b.run_min_us}–${b.run_max_us}`;
-    lines.push(`| \`${b.name}\` | ${b.iterations_per_run} | ${b.median_us} | ${b.p95_us} | ${tail} |`);
+      ? fmtDelta(b.median_of_run_medians_us, base?.median_of_run_medians_us ?? base?.median_us)
+      : `${b.run_min_median_us}–${b.run_max_median_us}`;
+    lines.push(`| \`${b.name}\` | ${b.iterations_per_run} | ${b.median_of_run_medians_us} | ${b.p95_of_run_p95s_us} | ${tail} |`);
   }
+  lines.push("");
+  lines.push("> Note: `benchmarks/kova_script_bench.kova` summarizes each process run independently; therefore the table explicitly reports `median_of_run_medians_us` and `p95_of_run_p95s_us` across repeated process runs rather than claiming pooled-sample quantiles.");
   lines.push("");
   return `${lines.join("\n")}\n`;
 }
@@ -233,11 +238,12 @@ function main() {
       unit: b.unit,
       runs: b.medians.length,
       iterations_per_run: b.iterations_per_run,
-      median_us: Math.round(median(b.medians) * 100) / 100,
-      p95_us: Math.round(p95(b.p95s) * 100) / 100,
-      run_min_us: Math.min(...b.medians),
-      run_max_us: Math.max(...b.medians),
+      median_of_run_medians_us: Math.round(median(b.medians) * 100) / 100,
+      p95_of_run_p95s_us: Math.round(p95(b.p95s) * 100) / 100,
+      run_min_median_us: Math.min(...b.medians),
+      run_max_median_us: Math.max(...b.medians),
       run_medians_us: b.medians,
+      run_p95s_us: b.p95s,
     }));
 
     const cpu = os.cpus();
@@ -291,9 +297,12 @@ function main() {
   }
 }
 
-try {
-  main();
-} catch (err) {
-  console.error(err?.stack || String(err));
-  process.exitCode = 1;
+const IS_MAIN = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (IS_MAIN) {
+  try {
+    main();
+  } catch (err) {
+    console.error(err?.stack || String(err));
+    process.exitCode = 1;
+  }
 }

@@ -66,7 +66,7 @@ echo "==> Checking formatting"
     tests/dwu/116/zoned_arithmetic_test.kova
 
 cd "$project"
-test_files=(tests/temporal_test.kova tests/zoned_arithmetic_test.keel)
+test_files=(tests/temporal_test.kova tests/zoned_arithmetic_test.kova)
 for file in "${test_files[@]}"; do
     echo "==> Checking $file"
     "$compiler" check "$file"

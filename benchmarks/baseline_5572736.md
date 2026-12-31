@@ -1,4 +1,4 @@
-# M0-B Benchmark Baseline Report
+# M0-B Benchmark Baseline Report (Pre-Port Kova 0.4.5)
 
 - Generated: `2026-12-31T01:59:54.847Z`
 - Commit: `5572736`
@@ -7,7 +7,7 @@
 - Process runs: 3 (binary built in 27213 ms, size 2723.0 KiB)
 - Process peak RSS (median / max): **40.03 MiB** / 40.05 MiB
 
-| Workload | Iterations/run | Median (µs) | P95 (µs) | Run Spread (µs) |
+| Workload | Iterations/run | Median of run medians (µs) | P95 of run P95s (µs) | Run Spread (µs) |
 | --- | ---: | ---: | ---: | ---: |
 | `sandbox_cold_eval` | 50 | 154 | 402 | 154–182 |
 | `arith_loop` | 20 | 6020 | 12381 | 5525–6860 |
@@ -16,3 +16,4 @@
 | `redos_linear` | 3 | 31 | 354 | 29–256 |
 | `ts_type_strip_eval` | 10 | 79 | 392 | 78–185 |
 
+> Note: `benchmarks/kova_script_bench.kova` summarizes each process run independently; therefore the table explicitly reports `median_of_run_medians_us` and `p95_of_run_p95s_us` across repeated process runs rather than claiming pooled-sample quantiles.

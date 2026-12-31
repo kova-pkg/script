@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -793,6 +794,67 @@ function makeJson({ results, editionSummaries, featureSummaries, totals, command
   };
 }
 
+function canonicalizeCaseSources(caseSources) {
+  const seenRoots = new Set();
+  for (const src of caseSources) {
+    const realRoot = fs.realpathSync(src.casesDir);
+    if (seenRoots.has(realRoot)) {
+      throw new Error(`duplicate --cases-dir root: ${src.casesDir} (canonical: ${realRoot})`);
+    }
+    seenRoots.add(realRoot);
+  }
+  return caseSources;
+}
+
+function loadAndDedupeCases(caseSources, filter) {
+  canonicalizeCaseSources(caseSources);
+  const cases = [];
+  const seenIds = new Set();
+  for (const src of caseSources) {
+    const loaded = loadCases(src.casesDir, src.harnessDir, filter);
+    for (const testCase of loaded) {
+      const normalizedId = testCase.relativePath.split(path.sep).join("/");
+      if (seenIds.has(normalizedId)) {
+        throw new Error(`duplicate Test262 case identity across roots: ${normalizedId}`);
+      }
+      seenIds.add(normalizedId);
+      cases.push({ ...testCase, relativePath: normalizedId });
+    }
+  }
+  return cases;
+}
+
+function verifyManifestPins(cases, manifest, { filter = "" } = {}) {
+  const errors = [];
+  const observedMap = new Map(cases.map((tc) => [tc.relativePath, tc]));
+
+  if (Array.isArray(manifest.cases) && !filter) {
+    const missing = manifest.cases.filter((entry) => !observedMap.has(entry));
+    if (missing.length > 0) {
+      errors.push(`manifest coverage drop — ${missing.length} pinned case(s) missing: ${missing.slice(0, 10).join(", ")}`);
+    }
+  }
+  if (Number.isInteger(manifest.minStandaloneCases) && !filter && observedMap.size < manifest.minStandaloneCases) {
+    errors.push(`manifest coverage drop — observed ${observedMap.size} distinct standalone case(s), expected >= ${manifest.minStandaloneCases}`);
+  }
+  if (manifest.sha256 && typeof manifest.sha256 === "object") {
+    for (const testCase of cases) {
+      const expected = manifest.sha256[testCase.relativePath];
+      if (typeof expected !== "string" || !/^[0-9a-f]{64}$/i.test(expected)) {
+        errors.push(`manifest sha256 missing or invalid for case: ${testCase.relativePath}`);
+        continue;
+      }
+      const actual = crypto.createHash("sha256").update(fs.readFileSync(testCase.absolutePath)).digest("hex");
+      if (actual !== expected.toLowerCase()) {
+        errors.push(`manifest sha256 mismatch for ${testCase.relativePath}: expected ${expected}, actual ${actual}`);
+      }
+    }
+  } else {
+    errors.push("manifest is missing required 'sha256' object");
+  }
+  return errors;
+}
+
 async function main() {
   let options;
   try {
@@ -825,8 +887,14 @@ async function main() {
     }
   }
 
-  const cases = caseSources.flatMap((src) =>
-    loadCases(src.casesDir, src.harnessDir, options.filter));
+  let cases;
+  try {
+    cases = loadAndDedupeCases(caseSources, options.filter);
+  } catch (error) {
+    console.error(`error: ${error.message}`);
+    process.exitCode = 1;
+    return;
+  }
   if (cases.length === 0) {
     console.error("error: no Test262 cases matched");
     process.exitCode = 2;
@@ -840,17 +908,14 @@ async function main() {
       return;
     }
     const manifest = JSON.parse(fs.readFileSync(options.manifest, "utf8"));
-    const observed = new Set(cases.map((testCase) => testCase.relativePath.split(path.sep).join("/")));
-    if (Array.isArray(manifest.cases)) {
-      const missing = manifest.cases.filter((entry) => !observed.has(entry));
-      if (missing.length > 0 && !options.filter) {
-        console.error(`error: manifest coverage drop — ${missing.length} pinned case(s) missing: ${missing.slice(0, 10).join(", ")}`);
-        process.exitCode = 1;
-        return;
+    const manifestErrors = verifyManifestPins(cases, manifest, { filter: options.filter });
+    if (manifestErrors.length > 0) {
+      for (const err of manifestErrors.slice(0, 20)) {
+        console.error(`error: ${err}`);
       }
-    }
-    if (Number.isInteger(manifest.minStandaloneCases) && !options.filter && cases.length < manifest.minStandaloneCases) {
-      console.error(`error: manifest coverage drop — observed ${cases.length} standalone case(s), expected >= ${manifest.minStandaloneCases}`);
+      if (manifestErrors.length > 20) {
+        console.error(`error: ... and ${manifestErrors.length - 20} more manifest error(s)`);
+      }
       process.exitCode = 1;
       return;
     }
@@ -951,9 +1016,14 @@ async function main() {
       process.exitCode = 1;
     }
   }
-  if (options.minPass !== null && totals.passed < options.minPass) {
-    console.error(`error: observed ${totals.passed} passing case(s), below required --min-pass ${options.minPass}`);
-    process.exitCode = 1;
+  if (options.minPass !== null) {
+    const passedIds = new Set(
+      results.filter((result) => result.outcome === "pass").map((result) => result.relativePath),
+    );
+    if (passedIds.size < options.minPass) {
+      console.error(`error: observed ${passedIds.size} distinct passing case(s), below required --min-pass ${options.minPass}`);
+      process.exitCode = 1;
+    }
   }
 }
 
@@ -970,6 +1040,8 @@ export {
   executionPlan,
   executeCase,
   isFixtureEntry,
+  loadAndDedupeCases,
   parseFrontmatter,
+  verifyManifestPins,
   walkJavaScriptFiles,
 };

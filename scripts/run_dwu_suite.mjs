@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 // Unified DWU, v2, v4, fuel, and Test262-runner suite executor (Kova 0.5.2+).
-// Never silently skips suites: reports exact pass, fail, and blocked_kova_052_port status.
+// Runs existing DWU wrapper scripts verbatim (preserving fmt, skip-rejection, and
+// --sanitize=mem contracts). Only exit-1/2 failures matching a suite's declared
+// expectedDiagnosticRegex are classified as blocked_kova_052_port; timeouts,
+// crashes, missing files, traps, and unexpected diagnostics are hard FAIL.
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -37,10 +40,18 @@ function resolveKova(override) {
 }
 
 function parseNodeCounts(output) {
-  const pass = Number(output.match(/^(?:ℹ|#)\s*pass\s+(\d+)/m)?.[1] ?? 0);
-  const fail = Number(output.match(/^(?:ℹ|#)\s*fail\s+(\d+)/m)?.[1] ?? 0);
-  const skipped = Number(output.match(/^(?:ℹ|#)\s*skipped\s+(\d+)/m)?.[1] ?? 0);
-  return { pass, fail, skipped };
+  const testsMatch = output.match(/^(?:ℹ|#)\s*tests\s+(\d+)/m);
+  const passMatch = output.match(/^(?:ℹ|#)\s*pass\s+(\d+)/m);
+  const failMatch = output.match(/^(?:ℹ|#)\s*fail\s+(\d+)/m);
+  const skippedMatch = output.match(/^(?:ℹ|#)\s*skipped\s+(\d+)/m);
+  const hasSummary = Boolean(testsMatch && passMatch && failMatch);
+  return {
+    hasSummary,
+    tests: testsMatch ? Number(testsMatch[1]) : 0,
+    pass: passMatch ? Number(passMatch[1]) : 0,
+    fail: failMatch ? Number(failMatch[1]) : 0,
+    skipped: skippedMatch ? Number(skippedMatch[1]) : 0,
+  };
 }
 
 function firstDiagnostic(output) {
@@ -49,6 +60,37 @@ function firstDiagnostic(output) {
     if (/\[E\d+\]|error\[|error:|undefined symbol|Error:|FAIL/.test(line)) return line.trim();
   }
   return lines.find((line) => line.trim().length > 0)?.trim() ?? "";
+}
+
+function evaluateNodeResult(suite, res) {
+  const output = `${res.stdout || ""}\n${res.stderr || ""}`;
+  const counts = parseNodeCounts(output);
+  const allowSkipped = suite.allowSkipped === true;
+  let failureReason = "";
+
+  if (res.error) {
+    failureReason = `spawn error: ${res.error.message}`;
+  } else if (res.signal) {
+    failureReason = `terminated by signal ${res.signal}`;
+  } else if (res.status !== 0) {
+    failureReason = firstDiagnostic(output) || `exited with code ${res.status}`;
+  } else if (!counts.hasSummary) {
+    failureReason = "missing recognized Node test summary (tests/pass/fail)";
+  } else if (counts.pass <= 0) {
+    failureReason = `Node suite reported 0 passing tests (tests=${counts.tests}, skipped=${counts.skipped})`;
+  } else if (counts.fail !== 0) {
+    failureReason = `Node suite reported ${counts.fail} failing test(s)`;
+  } else if (!allowSkipped && counts.skipped !== 0) {
+    failureReason = `Node suite reported ${counts.skipped} skipped test(s)`;
+  }
+
+  return {
+    ok: failureReason === "",
+    counts,
+    detail: failureReason === ""
+      ? `${counts.pass} passed, ${counts.fail} failed, ${counts.skipped} skipped`
+      : failureReason,
+  };
 }
 
 function runNodeSuite(suite) {
@@ -60,25 +102,45 @@ function runNodeSuite(suite) {
     maxBuffer: 16 * 1024 * 1024,
   });
   const durationMs = Math.round(Number(process.hrtime.bigint() - started) / 1e6);
-  const output = `${res.stdout || ""}\n${res.stderr || ""}`;
-  const counts = parseNodeCounts(output);
-  const ok = !res.error && res.status === 0 && counts.fail === 0;
+  const evaluated = evaluateNodeResult(suite, res);
   return {
     id: suite.id,
     kind: suite.kind,
     expectedStatus: suite.expectedStatus,
-    status: ok ? "pass" : "fail",
+    status: evaluated.ok ? "pass" : "fail",
     durationMs,
-    counts,
-    detail: ok ? `${counts.pass} passed, ${counts.fail} failed` : firstDiagnostic(output),
+    counts: evaluated.counts,
+    detail: evaluated.detail,
   };
 }
 
-function classifyFailure(suite, opts) {
-  if (!opts.strictKova && suite.expectedStatus === "blocked_kova_052_port") {
-    return "blocked_kova_052_port";
+function classifyFailure(suite, execution, opts = {}) {
+  if (opts.strictKova) return "fail";
+  if (suite.expectedStatus !== "blocked_kova_052_port") return "fail";
+  if (!execution || execution.spawnError || execution.timedOut || execution.signal) return "fail";
+  if (execution.code !== 1 && execution.code !== 2) return "fail";
+  if (typeof suite.expectedDiagnosticRegex !== "string" || suite.expectedDiagnosticRegex.length === 0) {
+    return "fail";
   }
-  return "fail";
+  const output = execution.output ?? "";
+  let pattern;
+  try {
+    pattern = new RegExp(suite.expectedDiagnosticRegex);
+  } catch {
+    return "fail";
+  }
+  return pattern.test(output) ? "blocked_kova_052_port" : "fail";
+}
+
+function buildWrapperEnv(kova) {
+  const env = { ...process.env, KOVA_BIN: kova.bin, KEELC: kova.bin };
+  if (!env.UNICODE_PROPERTIES_DIR && env.KOVA_STD_DIR) {
+    const candidate = path.join(env.KOVA_STD_DIR, "unicode", "properties");
+    if (fs.existsSync(path.join(candidate, "properties.kova")) && fs.existsSync(path.join(candidate, "tables.kova"))) {
+      env.UNICODE_PROPERTIES_DIR = candidate;
+    }
+  }
+  return env;
 }
 
 function runWrapperSuite(suite, kova, opts) {
@@ -97,32 +159,47 @@ function runWrapperSuite(suite, kova, opts) {
       id: suite.id,
       kind: suite.kind,
       expectedStatus: suite.expectedStatus,
-      status: classifyFailure(suite, opts),
+      status: "fail",
       durationMs: 0,
-      detail: suite.reason || "kova binary not found in environment",
+      detail: "kova binary not found in environment",
     };
   }
   const started = process.hrtime.bigint();
   const res = spawnSync(suite.command[0], suite.command.slice(1), {
     cwd: ROOT,
     encoding: "utf8",
-    timeout: 120000,
+    timeout: 180000,
     maxBuffer: 16 * 1024 * 1024,
-    env: { ...process.env, KOVA_BIN: kova.bin, KEELC: kova.bin },
+    env: buildWrapperEnv(kova),
   });
   const durationMs = Math.round(Number(process.hrtime.bigint() - started) / 1e6);
   const output = `${res.stdout || ""}\n${res.stderr || ""}`;
-  const ok = !res.error && res.status === 0;
+  const execution = {
+    code: res.status,
+    signal: res.signal ?? null,
+    spawnError: res.error ?? null,
+    timedOut: res.error?.code === "ETIMEDOUT",
+    output,
+  };
+  const ok = !execution.spawnError && !execution.timedOut && !execution.signal && execution.code === 0;
+  const status = ok ? "pass" : classifyFailure(suite, execution, opts);
   const lastLine = (res.stdout || "").trim().split(/\r?\n/).filter(Boolean).at(-1) || "";
   return {
     id: suite.id,
     kind: suite.kind,
     expectedStatus: suite.expectedStatus,
-    status: ok ? "pass" : classifyFailure(suite, opts),
+    status,
+    exitCode: res.status,
     durationMs,
     passCount: ok ? 1 : 0,
-    errorCategory: ok ? null : (suite.errorCategory ?? null),
-    detail: ok ? (lastLine || "passed") : firstDiagnostic(output),
+    errorCategory: ok ? null : (status === "blocked_kova_052_port" ? suite.errorCategory : "unexpected_failure"),
+    detail: ok
+      ? (lastLine || "passed")
+      : (execution.spawnError
+          ? `spawn error: ${execution.spawnError.message}`
+          : execution.signal
+            ? `terminated by signal ${execution.signal}`
+            : (firstDiagnostic(output) || `exited with code ${res.status}`)),
   };
 }
 
@@ -143,62 +220,95 @@ function runKovaSuite(suite, kova, opts) {
       id: suite.id,
       kind: suite.kind,
       expectedStatus: suite.expectedStatus,
-      status: classifyFailure(suite, opts),
+      status: "fail",
       durationMs: 0,
       files: suite.files,
-      detail: suite.reason || "kova binary not found in environment",
+      detail: "kova binary not found in environment",
     };
   }
 
   const subcmd = suite.kind === "kova_run" ? "run" : "test";
+  const modes = subcmd === "test" && suite.requireSanitizeMem
+    ? [["test"], ["test", "--sanitize=mem"]]
+    : [[subcmd]];
   const started = process.hrtime.bigint();
   const fileResults = [];
   let allPassed = true;
+  let allFailuresBlocked = true;
   let totalAssertions = 0;
 
-  for (const file of suite.files) {
-    const res = spawnSync(kova.bin, [subcmd, file], {
-      cwd: ROOT,
-      encoding: "utf8",
-      timeout: 120000,
-      maxBuffer: 16 * 1024 * 1024,
-    });
-    const output = `${res.stdout || ""}\n${res.stderr || ""}`;
-    const ok = !res.error && res.status === 0;
-    const passCount = subcmd === "test"
-      ? (output.match(/^\[PASS\]/gm) || []).length
-      : (ok ? 1 : 0);
-    if (subcmd === "test" && ok && passCount === 0) {
-      allPassed = false;
-      fileResults.push({ file, ok: false, exitCode: res.status, passCount: 0, diagnostic: "kova test ran 0 [PASS] assertions" });
-      continue;
+  for (const modeArgs of modes) {
+    for (const file of suite.files) {
+      const res = spawnSync(kova.bin, [...modeArgs, file], {
+        cwd: ROOT,
+        encoding: "utf8",
+        timeout: 120000,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      const output = `${res.stdout || ""}\n${res.stderr || ""}`;
+      const execution = {
+        code: res.status,
+        signal: res.signal ?? null,
+        spawnError: res.error ?? null,
+        timedOut: res.error?.code === "ETIMEDOUT",
+        output,
+      };
+      const ok = !execution.spawnError && !execution.timedOut && !execution.signal && execution.code === 0;
+      const passCount = subcmd === "test" ? (output.match(/^\[PASS\]/gm) || []).length : (ok ? 1 : 0);
+      const skipCount = subcmd === "test" ? (output.match(/\[SKIP\]/gm) || []).length : 0;
+      if (subcmd === "test" && ok && (passCount === 0 || skipCount > 0)) {
+        allPassed = false;
+        allFailuresBlocked = false;
+        fileResults.push({
+          file,
+          mode: modeArgs.join(" "),
+          ok: false,
+          exitCode: res.status,
+          passCount,
+          skipCount,
+          diagnostic: passCount === 0
+            ? "kova test reported 0 [PASS] assertions"
+            : `kova test reported ${skipCount} [SKIP] test(s)`,
+        });
+        continue;
+      }
+      if (!ok) {
+        allPassed = false;
+        if (classifyFailure(suite, execution, opts) !== "blocked_kova_052_port") {
+          allFailuresBlocked = false;
+        }
+      }
+      totalAssertions += passCount;
+      const lastLine = (res.stdout || "").trim().split(/\r?\n/).filter(Boolean).at(-1) || "";
+      fileResults.push({
+        file,
+        mode: modeArgs.join(" "),
+        ok,
+        exitCode: res.status,
+        passCount,
+        skipCount,
+        diagnostic: ok ? lastLine : firstDiagnostic(output),
+      });
     }
-    if (!ok) allPassed = false;
-    totalAssertions += passCount;
-    const lastLine = (res.stdout || "").trim().split(/\r?\n/).filter(Boolean).at(-1) || "";
-    fileResults.push({
-      file,
-      ok,
-      exitCode: res.status,
-      passCount,
-      diagnostic: ok ? lastLine : firstDiagnostic(output),
-    });
   }
 
   const durationMs = Math.round(Number(process.hrtime.bigint() - started) / 1e6);
   const firstFail = fileResults.find((r) => !r.ok);
+  const status = allPassed
+    ? "pass"
+    : (allFailuresBlocked ? "blocked_kova_052_port" : "fail");
   return {
     id: suite.id,
     kind: suite.kind,
     expectedStatus: suite.expectedStatus,
-    status: allPassed ? "pass" : classifyFailure(suite, opts),
+    status,
     durationMs,
     passCount: totalAssertions,
-    errorCategory: allPassed ? null : (suite.errorCategory ?? null),
+    errorCategory: allPassed ? null : (status === "blocked_kova_052_port" ? suite.errorCategory : "unexpected_failure"),
     files: fileResults,
     detail: allPassed
-      ? `${fileResults.length}/${fileResults.length} file(s) passed`
-      : `${firstFail.file}: ${firstFail.diagnostic}`,
+      ? `${fileResults.length}/${fileResults.length} run(s) passed, ${totalAssertions} [PASS], 0 [SKIP]`
+      : `${firstFail.file} (${firstFail.mode}): ${firstFail.diagnostic}`,
   };
 }
 
@@ -231,11 +341,14 @@ function main() {
     nodeTestsPassed: results
       .filter((r) => r.kind === "node")
       .reduce((acc, r) => acc + (r.counts?.pass ?? 0), 0),
+    nodeTestsSkipped: results
+      .filter((r) => r.kind === "node")
+      .reduce((acc, r) => acc + (r.counts?.skipped ?? 0), 0),
   };
 
   console.log(
-    `\nSummary: ${summary.passed} passed (${summary.nodeTestsPassed} Node tests), ${summary.failed} failed, ` +
-    `${summary.blockedKova052Port} blocked_kova_052_port, ${summary.notRun} not_run (total ${summary.total})`,
+    `\nSummary: ${summary.passed} passed (${summary.nodeTestsPassed} Node tests, ${summary.nodeTestsSkipped} skipped), ` +
+    `${summary.failed} failed, ${summary.blockedKova052Port} blocked_kova_052_port, ${summary.notRun} not_run (total ${summary.total})`,
   );
 
   if (summary.unexpectedPasses > 0) {
@@ -245,7 +358,7 @@ function main() {
   if (opts.jsonOut) {
     fs.mkdirSync(path.dirname(opts.jsonOut), { recursive: true });
     fs.writeFileSync(opts.jsonOut, `${JSON.stringify({
-      schema: "kova.script.dwu_report.v1",
+      schema: "kova.script.dwu_report.v2",
       generatedAt: new Date().toISOString(),
       kova,
       summary,
@@ -257,4 +370,13 @@ function main() {
   if (summary.failed > 0) process.exitCode = 1;
 }
 
-main();
+const IS_MAIN = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (IS_MAIN) {
+  main();
+}
+
+export {
+  classifyFailure,
+  evaluateNodeResult,
+  parseNodeCounts,
+};

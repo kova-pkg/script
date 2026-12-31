@@ -69,11 +69,11 @@ echo "==> Checking binary16 test project"
 "$compiler" check tests/float16_builtins_test.kova
 
 echo "==> Running binary16 conversion tests"
-binary16_output="$("$compiler" test tests/binary16_test.keel)"
+binary16_output="$("$compiler" test tests/binary16_test.kova)"
 printf '%s\n' "$binary16_output"
 
 echo "==> Running Float16Array, DataView, and Math tests"
-builtins_output="$("$compiler" test tests/float16_builtins_test.keel)"
+builtins_output="$("$compiler" test tests/float16_builtins_test.kova)"
 printf '%s\n' "$builtins_output"
 
 echo "==> Running binary16 conversion tests (--sanitize=mem)"
