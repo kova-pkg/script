@@ -186,6 +186,14 @@ fn r2_regression_source() -> String {
         "check(adL.value === 1 && adL.writable === true && adL.enumerable === false && adL.configurable === false, 'R6 gOPD array length');\n" +
         "const tad0 = Object.getOwnPropertyDescriptor(new Uint8Array([7]), '0');\n" +
         "check(tad0.value === 7 && tad0.writable === true && tad0.enumerable === true && tad0.configurable === true, 'R6 gOPD Uint8Array index');\n" +
+        // P1 (R7): sparse array holes and explicit Object.defineProperty descriptors on arrays.
+        "const r7hole = []; r7hole.length = 2;\n" +
+        "check(Object.getOwnPropertyDescriptor(r7hole, '0') === undefined && !Object.hasOwn(r7hole, '0') && r7hole[0] === undefined, 'R7 sparse array hole');\n" +
+        "const r7del = [10, 20]; delete r7del[0];\n" +
+        "check(Object.getOwnPropertyDescriptor(r7del, '0') === undefined && !Object.hasOwn(r7del, '0') && r7del[0] === undefined && r7del[1] === 20, 'R7 delete array element hole');\n" +
+        "const r7def = [1]; Object.defineProperty(r7def, '0', { value: 2, writable: false });\n" +
+        "const r7dd = Object.getOwnPropertyDescriptor(r7def, '0');\n" +
+        "check(r7dd.value === 2 && r7dd.writable === false, 'R7 array explicit defineProperty descriptor');\n" +
         // P1 (R3): top-level lexical `let` stays mutable and separate from shadowed configurable read-only global property.
         "Object.defineProperty(globalThis, 'r3lex', { value: 0, writable: false, configurable: true });\n" +
         "let r3lex = 1;\n" +
