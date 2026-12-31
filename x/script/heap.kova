@@ -307,6 +307,7 @@ pub struct OrderedMapCell {
     pub is_weak: bool,
     pub entries: Vec[MapPair],
     pub live_len: i64,
+    pub active_iters: i64,
 }
 
 pub struct ArrayBufferCell {
@@ -426,6 +427,7 @@ pub struct HostFnEntry {
 }
 
 pub struct Realm {
+    pub realm_id: u64,
     pub atoms: AtomTable,
     pub shapes: ShapeTable,
     pub counters: Vec[i64],
@@ -472,6 +474,7 @@ impl Realm {
         let _ = counters.set(CNT_MAX_OBJECTS, limits.max_objects)
         let _ = counters.set(CNT_ARENA_BUDGET_BYTES, 0)
         return Realm {
+            realm_id: next_incarnation_id(),
             atoms: AtomTable.create(),
             shapes: ShapeTable.create(),
             counters: counters,
@@ -827,14 +830,18 @@ impl Realm {
             self.external_handles.push(Handle[ExternalResourceTag] { idx: 0, generation: 0 })
         }
         let _ = self.external_handles.set(idx, h)
-        return ScriptValue.from_external(h.idx, h.generation)
+        return ScriptValue.from_external(h.idx, h.generation, self.realm_id)
     }
 
     pub fn resolve_external(self, val: ScriptValue) -> Option[i64] {
         if !val.is_external() {
             return None
         }
-        let idx = val.payload
+        let expected_tag = self.realm_id & 0x00ffffffffffffff
+        if expected_tag == 0 || val.external_realm_tag() != expected_tag {
+            return None
+        }
+        let idx = val.external_idx()
         if idx < 0 || idx >= self.external_handles.len() {
             return None
         }
@@ -849,7 +856,11 @@ impl Realm {
         if !val.is_external() {
             return None
         }
-        let idx = val.payload
+        let expected_tag = self.realm_id & 0x00ffffffffffffff
+        if expected_tag == 0 || val.external_realm_tag() != expected_tag {
+            return None
+        }
+        let idx = val.external_idx()
         if idx < 0 || idx >= self.external_handles.len() {
             return None
         }

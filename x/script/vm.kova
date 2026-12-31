@@ -76,6 +76,28 @@ impl RegisterVm {
         let _ = self.call_depth.set(0, d)
     }
 
+    @no_suspend
+    fn pin_reg_stack(mut self) -> i64 {
+        let saved = self.realm.pinned_roots.len()
+        let rlen = self.reg_stack.len()
+        let mut ri = 0
+        while ri < rlen {
+            let rv = self.reg_stack.iter_get(ri)
+            if rv.is_object() {
+                self.realm.pinned_roots.push(rv)
+            }
+            ri += 1
+        }
+        return saved
+    }
+
+    @no_suspend
+    fn unpin_reg_stack(mut self, saved: i64) -> void {
+        while self.realm.pinned_roots.len() > saved {
+            let _ = self.realm.pinned_roots.pop()
+        }
+    }
+
     fn link_module(mut self, mod_idx: u32) -> Result[void, ScriptError] {
         let mi = mod_idx as i64
         if let Some(err) = self.realm.modules.as_slice()[mi].failure { return Err(err.clone()) }
@@ -96,7 +118,10 @@ impl RegisterVm {
             let spec_atom = self.realm.remap_atom(mod_idx, imp.spec_atom)
             let spec = self.realm.atoms.resolve(spec_atom)
             let mod_name = "" + self.realm.modules.as_slice()[mi].module.name
-            let dep_idx = lang.resolve_import(mut self, mod_name, spec, imp.is_json)?
+            let _pin_imp = self.pin_reg_stack()
+            let dep_res = lang.resolve_import(mut self, mod_name, spec, imp.is_json)
+            self.unpin_reg_stack(_pin_imp)
+            let dep_idx = dep_res?
             let dep_exports = self.realm.modules.as_slice()[dep_idx as i64].exports_obj
             self.realm.modules.as_mut_slice()[mi].dependencies.push(dep_idx)
             let local_atom = self.realm.remap_atom(mod_idx, imp.local_atom)
@@ -479,24 +504,13 @@ impl RegisterVm {
             let eff_this = if nf.has_bound_recv { nf.bound_recv } else { this_val }
             if nf.host_idx >= 0 {
                 let ctx = HostCallCtx { this_val: eff_this }
-                let saved_pins = self.realm.pinned_roots.len()
-                let rlen = self.reg_stack.len()
-                let mut ri = 0
-                while ri < rlen {
-                    let rv = self.reg_stack.iter_get(ri)
-                    if rv.is_object() {
-                        self.realm.pinned_roots.push(rv)
-                    }
-                    ri += 1
-                }
-                defer {
-                    while self.realm.pinned_roots.len() > saved_pins {
-                        let _ = self.realm.pinned_roots.pop()
-                    }
-                }
+                let saved_pins = self.pin_reg_stack()
+                defer { self.unpin_reg_stack(saved_pins) }
                 let cb = self.realm.host_fns.as_slice()[nf.host_idx].callback
                 return cb(ctx, mut self.realm, args)
             }
+            let saved_pins = self.pin_reg_stack()
+            defer { self.unpin_reg_stack(saved_pins) }
             let lang = self.lang
             return lang.call_builtin(mut self, nf.builtin_id, eff_this, args, nf)
         }
@@ -563,6 +577,8 @@ impl RegisterVm {
         }
         if exotic_kind == EXOTIC_NATIVE_FN {
             let nf = self.realm.native_fns.iter_get(exotic_idx)
+            let saved_pins = self.pin_reg_stack()
+            defer { self.unpin_reg_stack(saved_pins) }
             let lang = self.lang
             return lang.construct_builtin(mut self, nf.builtin_id, args, nf)
         }
@@ -623,6 +639,8 @@ impl RegisterVm {
         if fulfill && value.is_object() {
             if value.obj_id() == promise_obj_id {
                 let lang = self.lang
+                let _pin_pe = self.pin_reg_stack()
+                defer { self.unpin_reg_stack(_pin_pe) }
                 let self_err = lang.make_runtime_error_val(mut self, ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Chaining cycle detected for promise"))?
                 return self.settle_promise(promise_obj_id, false, self_err)
             }
@@ -969,6 +987,8 @@ impl RegisterVm {
         if err.kind == ScriptErrKind.ThrownValue {
             return Ok(err.thrown)
         }
+        let _pin_e2j = self.pin_reg_stack()
+        defer { self.unpin_reg_stack(_pin_e2j) }
         let lang = self.lang
         return lang.make_runtime_error_val(mut self, err)
     }
@@ -1127,6 +1147,8 @@ impl RegisterVm {
                 return Ok(AsyncIteratorSource { iterator: iter, is_async: true })
             }
         }
+        let _pin_ai = self.pin_reg_stack()
+        defer { self.unpin_reg_stack(_pin_ai) }
         let lang = self.lang
         let it = lang.get_iterator(mut self, iterable, false)?
         return Ok(AsyncIteratorSource { iterator: it, is_async: false })
@@ -1278,6 +1300,8 @@ impl RegisterVm {
                 }
             }
         }
+        let _pin_gp = self.pin_reg_stack()
+        defer { self.unpin_reg_stack(_pin_gp) }
         let lang = self.lang
         return lang.get_prop_slow(mut self, recv, key)
     }
@@ -1311,6 +1335,8 @@ impl RegisterVm {
                 }
             }
         }
+        let _pin_sp = self.pin_reg_stack()
+        defer { self.unpin_reg_stack(_pin_sp) }
         let lang = self.lang
         return lang.set_prop_slow(mut self, recv, key, val)
     }
@@ -1756,7 +1782,10 @@ impl RegisterVm {
                 let key_v = self.reg_stack.iter_get(rb)
                 let val = self.reg_stack.iter_get(rc)
                 let attrs = (ins.imm & 0xff) as u8
-                match lang.to_prop_key(mut self, key_v) {
+                let _p = self.pin_reg_stack()
+                let _r = lang.to_prop_key(mut self, key_v)
+                self.unpin_reg_stack(_p)
+                match _r {
                     Ok(key) => {
                         if recv.is_object() {
                             if let Err(e) = self.realm.define_own_prop(recv.obj_id(), key, val, attrs) {
@@ -1771,7 +1800,10 @@ impl RegisterVm {
                 let key_v = self.reg_stack.iter_get(rb)
                 let fn_v = self.reg_stack.iter_get(rc)
                 let is_setter = ins.imm != 0
-                match lang.to_prop_key(mut self, key_v) {
+                let _p = self.pin_reg_stack()
+                let _r = lang.to_prop_key(mut self, key_v)
+                self.unpin_reg_stack(_p)
+                match _r {
                     Ok(key) => {
                         if recv.is_object() {
                             let getter = if is_setter { ScriptValue.undefined() } else { fn_v }
@@ -1786,7 +1818,10 @@ impl RegisterVm {
             } else if op == OP_GET_ELEM {
                 let recv = self.reg_stack.iter_get(rb)
                 let idx_v = self.reg_stack.iter_get(rc)
-                match lang.get_elem(mut self, recv, idx_v) {
+                let _p = self.pin_reg_stack()
+                let _r = lang.get_elem(mut self, recv, idx_v)
+                self.unpin_reg_stack(_p)
+                match _r {
                     Ok(v) => { let _ = self.reg_stack.set(ra, v) },
                     Err(e) => { pending_err = Some(e.clone()) },
                 }
@@ -1794,21 +1829,30 @@ impl RegisterVm {
                 let recv = self.reg_stack.iter_get(ra)
                 let idx_v = self.reg_stack.iter_get(rb)
                 let val = self.reg_stack.iter_get(rc)
-                match lang.set_elem(mut self, recv, idx_v, val) {
+                let _p = self.pin_reg_stack()
+                let _r = lang.set_elem(mut self, recv, idx_v, val)
+                self.unpin_reg_stack(_p)
+                match _r {
                     Ok(_) => {},
                     Err(e) => { pending_err = Some(e.clone()) },
                 }
             } else if op == OP_DELETE_PROP {
                 let recv = self.reg_stack.iter_get(rb)
                 let key = self.realm.remap_atom(mod_idx, ins.imm as u32)
-                match lang.delete_prop(mut self, recv, key) {
+                let _p = self.pin_reg_stack()
+                let _r = lang.delete_prop(mut self, recv, key)
+                self.unpin_reg_stack(_p)
+                match _r {
                     Ok(ok) => { let _ = self.reg_stack.set(ra, ScriptValue.from_bool(ok)) },
                     Err(e) => { pending_err = Some(e.clone()) },
                 }
             } else if op == OP_DELETE_ELEM {
                 let recv = self.reg_stack.iter_get(rb)
                 let idx_v = self.reg_stack.iter_get(rc)
-                match lang.delete_elem(mut self, recv, idx_v) {
+                let _p = self.pin_reg_stack()
+                let _r = lang.delete_elem(mut self, recv, idx_v)
+                self.unpin_reg_stack(_p)
+                match _r {
                     Ok(ok) => { let _ = self.reg_stack.set(ra, ScriptValue.from_bool(ok)) },
                     Err(e) => { pending_err = Some(e.clone()) },
                 }
@@ -2116,13 +2160,19 @@ impl RegisterVm {
                     let _ = self.reg_stack.set(ra, ScriptValue.from_bool(lhs.payload < rhs.payload))
                     continue
                 }
-                match lang.binary_op(mut self, bop, lhs, rhs) {
+                let _p = self.pin_reg_stack()
+                let _r = lang.binary_op(mut self, bop, lhs, rhs)
+                self.unpin_reg_stack(_p)
+                match _r {
                     Ok(v) => { let _ = self.reg_stack.set(ra, v) },
                     Err(e) => { pending_err = Some(e.clone()) },
                 }
             } else if op == OP_UNARY {
                 let operand = self.reg_stack.iter_get(rb)
-                match lang.unary_op(mut self, ins.imm as u16, operand) {
+                let _p = self.pin_reg_stack()
+                let _r = lang.unary_op(mut self, ins.imm as u16, operand)
+                self.unpin_reg_stack(_p)
+                match _r {
                     Ok(v) => { let _ = self.reg_stack.set(ra, v) },
                     Err(e) => { pending_err = Some(e.clone()) },
                 }
@@ -2174,7 +2224,10 @@ impl RegisterVm {
                 disposal = Some(DisposeWork { target: ins.imm, after: DisposeAfter.Continue, error: None, has_awaited: false })
             } else if op == OP_GET_ITER {
                 let iterable = self.reg_stack.iter_get(rb)
-                match lang.get_iterator(mut self, iterable, ins.c != 0) {
+                let _p = self.pin_reg_stack()
+                let _r = lang.get_iterator(mut self, iterable, ins.c != 0)
+                self.unpin_reg_stack(_p)
+                match _r {
                     Ok(it) => { let _ = self.reg_stack.set(ra, it) },
                     Err(e) => { pending_err = Some(e.clone()) },
                 }
@@ -2189,8 +2242,10 @@ impl RegisterVm {
                 }
             } else if op == OP_ITER_NEXT || op == OP_ITER_UNPACK {
                 let input = self.reg_stack.iter_get(rc)
+                let _p = self.pin_reg_stack()
                 let step_result = if op == OP_ITER_NEXT { lang.iter_next(mut self, input) }
                                   else { self.unpack_iterator_result(input) }
+                self.unpin_reg_stack(_p)
                 match step_result {
                     Ok(step) => {
                         let _ = self.reg_stack.set(ra, step.value)
@@ -2265,12 +2320,18 @@ impl RegisterVm {
     }
 
     fn spread_into_array(mut self, arr_id: u32, iterable: ScriptValue) -> Result[void, ScriptError] {
+        let _p = self.pin_reg_stack()
+        defer { self.unpin_reg_stack(_p) }
         let lang = self.lang
         let iter_v = lang.get_iterator(mut self, iterable, false)?
         return self.drain_iter_into_array(arr_id, iter_v)
     }
 
     fn drain_iter_into_array(mut self, arr_id: u32, iter_v: ScriptValue) -> Result[void, ScriptError] {
+        let _p = self.pin_reg_stack()
+        defer { self.unpin_reg_stack(_p) }
+        self.realm.pinned_roots.push(ScriptValue.from_object(arr_id))
+        self.realm.pinned_roots.push(iter_v)
         let lang = self.lang
         while true {
             self.realm.consume_fuel(1)?

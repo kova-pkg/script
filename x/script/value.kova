@@ -182,8 +182,28 @@ impl ScriptValue {
         return ScriptValue { tag: TAG_OBJECT, flags: 0, extra: 0, aux: obj_id, payload: obj_id as i64 }
     }
 
-    pub fn from_external(idx: u32, generation: u32) -> ScriptValue {
-        return ScriptValue { tag: TAG_EXTERNAL, flags: 0, extra: 0, aux: generation, payload: idx as i64 }
+    pub fn from_external(idx: u32, generation: u32, realm_id: u64) -> ScriptValue {
+        let rid = realm_id & 0x00ffffffffffffff
+        let r_flags = (rid & 0xff) as u8
+        let r_extra = ((rid >> 8) & 0xffff) as u16
+        let r_hi = ((rid >> 24) & 0xffffffff) << 32
+        let packed = r_hi | (idx as u64)
+        return ScriptValue {
+            tag: TAG_EXTERNAL,
+            flags: r_flags,
+            extra: r_extra,
+            aux: generation,
+            payload: builtin.bitcast[i64](packed),
+        }
+    }
+
+    pub fn external_idx(self) -> i64 {
+        return (builtin.bitcast[u64](self.payload) & 0xffffffff) as i64
+    }
+
+    pub fn external_realm_tag(self) -> u64 {
+        let hi = (builtin.bitcast[u64](self.payload) >> 32) & 0xffffffff
+        return (self.flags as u64) | ((self.extra as u64) << 8) | (hi << 24)
     }
 
     pub fn is_undefined(self) -> bool { return self.tag == TAG_UNDEFINED }

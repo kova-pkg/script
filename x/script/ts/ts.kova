@@ -13,13 +13,13 @@ import regexp
 import semantics
 
 import x.script.{
-    HostCallback, LangSemantics, Realm, RegisterVm, SandboxLimits, ScriptError, ScriptModule,
-    ScriptValue, copy_frozen_module, freeze_module,
+    FrozenModule, HostCallback, LangSemantics, Realm, RegisterVm, SandboxLimits, ScriptError,
+    ScriptModule, ScriptValue, copy_frozen_module, freeze_module,
 }
 import std.bytes.{ByteSize}
 import std.collections.{Vec}
 import std.err.{TrapInfo, isolate}
-import std.mem.{ArenaMgr, FrozenIsland}
+import std.mem.{ArenaMgr}
 
 // Snapshot diagnostics into the caller's current memory scope while the realm
 // arena (or compilation scratch arena) is still alive.
@@ -46,8 +46,8 @@ impl TsRuntime {
         return TsRuntime.with_limits(SandboxLimits.default_limits(), 16 * 1024 * 1024)
     }
 
-    pub fn with_limits(limits: SandboxLimits, arena_budget_bytes: i64) -> Result[TsRuntime, ScriptError] {
-        let arena = ArenaMgr.create(ByteSize.b(builtin.lossy_to[u64](arena_budget_bytes)))
+    @no_suspend
+    fn with_arena(arena: ArenaMgr, limits: SandboxLimits, arena_budget_bytes: i64) -> Result[TsRuntime, ScriptError] {
         let runtime_res: Result[TsRuntime, ScriptError] = with (mem: arena) {
             let mut realm = Realm.create(limits)
             let installed = install_ts_intrinsics(mut realm)
@@ -64,10 +64,17 @@ impl TsRuntime {
         }
         return match move runtime_res {
             Ok(move rt) => Ok(move rt),
+            Err(err) => Err(copy_error(err)),
+        }
+    }
+
+    pub fn with_limits(limits: SandboxLimits, arena_budget_bytes: i64) -> Result[TsRuntime, ScriptError] {
+        let arena = ArenaMgr.create(ByteSize.b(builtin.lossy_to[u64](arena_budget_bytes)))
+        return match TsRuntime.with_arena(arena, limits, arena_budget_bytes) {
+            Ok(move rt) => Ok(move rt),
             Err(err) => {
-                let copied = copy_error(err)
                 arena.destroy()
-                Err(copied)
+                Err(err)
             },
         }
     }
@@ -134,10 +141,10 @@ impl TsRuntime {
     }
 
     // Pass a retained share to keep using the same frozen module in other realms.
-    pub fn eval_frozen_module(mut self, move frozen: FrozenIsland[ScriptModule]) -> Result[ScriptValue, ScriptError] {
+    pub fn eval_frozen_module(mut self, move frozen: FrozenModule) -> Result[ScriptValue, ScriptError] {
         let arena = self.string_arena
         let result = with (mem: arena) {
-            let module = copy_frozen_module(move frozen)
+            let module = copy_frozen_module(move frozen)?
             self.run_module(move module)
         }
         return match result {
@@ -156,16 +163,22 @@ impl TsRuntime {
         let _drop_vm = move vm
         arena.destroy()
     }
+
+    @no_suspend
+    fn destroy_vm_only(move self) -> void {
+        let TsRuntime { string_arena: _arena, vm: vm } = move self
+        let _drop_vm = move vm
+    }
 }
 
-// Compile TypeScript 7.0 / ES2026 source once into an immutable cross-fiber FrozenIsland.
-pub fn compile_frozen_ts(name: String, source: String, island_budget: i64) -> Result[FrozenIsland[ScriptModule], ScriptError] {
+// Compile TypeScript 7.0 / ES2026 source once into an immutable cross-fiber FrozenModule slab.
+pub fn compile_frozen_ts(name: String, source: String, island_budget: i64) -> Result[FrozenModule, ScriptError] {
     let arena = ArenaMgr.create(ByteSize.b(8 * 1024 * 1024))
     let compiled = with (mem: arena) {
         compile_ts_module(name, source)
     }
-    let out: Result[FrozenIsland[ScriptModule], ScriptError] = match compiled {
-        Ok(module) => Ok(freeze_module(island_budget, module)),
+    let out: Result[FrozenModule, ScriptError] = match compiled {
+        Ok(module) => freeze_module(island_budget, module),
         Err(err) => Err(copy_error(err)),
     }
     arena.destroy()
@@ -175,9 +188,12 @@ pub fn compile_frozen_ts(name: String, source: String, island_budget: i64) -> Re
 // Run a one-shot sandboxed TypeScript evaluation inside `std.err.isolate` with strict fuel & object limits,
 // returning a pure Keel String snapshot and releasing 100% of Realm memory before returning.
 pub fn eval_ts_sandboxed(code: String, fuel: i64, max_objects: i64) -> Result[String, String] {
+    let arena_budget = 4 * 1024 * 1024
+    let arena = ArenaMgr.create(ByteSize.b(builtin.lossy_to[u64](arena_budget)))
+    defer arena.destroy()
     let iso_res: Result[Result[String, String], TrapInfo] = isolate(|| -> Result[String, String] {
         let limits = SandboxLimits { fuel: fuel, max_call_depth: 128, max_objects: max_objects }
-        let mut rt = TsRuntime.with_limits(limits, 4 * 1024 * 1024) catch err {
+        let mut rt = TsRuntime.with_arena(arena, limits, arena_budget) catch err {
             return Err(err.format())
         }
         let val_res = rt.eval_to_string(code)
@@ -185,7 +201,7 @@ pub fn eval_ts_sandboxed(code: String, fuel: i64, max_objects: i64) -> Result[St
             Ok(s) => Ok("" + s),
             Err(err) => Err(err.format()),
         }
-        rt.destroy()
+        rt.destroy_vm_only()
         return out
     })
     let inner = iso_res catch trap { return Err("RuntimeTrap: " + trap.message) }

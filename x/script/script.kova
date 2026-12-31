@@ -12,30 +12,595 @@ import heap
 import host
 import vm
 
-import std.bytes.{ByteSize}
 import std.collections.{HashMap, Vec}
-import std.mem.{FrozenIsland, MutIsland}
 
-// Copy every buffer into the active manager. Bytecode uses numeric atom IDs,
-// so preserve the exact ordering of the source table, including symbols.
-fn copy_module(module: ScriptModule) -> ScriptModule {
-    return module.clone_module()
+extern "C" fn keel_island_create(budget: i64) -> *mut void
+extern "C" fn keel_island_root_fits_budget(budget: i64, size: usize, align: usize) -> bool
+extern "C" fn keel_island_set_root(handle: *mut void, root: *mut void) -> void
+extern "C" fn keel_island_get_root(handle: *mut void) -> *mut void
+extern "C" fn keel_island_get_manager(handle: *mut void) -> *mut void
+extern "C" fn keel_chunk_mgr_alloc_aligned(handle: *mut void, size: usize, align: usize) -> *mut void
+extern "C" fn keel_island_freeze(handle: *mut void) -> *mut void
+extern "C" fn keel_island_retain_frozen(handle: *mut void) -> *mut void
+extern "C" fn keel_island_release_frozen(handle: *mut void) -> void
+extern "C" fn keel_island_destroy(handle: *mut void) -> void
+
+const KSM_MAGIC: u32 = 0x4b534d31
+const KSM_VERSION: u32 = 1
+const KSM_HEADER_BYTES: i64 = 16
+
+fn frozen_error(kind: ScriptErrKind, name: String, message: String) -> ScriptError {
+    return ScriptError.runtime(kind, name, message)
 }
 
-// The caller owns the input module. The island owns a deep copy of its buffers.
-pub fn freeze_module(budget_bytes: i64, module: ScriptModule) -> FrozenIsland[ScriptModule] {
-    let island = MutIsland[ScriptModule].create_with_budget(
-        ByteSize.b(builtin.lossy_to[u64](budget_bytes)),
-        ScriptModule.empty(),
-    )
-    island.with_mut(|root: ref mut ScriptModule| -> void {
-        *root = copy_module(module)
+fn slab_corrupt(message: String) -> ScriptError {
+    return frozen_error(ScriptErrKind.HostError, "SnapshotError", message)
+}
+
+// ============================================================================
+// Bounds-checked little-endian serializer / deserializer for ScriptModule
+// ============================================================================
+
+struct SlabWriter {
+    bytes: Vec[u8],
+}
+
+impl SlabWriter {
+    fn create(cap: i64) -> SlabWriter {
+        return SlabWriter { bytes: Vec[u8].with_capacity(cap) }
+    }
+
+    fn write_u8(mut self, v: u8) -> void {
+        self.bytes.push(v)
+    }
+
+    fn write_bool(mut self, v: bool) -> void {
+        self.bytes.push(if v { 1 } else { 0 })
+    }
+
+    fn write_u16(mut self, v: u16) -> void {
+        self.bytes.push((v & 0xff) as u8)
+        self.bytes.push(((v >> 8) & 0xff) as u8)
+    }
+
+    fn write_u32(mut self, v: u32) -> void {
+        self.bytes.push((v & 0xff) as u8)
+        self.bytes.push(((v >> 8) & 0xff) as u8)
+        self.bytes.push(((v >> 16) & 0xff) as u8)
+        self.bytes.push(((v >> 24) & 0xff) as u8)
+    }
+
+    fn write_i32(mut self, v: i32) -> void {
+        self.write_u32(builtin.bitcast[u32](v))
+    }
+
+    fn write_u64(mut self, v: u64) -> void {
+        self.write_u32((v & 0xffffffff) as u32)
+        self.write_u32(((v >> 32) & 0xffffffff) as u32)
+    }
+
+    fn write_i64(mut self, v: i64) -> void {
+        self.write_u64(builtin.bitcast[u64](v))
+    }
+
+    fn write_str(mut self, s: String) -> void {
+        let len = unsafe { keel_str_byte_len(s) }
+        self.write_u32(len as u32)
+        let mut i = 0
+        while i < len {
+            self.bytes.push((unsafe { keel_str_byte_at(s, i) } & 0xff) as u8)
+            i += 1
+        }
+    }
+
+    fn write_value(mut self, v: ScriptValue) -> void {
+        self.write_u8(v.tag)
+        self.write_u8(v.flags)
+        self.write_u16(v.extra)
+        self.write_u32(v.aux)
+        self.write_i64(v.payload)
+    }
+
+    fn write_instr(mut self, ins: Instr) -> void {
+        self.write_u8(ins.op)
+        self.write_u8(ins.flags)
+        self.write_u16(ins.a)
+        self.write_u16(ins.b)
+        self.write_u16(ins.c)
+        self.write_i64(ins.imm)
+        self.write_i32(ins.span_offset)
+    }
+}
+
+struct SlabReader {
+    base: i64,
+    total: i64,
+    pos: i64,
+}
+
+impl SlabReader {
+    fn create(base: i64, total: i64) -> SlabReader {
+        return SlabReader { base: base, total: total, pos: 0 }
+    }
+
+    fn ensure(self, need: i64) -> Result[void, ScriptError] {
+        if need < 0 || self.pos < 0 || self.pos > self.total || need > self.total - self.pos {
+            return Err(slab_corrupt("frozen module slab is truncated"))
+        }
+        return Ok(void)
+    }
+
+    fn read_u8(mut self) -> Result[u8, ScriptError] {
+        self.ensure(1)?
+        let b = unsafe { ptr_load[u8](self.base, self.pos) }
+        self.pos += 1
+        return Ok(b)
+    }
+
+    fn read_bool(mut self) -> Result[bool, ScriptError] {
+        let b = self.read_u8()?
+        if b > 1 {
+            return Err(slab_corrupt("invalid boolean byte in frozen module"))
+        }
+        return Ok(b != 0)
+    }
+
+    fn read_u16(mut self) -> Result[u16, ScriptError] {
+        let b0 = self.read_u8()? as u16
+        let b1 = self.read_u8()? as u16
+        return Ok(b0 | (b1 << 8))
+    }
+
+    fn read_u32(mut self) -> Result[u32, ScriptError] {
+        let b0 = self.read_u8()? as u32
+        let b1 = self.read_u8()? as u32
+        let b2 = self.read_u8()? as u32
+        let b3 = self.read_u8()? as u32
+        return Ok(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+    }
+
+    fn read_i32(mut self) -> Result[i32, ScriptError] {
+        return Ok(builtin.bitcast[i32](self.read_u32()?))
+    }
+
+    fn read_u64(mut self) -> Result[u64, ScriptError] {
+        let lo = self.read_u32()? as u64
+        let hi = self.read_u32()? as u64
+        return Ok(lo | (hi << 32))
+    }
+
+    fn read_i64(mut self) -> Result[i64, ScriptError] {
+        return Ok(builtin.bitcast[i64](self.read_u64()?))
+    }
+
+    fn read_str(mut self) -> Result[String, ScriptError] {
+        let len = self.read_u32()? as i64
+        self.ensure(len)?
+        let buf = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buf) } }
+        let mut i = 0
+        while i < len {
+            let b = unsafe { ptr_load[u8](self.base, self.pos + i) }
+            unsafe { keel_buf_push_byte(buf, b as i64) }
+            i += 1
+        }
+        self.pos += len
+        return Ok(unsafe { keel_buf_as_str(buf) } + "")
+    }
+
+    fn read_value(mut self) -> Result[ScriptValue, ScriptError] {
+        let tag = self.read_u8()?
+        let flags = self.read_u8()?
+        let extra = self.read_u16()?
+        let aux = self.read_u32()?
+        let payload = self.read_i64()?
+        return Ok(ScriptValue { tag: tag, flags: flags, extra: extra, aux: aux, payload: payload })
+    }
+
+    fn read_instr(mut self) -> Result[Instr, ScriptError] {
+        let op = self.read_u8()?
+        let flags = self.read_u8()?
+        let a = self.read_u16()?
+        let b = self.read_u16()?
+        let c = self.read_u16()?
+        let imm = self.read_i64()?
+        let span_offset = self.read_i32()?
+        return Ok(Instr { op: op, flags: flags, a: a, b: b, c: c, imm: imm, span_offset: span_offset })
+    }
+}
+
+fn serialize_module(module: ScriptModule) -> Result[Vec[u8], ScriptError] {
+    let mut w = SlabWriter.create(256)
+    // Reserve header (magic, version, total_bytes).
+    w.write_u32(KSM_MAGIC)
+    w.write_u32(KSM_VERSION)
+    w.write_u64(0)
+
+    // Metadata
+    w.write_str(module.name)
+    w.write_bool(module.is_module)
+    if let Some(inst_fn) = module.instantiate_func {
+        w.write_bool(true)
+        w.write_u32(inst_fn)
+    } else {
+        w.write_bool(false)
+        w.write_u32(0)
+    }
+    w.write_u32(module.entry_func)
+    w.write_u32(module.total_ic_slots)
+
+    // AtomTable (preserving exact index ordering)
+    let str_len = module.atoms.strings.len()
+    if str_len != module.atoms.ascii_flags.len() {
+        return Err(slab_corrupt("atom table string/ascii flag length mismatch"))
+    }
+    w.write_u32(str_len as u32)
+    let mut i = 0
+    while i < str_len {
+        w.write_str(module.atoms.strings.as_slice()[i])
+        w.write_u8(module.atoms.ascii_flags.iter_get(i))
+        i += 1
+    }
+    let sym_len = module.atoms.sym_descriptions.len()
+    w.write_u32(sym_len as u32)
+    i = 0
+    while i < sym_len {
+        w.write_str(module.atoms.sym_descriptions.as_slice()[i])
+        i += 1
+    }
+    let g_len = module.atoms.global_sym_map.len()
+    w.write_u32(g_len as u32)
+    i = 0
+    while i < g_len {
+        if let Some(entry) = module.atoms.global_sym_map.entry_at(i) {
+            w.write_str("" + entry.key[0])
+            w.write_i64(entry.value[0])
+        } else {
+            return Err(slab_corrupt("atom global symbol map entry missing during serialization"))
+        }
+        i += 1
+    }
+
+    // Constants
+    let c_len = module.constants.len()
+    w.write_u32(c_len as u32)
+    i = 0
+    while i < c_len {
+        w.write_value(module.constants.iter_get(i))
+        i += 1
+    }
+
+    // Functions
+    let f_len = module.funcs.len()
+    w.write_u32(f_len as u32)
+    i = 0
+    while i < f_len {
+        let f_slice = module.funcs.as_slice()
+        w.write_u32(f_slice[i].name_atom)
+        w.write_u16(f_slice[i].param_count)
+        w.write_u16(f_slice[i].reg_count)
+        let mut fflags: u8 = 0
+        if f_slice[i].is_arrow { fflags |= 1 }
+        if f_slice[i].is_async { fflags |= 2 }
+        if f_slice[i].is_generator { fflags |= 4 }
+        if f_slice[i].is_constructor { fflags |= 8 }
+        if f_slice[i].is_derived_ctor { fflags |= 16 }
+        w.write_u8(fflags)
+        w.write_u32(f_slice[i].ic_count)
+
+        let code_len = f_slice[i].code.len()
+        w.write_u32(code_len as u32)
+        let mut ci = 0
+        while ci < code_len {
+            w.write_instr(f_slice[i].code.iter_get(ci))
+            ci += 1
+        }
+        let uv_len = f_slice[i].upvals.len()
+        w.write_u32(uv_len as u32)
+        let mut ui = 0
+        while ui < uv_len {
+            let uv = f_slice[i].upvals.iter_get(ui)
+            w.write_bool(uv.is_local)
+            w.write_u16(uv.index)
+            ui += 1
+        }
+        i += 1
+    }
+
+    // Imports
+    let imp_len = module.imports.len()
+    w.write_u32(imp_len as u32)
+    i = 0
+    while i < imp_len {
+        let imp = module.imports.iter_get(i)
+        w.write_u32(imp.spec_atom)
+        w.write_u32(imp.imported_atom)
+        w.write_u32(imp.local_atom)
+        w.write_bool(imp.is_json)
+        w.write_bool(imp.is_namespace)
+        i += 1
+    }
+
+    // Exports
+    let exp_len = module.exports.len()
+    w.write_u32(exp_len as u32)
+    i = 0
+    while i < exp_len {
+        let exp = module.exports.iter_get(i)
+        w.write_u32(exp.exported_atom)
+        w.write_u32(exp.local_atom)
+        i += 1
+    }
+
+    // LineMap (debug/source info)
+    let lm_len = module.line_map.line_starts.len()
+    w.write_u32(lm_len as u32)
+    i = 0
+    while i < lm_len {
+        w.write_i64(module.line_map.line_starts.iter_get(i))
+        i += 1
+    }
+
+    // Patch total_bytes in header (offsets 8..16, little-endian u64).
+    let total = w.bytes.len() as u64
+    let mut k = 0
+    while k < 8 {
+        let _ = w.bytes.set(8 + k, ((total >> ((k * 8) as u64)) & 0xff) as u8)
+        k += 1
+    }
+    return Ok(move w.bytes)
+}
+
+fn deserialize_module(base: i64, total: i64) -> Result[ScriptModule, ScriptError] {
+    if total < KSM_HEADER_BYTES {
+        return Err(slab_corrupt("frozen module slab smaller than header"))
+    }
+    let mut r = SlabReader.create(base, total)
+    let magic = r.read_u32()?
+    if magic != KSM_MAGIC {
+        return Err(slab_corrupt("invalid frozen module magic"))
+    }
+    let version = r.read_u32()?
+    if version != KSM_VERSION {
+        return Err(slab_corrupt("unsupported frozen module version"))
+    }
+    let declared = r.read_u64()?
+    if declared != (total as u64) {
+        return Err(slab_corrupt("frozen module declared length mismatch"))
+    }
+
+    let name = r.read_str()?
+    let is_module = r.read_bool()?
+    let has_inst = r.read_bool()?
+    let inst_val = r.read_u32()?
+    let instantiate_func: Option[u32] = if has_inst { Some(inst_val) } else { None }
+    let entry_func = r.read_u32()?
+    let total_ic_slots = r.read_u32()?
+
+    // AtomTable
+    let str_len = r.read_u32()? as i64
+    let mut strings = Vec[String].with_capacity(str_len)
+    let mut ascii_flags = Vec[u8].with_capacity(str_len)
+    let mut map = HashMap[String, i64].with_capacity(str_len)
+    let mut i = 0
+    while i < str_len {
+        let s = r.read_str()?
+        let asc = r.read_u8()?
+        strings.push("" + s)
+        ascii_flags.push(asc)
+        let _ = map.insert(s, i)
+        i += 1
+    }
+    let sym_len = r.read_u32()? as i64
+    let mut sym_descriptions = Vec[String].with_capacity(sym_len)
+    i = 0
+    while i < sym_len {
+        sym_descriptions.push(r.read_str()?)
+        i += 1
+    }
+    let g_len = r.read_u32()? as i64
+    let mut global_sym_map = HashMap[String, i64].with_capacity(g_len)
+    i = 0
+    while i < g_len {
+        let k = r.read_str()?
+        let v = r.read_i64()?
+        let _ = global_sym_map.insert(k, v)
+        i += 1
+    }
+
+    // Constants
+    let c_len = r.read_u32()? as i64
+    let mut constants = Vec[ScriptValue].with_capacity(c_len)
+    i = 0
+    while i < c_len {
+        constants.push(r.read_value()?)
+        i += 1
+    }
+
+    // Functions
+    let f_len = r.read_u32()? as i64
+    let mut funcs = Vec[CompiledFunc].with_capacity(f_len)
+    i = 0
+    while i < f_len {
+        let name_atom = r.read_u32()?
+        let param_count = r.read_u16()?
+        let reg_count = r.read_u16()?
+        let fflags = r.read_u8()?
+        let ic_count = r.read_u32()?
+        let code_len = r.read_u32()? as i64
+        let mut code = Vec[Instr].with_capacity(code_len)
+        let mut ci = 0
+        while ci < code_len {
+            code.push(r.read_instr()?)
+            ci += 1
+        }
+        let uv_len = r.read_u32()? as i64
+        let mut upvals = Vec[UpvalDesc].with_capacity(uv_len)
+        let mut ui = 0
+        while ui < uv_len {
+            let is_local = r.read_bool()?
+            let index = r.read_u16()?
+            upvals.push(UpvalDesc { is_local: is_local, index: index })
+            ui += 1
+        }
+        funcs.push(CompiledFunc {
+            name_atom: name_atom,
+            param_count: param_count,
+            reg_count: reg_count,
+            is_arrow: (fflags & 1) != 0,
+            is_async: (fflags & 2) != 0,
+            is_generator: (fflags & 4) != 0,
+            is_constructor: (fflags & 8) != 0,
+            is_derived_ctor: (fflags & 16) != 0,
+            ic_count: ic_count,
+            code: move code,
+            upvals: move upvals,
+        })
+        i += 1
+    }
+
+    // Imports
+    let imp_len = r.read_u32()? as i64
+    let mut imports = Vec[ImportBinding].with_capacity(imp_len)
+    i = 0
+    while i < imp_len {
+        imports.push(ImportBinding {
+            spec_atom: r.read_u32()?,
+            imported_atom: r.read_u32()?,
+            local_atom: r.read_u32()?,
+            is_json: r.read_bool()?,
+            is_namespace: r.read_bool()?,
+        })
+        i += 1
+    }
+
+    // Exports
+    let exp_len = r.read_u32()? as i64
+    let mut exports = Vec[ExportBinding].with_capacity(exp_len)
+    i = 0
+    while i < exp_len {
+        exports.push(ExportBinding {
+            exported_atom: r.read_u32()?,
+            local_atom: r.read_u32()?,
+        })
+        i += 1
+    }
+
+    // LineMap
+    let lm_len = r.read_u32()? as i64
+    let mut line_starts = Vec[i64].with_capacity(lm_len)
+    i = 0
+    while i < lm_len {
+        line_starts.push(r.read_i64()?)
+        i += 1
+    }
+
+    if r.pos != total {
+        return Err(slab_corrupt("trailing bytes in frozen module slab"))
+    }
+
+    return Ok(ScriptModule {
+        name: name,
+        atoms: AtomTable {
+            strings: move strings,
+            ascii_flags: move ascii_flags,
+            map: move map,
+            sym_descriptions: move sym_descriptions,
+            global_sym_map: move global_sym_map,
+        },
+        constants: move constants,
+        funcs: move funcs,
+        imports: move imports,
+        exports: move exports,
+        is_module: is_module,
+        line_map: LineMap { line_starts: move line_starts },
+        instantiate_func: instantiate_func,
+        entry_func: entry_func,
+        total_ic_slots: total_ic_slots,
     })
-    return island.freeze()
 }
 
-// Put a realm-owned copy in the current arena. The transfer consumes one
-// frozen share, so the realm can continue to run closures after it is released.
-pub fn copy_frozen_module(move frozen: FrozenIsland[ScriptModule]) -> ScriptModule {
-    return frozen.root().clone_module()
+// ============================================================================
+// FrozenModule: flat serialized ScriptModule slab 100% inside a keel_island_t
+// ============================================================================
+
+@unique
+pub struct FrozenModule {
+    island: *mut void,
+    byte_len: i64,
+}
+
+impl FrozenModule {
+    pub fn retain(self) -> FrozenModule {
+        return FrozenModule {
+            island: unsafe { keel_island_retain_frozen(self.island) },
+            byte_len: self.byte_len,
+        }
+    }
+
+    pub fn len(self) -> i64 {
+        return self.byte_len
+    }
+
+    pub fn destroy(move self) -> void {
+        let FrozenModule { island: handle, byte_len: _bl } = move self
+        unsafe { keel_island_release_frozen(handle) }
+    }
+}
+
+impl Drop for FrozenModule {
+    fn drop(move self) -> void {
+        unsafe { keel_island_release_frozen(self.island) }
+    }
+}
+
+// Freeze a ScriptModule into an immutable cross-fiber flat byte slab owned 100%
+// by the island's chunk manager (zero global-heap Vecs survive inside the island).
+pub fn freeze_module(budget_bytes: i64, module: ScriptModule) -> Result[FrozenModule, ScriptError] {
+    if budget_bytes <= 0 {
+        return Err(frozen_error(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "frozen module island budget must be positive"))
+    }
+    let blob = serialize_module(module)?
+    let total = blob.len()
+    if total < KSM_HEADER_BYTES || total > budget_bytes {
+        return Err(frozen_error(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "frozen module exceeds island budget"))
+    }
+    let size = builtin.lossy_to[usize](total)
+    if !unsafe { keel_island_root_fits_budget(budget_bytes, size, 8) } {
+        return Err(frozen_error(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "frozen module exceeds island budget"))
+    }
+    let island = unsafe { keel_island_create(budget_bytes) }
+    if builtin.addr(island) == 0 {
+        return Err(frozen_error(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "failed to create frozen module island"))
+    }
+    let mgr = unsafe { keel_island_get_manager(island) }
+    let raw = unsafe { keel_chunk_mgr_alloc_aligned(mgr, size, 8) }
+    if builtin.addr(raw) == 0 {
+        unsafe { keel_island_destroy(island) }
+        return Err(frozen_error(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "frozen module allocation exceeded island budget"))
+    }
+    let dst = builtin.lossy_to[i64](builtin.addr(raw))
+    let src = blob.as_slice()
+    let mut i = 0
+    while i < total {
+        unsafe { ptr_store[u8](dst, i, src[i]) }
+        i += 1
+    }
+    unsafe { keel_island_set_root(island, raw) }
+    let frozen = unsafe { keel_island_freeze(island) }
+    return Ok(FrozenModule { island: frozen, byte_len: total })
+}
+
+// Deserialize a FrozenModule into a fresh realm-owned ScriptModule allocated in
+// the caller's active manager. Consumes one frozen share via Drop.
+pub fn copy_frozen_module(move frozen: FrozenModule) -> Result[ScriptModule, ScriptError] {
+    if builtin.addr(frozen.island) == 0 {
+        return Err(slab_corrupt("frozen module handle is null"))
+    }
+    let root = unsafe { keel_island_get_root(frozen.island) }
+    if builtin.addr(root) == 0 {
+        return Err(slab_corrupt("frozen module root is null"))
+    }
+    let base = builtin.lossy_to[i64](builtin.addr(root))
+    return deserialize_module(base, frozen.byte_len)
 }

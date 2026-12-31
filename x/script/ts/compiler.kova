@@ -3064,54 +3064,55 @@ impl ModuleCompiler {
 
 // Evacuate a compiled ScriptModule out of the temporary parse ArenaMgr into owned heap containers
 // (and into the caller's active string arena if present), allowing O(1) parse_arena.destroy().
+fn compile_ts_module_inner(file: String, source: String) -> Result[ScriptModule, ScriptError] {
+    let lmap = LineMap.build(source)
+    let toks = tokenize_ts(file, source, lmap)?
+    let cur = TokenCursor.create(file, move toks, lmap.clone())
+    let ast = AstArena.create()
+    let mut parser = TsParser.create(move cur, move ast)
+    parser.parse_program()?
+
+    let mut ctrs = Vec[i64].with_capacity(2)
+    ctrs.push(0)
+    ctrs.push(0)
+    let is_mod = parser.ast.is_module.iter_get(0) != 0
+    let mut mc = ModuleCompiler {
+        file: "" + file,
+        ast: move parser.ast,
+        atoms: AtomTable.create(),
+        constants: Vec[ScriptValue].with_capacity(32),
+        funcs: Vec[CompiledFunc].with_capacity(8),
+        imports: Vec[ImportBinding].new(),
+        exports: Vec[ExportBinding].new(),
+        active_frames: Vec[FuncState].with_capacity(4),
+        priv_scopes: Vec[Vec[PrivEntry]].new(),
+        counters: ctrs,
+    }
+    let entries = mc.compile_program()?
+    let total_ic = mc.counters.iter_get(0) as u32
+    return Ok(ScriptModule {
+        name: "" + file,
+        atoms: move mc.atoms,
+        constants: move mc.constants,
+        funcs: move mc.funcs,
+        imports: move mc.imports,
+        exports: move mc.exports,
+        is_module: is_mod,
+        line_map: move lmap,
+        instantiate_func: Some(entries.instantiate),
+        entry_func: entries.body,
+        total_ic_slots: total_ic,
+    })
+}
+
 pub fn compile_ts_module(file: String, source: String) -> Result[ScriptModule, ScriptError] {
     let parse_arena = ArenaMgr.create(ByteSize.b(8 * 1024 * 1024))
-
+    defer parse_arena.destroy()
     let scratch_res: Result[ScriptModule, ScriptError] = with (mem: parse_arena) {
-        let lmap = LineMap.build(source)
-        let toks = tokenize_ts(file, source, lmap)?
-        let cur = TokenCursor.create(file, move toks, lmap.clone())
-        let ast = AstArena.create()
-        let mut parser = TsParser.create(move cur, move ast)
-        parser.parse_program()?
-
-        let mut ctrs = Vec[i64].with_capacity(2)
-        ctrs.push(0)
-        ctrs.push(0)
-        let is_mod = parser.ast.is_module.iter_get(0) != 0
-        let mut mc = ModuleCompiler {
-            file: "" + file,
-            ast: move parser.ast,
-            atoms: AtomTable.create(),
-            constants: Vec[ScriptValue].with_capacity(32),
-            funcs: Vec[CompiledFunc].with_capacity(8),
-            imports: Vec[ImportBinding].new(),
-            exports: Vec[ExportBinding].new(),
-            active_frames: Vec[FuncState].with_capacity(4),
-            priv_scopes: Vec[Vec[PrivEntry]].new(),
-            counters: ctrs,
-        }
-        let entries = mc.compile_program()?
-        let total_ic = mc.counters.iter_get(0) as u32
-        Ok(ScriptModule {
-            name: "" + file,
-            atoms: move mc.atoms,
-            constants: move mc.constants,
-            funcs: move mc.funcs,
-            imports: move mc.imports,
-            exports: move mc.exports,
-            is_module: is_mod,
-            line_map: move lmap,
-            instantiate_func: Some(entries.instantiate),
-            entry_func: entries.body,
-            total_ic_slots: total_ic,
-        })
+        compile_ts_module_inner(file, source)
     }
-
-    let out: Result[ScriptModule, ScriptError] = match scratch_res {
+    return match scratch_res {
         Ok(raw_mod) => Ok(raw_mod.clone_module()),
         Err(err) => Err(err.clone()),
     }
-    parse_arena.destroy()
-    return out
 }

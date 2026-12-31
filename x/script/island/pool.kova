@@ -8,10 +8,9 @@
 package x.script.island.pool
 
 import std.bytes.{Bytes}
-import std.mem.{FrozenIsland}
 import std.sync.{Channel}
 
-import x.script.{SandboxLimits, ScriptErrKind, ScriptError, ScriptModule, ScriptValue, freeze_module}
+import x.script.{FrozenModule, SandboxLimits, ScriptErrKind, ScriptError, ScriptModule, ScriptValue, freeze_module}
 
 pub const KSBC_MAGIC_0: u8 = 0x4b
 pub const KSBC_MAGIC_1: u8 = 0x53
@@ -45,14 +44,15 @@ fn snapshot_unimplemented(operation: String) -> ScriptError {
 
 @unique
 pub struct CompiledBundle {
-    frozen: FrozenIsland[ScriptModule],
+    frozen: FrozenModule,
 }
 
 impl CompiledBundle {
-    // ScriptModule is copyable: borrow it and freeze an independent deep copy.
-    // The caller remains responsible for destroying the original module.
-    pub fn from_module(module: ScriptModule) -> CompiledBundle {
-        return CompiledBundle { frozen: freeze_module(KSBC_ISLAND_BUDGET, module) }
+    // Serialize and freeze an independent copy of module inside its own island slab.
+    // The caller remains responsible for the original module.
+    pub fn from_module(module: ScriptModule) -> Result[CompiledBundle, ScriptError] {
+        let frozen = freeze_module(KSBC_ISLAND_BUDGET, module)?
+        return Ok(CompiledBundle { frozen: move frozen })
     }
 
     pub fn destroy(move self) -> void {
@@ -69,11 +69,11 @@ impl CompiledBundle {
 
 @unique
 pub struct FrozenBundle {
-    frozen: FrozenIsland[ScriptModule],
+    frozen: FrozenModule,
 }
 
 impl FrozenBundle {
-    pub fn retain(self) -> FrozenIsland[ScriptModule] {
+    pub fn retain(self) -> FrozenModule {
         return self.frozen.retain()
     }
 
