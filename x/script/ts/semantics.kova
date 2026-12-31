@@ -1067,7 +1067,7 @@ impl LangSemantics for TsSemantics {
         }
 
         // 2. Object static & prototype methods
-        if builtin_id >= BI_OBJECT_CTOR && builtin_id <= BI_OBJECT_HAS_OWN_PROP {
+        if builtin_id >= BI_OBJECT_CTOR && builtin_id <= BI_OBJECT_GET_OWN_PROP_DESC {
             return dispatch_object_builtin(self, vm, builtin_id, this_val, args)
         }
 
@@ -1764,6 +1764,41 @@ fn dispatch_object_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this_
     if bid == BI_OBJECT_IS_EXTENSIBLE {
         if !a0.is_object() { return Ok(ScriptValue.from_bool(false)) }
         return Ok(ScriptValue.from_bool((vm.realm.objects.as_slice()[a0.obj_id() as i64].flags & OBJ_EXTENSIBLE) != 0))
+    }
+    if bid == BI_OBJECT_GET_OWN_PROP_DESC {
+        if !a0.is_object() { return Ok(ScriptValue.undefined()) }
+        let oid = a0.obj_id()
+        let oidx = oid as i64
+        let key = sem.to_prop_key(vm, arg_at(args, 1))?
+        let shid = vm.realm.objects.as_slice()[oidx].shape_id
+        let flags = vm.realm.objects.as_slice()[oidx].flags
+        let prop = match vm.realm.shapes.find_prop(shid, key) {
+            Some(p) => p,
+            None => return Ok(ScriptValue.undefined()),
+        }
+        let desc_obj = vm.realm.alloc_ordinary()?
+        let mut attrs = prop.attrs
+        if (flags & OBJ_SEALED) != 0 { attrs &= ~PROP_CONFIGURABLE }
+        if (flags & OBJ_FROZEN) != 0 { attrs &= ~PROP_WRITABLE }
+        let k_enum = vm.realm.atoms.intern("enumerable")
+        let k_conf = vm.realm.atoms.intern("configurable")
+        if (attrs & PROP_ACCESSOR) != 0 {
+            let acc_idx = vm.realm.objects.as_slice()[oidx].slots.iter_get(prop.slot as i64).payload
+            let pair = vm.realm.objects.as_slice()[oidx].accessors.iter_get(acc_idx)
+            let k_get = vm.realm.atoms.intern("get")
+            let k_set = vm.realm.atoms.intern("set")
+            vm.realm.define_own_prop(desc_obj, k_get, pair.getter, PROP_DEFAULT)?
+            vm.realm.define_own_prop(desc_obj, k_set, pair.setter, PROP_DEFAULT)?
+        } else {
+            let val = vm.realm.objects.as_slice()[oidx].slots.iter_get(prop.slot as i64)
+            let k_val = vm.realm.atoms.intern("value")
+            let k_writ = vm.realm.atoms.intern("writable")
+            vm.realm.define_own_prop(desc_obj, k_val, val, PROP_DEFAULT)?
+            vm.realm.define_own_prop(desc_obj, k_writ, ScriptValue.from_bool((attrs & PROP_WRITABLE) != 0), PROP_DEFAULT)?
+        }
+        vm.realm.define_own_prop(desc_obj, k_enum, ScriptValue.from_bool((attrs & PROP_ENUMERABLE) != 0), PROP_DEFAULT)?
+        vm.realm.define_own_prop(desc_obj, k_conf, ScriptValue.from_bool((attrs & PROP_CONFIGURABLE) != 0), PROP_DEFAULT)?
+        return Ok(ScriptValue.from_object(desc_obj))
     }
     if bid == BI_OBJECT_DEFINE_PROP {
         if !a0.is_object() { return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Object.defineProperty called on non-object")) }
@@ -3701,9 +3736,13 @@ fn dispatch_binary_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this_
         if bid == BI_UINT8_TO_HEX { return uint8_to_hex(vm, oid) }
         let opts = arg_at(args, 0)
         let url_safe = base64_url_alphabet(vm, opts)?
-        let _k_omit = vm.realm.atoms.intern("omitPadding")
-        let _omit_v = vm.get_prop_fast_or_slow(opts, _k_omit, -1)?
-        let omit_pad = !opts.is_undefined() && sem.is_truthy(vm.realm, _omit_v)
+        let omit_pad = if opts.is_undefined() {
+            false
+        } else {
+            let _k_omit = vm.realm.atoms.intern("omitPadding")
+            let _omit_v = vm.get_prop_fast_or_slow(opts, _k_omit, -1)?
+            sem.is_truthy(vm.realm, _omit_v)
+        }
         if !typed_array_in_bounds(vm, oid) {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Uint8Array is out of bounds"))
         }
@@ -3954,6 +3993,7 @@ pub fn install_ts_intrinsics(mut realm: Realm) -> Result[void, ScriptError] {
     put_method(realm, obj_ctor, "hasOwn", BI_OBJECT_HAS_OWN)?
     put_method(realm, obj_ctor, "groupBy", BI_OBJECT_GROUP_BY)?
     put_method(realm, obj_ctor, "defineProperty", BI_OBJECT_DEFINE_PROP)?
+    put_method(realm, obj_ctor, "getOwnPropertyDescriptor", BI_OBJECT_GET_OWN_PROP_DESC)?
     realm.set_global("Object", ScriptValue.from_object(obj_ctor), false)
 
     // Function.prototype
