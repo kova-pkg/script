@@ -3108,8 +3108,10 @@ pub fn compile_ts_module(file: String, source: String) -> Result[ScriptModule, S
         })
     }
 
-    return match scratch_res {
+    let out: Result[ScriptModule, ScriptError] = match scratch_res {
         Ok(raw_mod) => Ok(raw_mod.clone_module()),
         Err(err) => Err(err.clone()),
     }
+    parse_arena.destroy()
+    return out
 }

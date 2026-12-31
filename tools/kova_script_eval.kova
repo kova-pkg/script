@@ -440,6 +440,7 @@ fn run_eval(options: Options, source: String) -> i64 {
         return if error.kind == ScriptErrKind.MemoryQuotaExceeded ||
             error.kind == ScriptErrKind.FuelExhausted { 3 } else { 4 }
     }
+    defer { rt.destroy() }
     let registered = rt.register_fn("$DONE", host_done)
     let register_error: Option[ScriptError] = match move registered {
         Ok(_) => None,

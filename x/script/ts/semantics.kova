@@ -33,7 +33,7 @@ import x.script.{
     TAG_STRING, TAG_SYMBOL, TAG_UNDEFINED,
     TYPED_FLOAT16, TYPED_UINT8,
     UN_BIT_NOT, UN_NEG, UN_NOT, UN_POS, UN_TYPEOF, UN_VOID,
-    ClosureCell, IterStepResult, OrderedMapCell, IteratorCell, LangSemantics, MicrotaskJob, NativeFnCell, ProxyCell,
+    ClosureCell, IterStepResult, IteratorCell, LangSemantics, MicrotaskJob, NativeFnCell, ProxyCell,
     Realm, RegExpCell, RegisterVm, ScriptErrKind, ScriptError, ScriptValue,
     is_symbol_prop_key, parse_f64_str, push_utf8_codepoint, push_utf16_prefix,
     symbol_to_prop_key, utf16_code_unit_at, utf16_is_well_formed, utf16_len,
@@ -1988,8 +1988,7 @@ fn dispatch_array_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this_v
     if bid == BI_ARR_FLAT {
         let depth = if arg_at(args, 0).is_undefined() { 1 } else { (js_to_number(vm, arg_at(args, 0))?) as i64 }
         let out_id = vm.realm.alloc_array(len)?
-        let src_elems = vm.realm.objects.as_slice()[oid as i64].elements.clone()
-        flatten_into(vm, out_id, src_elems, depth)?
+        flatten_into(vm, out_id, oid, depth)?
         return Ok(ScriptValue.from_object(out_id))
     }
 
@@ -2093,26 +2092,25 @@ fn dispatch_array_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this_v
 }
 
 struct FlattenFrame {
-    elements: Vec[ScriptValue],
+    arr_oid: u32,
     index: i64,
     depth: i64,
 }
 
-fn flatten_into(mut vm: RegisterVm, out_id: u32, move elems: Vec[ScriptValue], depth: i64) -> Result[void, ScriptError] {
+fn flatten_into(mut vm: RegisterVm, out_id: u32, src_oid: u32, depth: i64) -> Result[void, ScriptError] {
     let mut stack = Vec[FlattenFrame].new()
-    stack.push(FlattenFrame { elements: elems, index: 0, depth: depth })
+    stack.push(FlattenFrame { arr_oid: src_oid, index: 0, depth: depth })
     while let Some(mut frame) = stack.pop() {
-        while frame.index < frame.elements.len() {
+        while frame.index < vm.realm.objects.as_slice()[frame.arr_oid as i64].elements.len() {
             vm.realm.consume_fuel(1)?
-            let val = frame.elements.iter_get(frame.index)
+            let val = vm.realm.objects.as_slice()[frame.arr_oid as i64].elements.iter_get(frame.index)
             frame.index += 1
             if frame.depth > 0 && val.is_object() {
                 let nested_kind = vm.realm.objects.as_slice()[val.obj_id() as i64].exotic_kind
                 if nested_kind == EXOTIC_ARRAY {
-                    let nested_elems = vm.realm.objects.as_slice()[val.obj_id() as i64].elements.clone()
                     let next_depth = frame.depth - 1
                     stack.push(frame)
-                    frame = FlattenFrame { elements: nested_elems, index: 0, depth: next_depth }
+                    frame = FlattenFrame { arr_oid: val.obj_id(), index: 0, depth: next_depth }
                     continue
                 }
             }
@@ -3065,13 +3063,7 @@ fn dispatch_map_set_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this
         if !is_callable_obj(vm.realm, keys) {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Set-like keys must be callable"))
         }
-        let cell_snap = OrderedMapCell {
-            entries: vm.realm.maps.as_slice()[map_idx].entries.clone(),
-            live_len: vm.realm.maps.as_slice()[map_idx].live_len,
-            is_set: cell_is_set,
-            is_weak: cell_is_weak,
-        }
-        return exec_set_algebra(vm, bid, cell_snap, SetLike { object: a0, size: size, has: has, keys: keys })
+        return exec_set_algebra(vm, bid, map_idx, SetLike { object: a0, size: size, has: has, keys: keys })
     }
     if bid == BI_MAP_GET {
         return Ok((map_cell_get(vm, oid, a0)?) ?? ScriptValue.undefined())

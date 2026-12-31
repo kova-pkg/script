@@ -66,17 +66,10 @@ pub struct ByteReservation {
 }
 
 impl ByteReservation {
-    // Explicitly abandons the reservation without restoring capacity. Use this
-    // only when ownership is handed to an untracked host allocation.
+    // Drops this reservation token locally. Prefer `Budget.abandon` to
+    // invalidate the realm's external ownership marker at the same time.
     pub fn destroy(move self) -> void {
         let _ = self.bytes
-    }
-
-    // Explicitly abandons the reservation and releases its external marker in
-    // the owning realm without restoring capacity.
-    pub fn abandon_in(move self, mut realm: Realm) -> void {
-        let _ = self.bytes
-        let _ = realm.release_external(self.marker)
     }
 
     pub fn size(self) -> i64 {
@@ -220,6 +213,25 @@ impl Budget {
     pub fn reserve_string(mut self, bytes: i64) -> Result[ByteReservation, ScriptError] {
         self.check_string_bytes(bytes)?
         return self.reserve_arena(bytes)
+    }
+
+    // Explicitly abandons a live reservation: validates ownership and consumes
+    // its external marker without restoring pool capacity.
+    pub fn abandon(mut self, reservation: ByteReservation) -> Result[void, ScriptError] {
+        let bytes = reservation.bytes
+        let pool = reservation.pool
+        let realm_id = reservation.realm_id
+        let marker = reservation.marker
+        if realm_id != self.realm_id || pool != self.pool {
+            return Err(byte_quota_error("reservation belongs to another budget"))
+        }
+        if self.realm.resolve_external(marker) != Some(bytes) {
+            return Err(byte_quota_error("reservation is no longer live"))
+        }
+        if self.realm.release_external(marker) != Some(bytes) {
+            return Err(byte_quota_error("reservation is no longer live"))
+        }
+        return Ok(void)
     }
 
     // Releases a live reservation exactly once and restores its pool capacity.

@@ -48,16 +48,28 @@ impl TsRuntime {
 
     pub fn with_limits(limits: SandboxLimits, arena_budget_bytes: i64) -> Result[TsRuntime, ScriptError] {
         let arena = ArenaMgr.create(ByteSize.b(builtin.lossy_to[u64](arena_budget_bytes)))
-        let runtime = with (mem: arena) {
+        let runtime_res: Result[TsRuntime, ScriptError] = with (mem: arena) {
             let mut realm = Realm.create(limits)
             let installed = install_ts_intrinsics(mut realm)
-            arena.evacuate(installed)?
-            realm.configure_arena_budget(arena, arena_budget_bytes)
-            let lang: dyn LangSemantics = TsSemantics { dummy: 0 }
-            let vm = RegisterVm.create(move realm, lang)
-            TsRuntime { string_arena: arena, vm: move vm }
+            let ev = arena.evacuate(installed)
+            match ev {
+                Ok(_) => {
+                    realm.configure_arena_budget(arena, arena_budget_bytes)
+                    let lang: dyn LangSemantics = TsSemantics { dummy: 0 }
+                    let vm = RegisterVm.create(move realm, lang)
+                    Ok(TsRuntime { string_arena: arena, vm: move vm })
+                },
+                Err(err) => Err(copy_error(err)),
+            }
         }
-        return Ok(runtime)
+        return match move runtime_res {
+            Ok(move rt) => Ok(move rt),
+            Err(err) => {
+                let copied = copy_error(err)
+                arena.destroy()
+                Err(copied)
+            },
+        }
     }
 
     pub fn add_module(mut self, specifier: String, source: String) -> void {
@@ -138,6 +150,12 @@ impl TsRuntime {
         let empty = Vec[ScriptValue].new()
         return self.vm.realm.collect_gc(empty)
     }
+
+    pub fn destroy(move self) -> void {
+        let TsRuntime { string_arena: arena, vm: vm } = move self
+        let _drop_vm = move vm
+        arena.destroy()
+    }
 }
 
 // Compile TypeScript 7.0 / ES2026 source once into an immutable cross-fiber FrozenIsland.
@@ -146,10 +164,12 @@ pub fn compile_frozen_ts(name: String, source: String, island_budget: i64) -> Re
     let compiled = with (mem: arena) {
         compile_ts_module(name, source)
     }
-    return match compiled {
+    let out: Result[FrozenIsland[ScriptModule], ScriptError] = match compiled {
         Ok(module) => Ok(freeze_module(island_budget, module)),
         Err(err) => Err(copy_error(err)),
     }
+    arena.destroy()
+    return out
 }
 
 // Run a one-shot sandboxed TypeScript evaluation inside `std.err.isolate` with strict fuel & object limits,
@@ -161,10 +181,12 @@ pub fn eval_ts_sandboxed(code: String, fuel: i64, max_objects: i64) -> Result[St
             return Err(err.format())
         }
         let val_res = rt.eval_to_string(code)
-        return match val_res {
+        let out: Result[String, String] = match val_res {
             Ok(s) => Ok("" + s),
             Err(err) => Err(err.format()),
         }
+        rt.destroy()
+        return out
     })
     let inner = iso_res catch trap { return Err("RuntimeTrap: " + trap.message) }
     return Ok(inner?)

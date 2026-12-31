@@ -478,8 +478,23 @@ impl RegisterVm {
             let nf = self.realm.native_fns.iter_get(exotic_idx)
             let eff_this = if nf.has_bound_recv { nf.bound_recv } else { this_val }
             if nf.host_idx >= 0 {
-                let cb = self.realm.host_fns.as_slice()[nf.host_idx].callback
                 let ctx = HostCallCtx { this_val: eff_this }
+                let saved_pins = self.realm.pinned_roots.len()
+                let rlen = self.reg_stack.len()
+                let mut ri = 0
+                while ri < rlen {
+                    let rv = self.reg_stack.iter_get(ri)
+                    if rv.is_object() {
+                        self.realm.pinned_roots.push(rv)
+                    }
+                    ri += 1
+                }
+                defer {
+                    while self.realm.pinned_roots.len() > saved_pins {
+                        let _ = self.realm.pinned_roots.pop()
+                    }
+                }
+                let cb = self.realm.host_fns.as_slice()[nf.host_idx].callback
                 return cb(ctx, mut self.realm, args)
             }
             let lang = self.lang

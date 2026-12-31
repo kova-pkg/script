@@ -525,10 +525,12 @@ fn prepare_regexp(pattern: String, flags: String, ascii_input: bool) -> Result[P
 pub fn validate_regexp_pattern(pattern: String, flags: String) -> Result[void, ScriptError] {
     let scratch = ArenaMgr.create(ByteSize.b(2 * 1024 * 1024))
     let checked = with (mem: scratch) { prepare_regexp(pattern, flags, true) }
-    return match checked {
+    let out: Result[void, ScriptError] = match checked {
         Ok(_) => Ok(void),
-        Err(err) => Err(ScriptError.runtime(err.kind, err.name, "" + err.message)),
+        Err(err) => Err(ScriptError.runtime(err.kind, "" + err.name, "" + err.message)),
     }
+    scratch.destroy()
+    return out
 }
 
 fn line_terminator(code: i64) -> bool {
@@ -837,11 +839,13 @@ pub fn exec_regexp_match_first(mut vm: RegisterVm, pattern: String, flags: Strin
     groups.reserve(RX_MAX_GROUP_DEPTH)
     let scratch = ArenaMgr.create(ByteSize.b(48 * 1024 * 1024))
     let matched = with (mem: scratch) { find_prepared_regexp(mut vm, pattern, flags, text, from, sticky, move groups) }
-    return match matched {
+    let out: Result[Option[RegExpMatch], ScriptError] = match matched {
         Ok(Some(m)) => Ok(Some(RegExpMatch { start: m.start, end: m.end, groups: m.groups.clone() })),
         Ok(None) => Ok(None),
-        Err(err) => Err(ScriptError.runtime(err.kind, err.name, "" + err.message)),
+        Err(err) => Err(ScriptError.runtime(err.kind, "" + err.name, "" + err.message)),
     }
+    scratch.destroy()
+    return out
 }
 
 pub fn validate_regexp_flags(flags: String) -> Result[void, ScriptError] {

@@ -24,11 +24,13 @@ fn copy_module(module: ScriptModule) -> ScriptModule {
 
 // The caller owns the input module. The island owns a deep copy of its buffers.
 pub fn freeze_module(budget_bytes: i64, module: ScriptModule) -> FrozenIsland[ScriptModule] {
-    let copied = copy_module(module)
     let island = MutIsland[ScriptModule].create_with_budget(
         ByteSize.b(builtin.lossy_to[u64](budget_bytes)),
-        move copied,
+        ScriptModule.empty(),
     )
+    island.with_mut(|root: ref mut ScriptModule| -> void {
+        *root = copy_module(module)
+    })
     return island.freeze()
 }
 

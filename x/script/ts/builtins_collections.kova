@@ -159,10 +159,24 @@ fn set_like_keys(mut vm: RegisterVm, other: SetLike) -> Result[ScriptValue, Scri
     return Ok(iter)
 }
 
-pub fn exec_set_algebra(mut vm: RegisterVm, bid: i64, set: OrderedMapCell, other: SetLike) -> Result[ScriptValue, ScriptError] {
-    let smaller = (set.live_len as f64) <= other.size
+fn map_find_index_live(vm: RegisterVm, set_idx: i64, key: ScriptValue) -> i64 {
+    let entries = vm.realm.maps.as_slice()[set_idx].entries.as_slice()
+    let mut i = 0
+    while i < entries.len() {
+        let p = entries[i]
+        if p.alive && p.key.same_value_zero(key) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+pub fn exec_set_algebra(mut vm: RegisterVm, bid: i64, set_idx: i64, other: SetLike) -> Result[ScriptValue, ScriptError] {
+    let live_len = vm.realm.maps.as_slice()[set_idx].live_len
+    let smaller = (live_len as f64) <= other.size
     if (bid == BI_SET_IS_SUBSET_OF && !smaller) ||
-        (bid == BI_SET_IS_SUPERSET_OF && (set.live_len as f64) < other.size) {
+        (bid == BI_SET_IS_SUPERSET_OF && (live_len as f64) < other.size) {
         return Ok(ScriptValue.from_bool(false))
     }
 
@@ -173,9 +187,9 @@ pub fn exec_set_algebra(mut vm: RegisterVm, bid: i64, set: OrderedMapCell, other
 
     if scan_receiver {
         let mut i = 0
-        while i < set.entries.len() {
+        while i < vm.realm.maps.as_slice()[set_idx].entries.len() {
             vm.realm.consume_fuel(1)?
-            let entry = set.entries.iter_get(i)
+            let entry = vm.realm.maps.as_slice()[set_idx].entries.iter_get(i)
             i += 1
             if !entry.alive { continue }
             let present = set_like_has(mut vm, other, entry.key)?
@@ -190,9 +204,9 @@ pub fn exec_set_algebra(mut vm: RegisterVm, bid: i64, set: OrderedMapCell, other
     } else {
         if bid == BI_SET_UNION || bid == BI_SET_DIFFERENCE || bid == BI_SET_SYM_DIFFERENCE {
             let mut i = 0
-            while i < set.entries.len() {
+            while i < vm.realm.maps.as_slice()[set_idx].entries.len() {
                 vm.realm.consume_fuel(1)?
-                let entry = set.entries.iter_get(i)
+                let entry = vm.realm.maps.as_slice()[set_idx].entries.iter_get(i)
                 if entry.alive {
                     let mut ek = entry.key
                     map_cell_put(mut vm, output.obj_id(), mut ek, ek)?
@@ -207,7 +221,7 @@ pub fn exec_set_algebra(mut vm: RegisterVm, bid: i64, set: OrderedMapCell, other
             let step = step_script_iterator(mut vm, iter, next)?
             if step.done { break }
             let mut key = step.value
-            let present = map_find_index(set, key) >= 0
+            let present = map_find_index_live(vm, set_idx, key) >= 0
             if (bid == BI_SET_IS_SUPERSET_OF && !present) || (bid == BI_SET_IS_DISJOINT_FROM && present) {
                 close_iterator(mut vm, iter)?
                 return Ok(ScriptValue.from_bool(false))

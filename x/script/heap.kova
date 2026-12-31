@@ -453,6 +453,7 @@ pub struct Realm {
     pub microtasks: Vec[MicrotaskJob],
     pub host_fns: Vec[HostFnEntry],
     pub externals: TaggedSlotMap[ExternalResourceTag, i64],
+    external_handles: Vec[Handle[ExternalResourceTag]],
     pub pinned_roots: Vec[ScriptValue],
     pub active_frames: Vec[ActiveFrameRoots],
     pub arena: Option[ArenaMgr],
@@ -498,6 +499,7 @@ impl Realm {
             microtasks: Vec[MicrotaskJob].with_capacity(16),
             host_fns: Vec[HostFnEntry].with_capacity(8),
             externals: TaggedSlotMap[ExternalResourceTag, i64].with_capacity(8),
+            external_handles: Vec[Handle[ExternalResourceTag]].with_capacity(8),
             pinned_roots: Vec[ScriptValue].with_capacity(16),
             active_frames: Vec[ActiveFrameRoots].with_capacity(16),
             arena: None,
@@ -820,6 +822,11 @@ impl Realm {
 
     pub fn register_external(mut self, raw_word: i64) -> ScriptValue {
         let h: Handle[ExternalResourceTag] = self.externals.insert(raw_word)
+        let idx = h.idx as i64
+        while self.external_handles.len() <= idx {
+            self.external_handles.push(Handle[ExternalResourceTag] { idx: 0, generation: 0 })
+        }
+        let _ = self.external_handles.set(idx, h)
         return ScriptValue.from_external(h.idx, h.generation)
     }
 
@@ -827,7 +834,14 @@ impl Realm {
         if !val.is_external() {
             return None
         }
-        let h = Handle[ExternalResourceTag] { idx: val.payload as u32, generation: val.aux }
+        let idx = val.payload
+        if idx < 0 || idx >= self.external_handles.len() {
+            return None
+        }
+        let h = self.external_handles.iter_get(idx)
+        if h.generation == 0 || h.idx != (idx as u32) || h.generation != val.aux {
+            return None
+        }
         return match self.externals.get(h) { Some(v) => Some(v[0]), None => None }
     }
 
@@ -835,8 +849,19 @@ impl Realm {
         if !val.is_external() {
             return None
         }
-        let h = Handle[ExternalResourceTag] { idx: val.payload as u32, generation: val.aux }
-        return self.externals.remove(h)
+        let idx = val.payload
+        if idx < 0 || idx >= self.external_handles.len() {
+            return None
+        }
+        let h = self.external_handles.iter_get(idx)
+        if h.generation == 0 || h.idx != (idx as u32) || h.generation != val.aux {
+            return None
+        }
+        let removed = self.externals.remove(h)
+        if removed != None {
+            let _ = self.external_handles.set(idx, Handle[ExternalResourceTag] { idx: 0, generation: 0 })
+        }
+        return removed
     }
 
     pub fn enqueue_microtask(mut self, job: MicrotaskJob) -> void {
