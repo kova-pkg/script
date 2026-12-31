@@ -803,7 +803,7 @@ fn tagged_find(mut vm: RegisterVm, mut regex: TaggedRegex, text: String, from: i
             }
             i += 1
         }
-        vm.realm.consume_fuel(cost)?
+        vm.charge_fuel(cost)?
         if scalar < 0 || (next.active.len() == 0 && (begin >= 0 || sticky)) { break }
         let tmp = move current
         current = move next

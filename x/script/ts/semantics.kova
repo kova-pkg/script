@@ -325,7 +325,7 @@ impl LangSemantics for TsSemantics {
                 let rs = self.to_string_val(vm, rp)?
                 let result_bytes = unsafe { keel_str_byte_len(ls) + keel_str_byte_len(rs) }
                 vm.realm.reserve_arena_bytes(result_bytes)?
-                vm.realm.consume_fuel(1 + result_bytes / 4096)?
+                vm.charge_fuel(1 + result_bytes / 4096)?
                 return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(ls + rs)))
             }
             if lp.is_bigint() && rp.is_bigint() {
@@ -484,14 +484,6 @@ impl LangSemantics for TsSemantics {
             return Ok(ScriptValue.undefined())
         }
 
-        // Native function `.name` property (P1 #10).
-        if ek == EXOTIC_NATIVE_FN && key == ATOM_NAME {
-            if vm.realm.shapes.find_prop(shid, key) == None {
-                let natom = vm.realm.native_fns.as_slice()[eidx].name_atom
-                return Ok(ScriptValue.from_atom(natom))
-            }
-        }
-
         // Proxy `get` trap!
         if ek == EXOTIC_PROXY {
             let px = vm.realm.proxies.iter_get(eidx)
@@ -609,6 +601,9 @@ impl LangSemantics for TsSemantics {
             if !is_symbol_prop_key(key) && (vm.realm.const_globals.get_copy(key as i64) ?? 0) != 0 {
                 return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot assign to read-only global property"))
             }
+            if try_invoke_proto_setter(mut vm, shid, recv, key, val)? {
+                return Ok(void)
+            }
             if (flags & OBJ_EXTENSIBLE) == 0 {
                 return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot add property to non-extensible global object"))
             }
@@ -696,24 +691,8 @@ impl LangSemantics for TsSemantics {
         }
 
         // Prototype setter check!
-        let mut proto = vm.realm.shapes.get_proto(shid)
-        while proto >= 0 {
-            let pshid = vm.realm.objects.as_slice()[proto].shape_id
-            if let Some(pprop) = vm.realm.shapes.find_prop(pshid, key) {
-                if (pprop.attrs & PROP_ACCESSOR) != 0 {
-                    let acc_idx = vm.realm.objects.as_slice()[proto].slots.iter_get(pprop.slot as i64).payload
-                    let setter = vm.realm.objects.as_slice()[proto].accessors.iter_get(acc_idx).setter
-                    if setter.is_undefined() {
-                        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot set property which has only a getter"))
-                    }
-                    let mut sargs = Vec[ScriptValue].with_capacity(1)
-                    sargs.push(val)
-                    let _ = vm.call_value(setter, recv, sargs)?
-                    return Ok(void)
-                }
-                break
-            }
-            proto = vm.realm.shapes.get_proto(pshid)
+        if try_invoke_proto_setter(mut vm, shid, recv, key, val)? {
+            return Ok(void)
         }
 
         return vm.realm.define_own_prop(oid, key, val, PROP_DEFAULT)
@@ -790,10 +769,12 @@ impl LangSemantics for TsSemantics {
                 if (flags & OBJ_SEALED) != 0 || (prop.attrs & PROP_CONFIGURABLE) == 0 {
                     return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot delete non-configurable global property"))
                 }
+                let _ = vm.realm.objects.as_mut_slice()[oidx].slots.remove(prop.slot as i64)
                 let next_shape = vm.realm.shapes.fork_remove_prop(shid, key)
                 vm.realm.objects.as_mut_slice()[oidx].shape_id = next_shape
                 if !is_symbol_prop_key(key) {
                     let _ = vm.realm.globals.remove(key as i64)
+                    let _ = vm.realm.const_globals.remove(key as i64)
                 }
                 return Ok(true)
             }
@@ -958,7 +939,7 @@ impl LangSemantics for TsSemantics {
                     return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid array length"))
                 }
                 vm.realm.reserve_arena_bytes(array_bytes)?
-                vm.realm.consume_fuel(1 + len / 64)?
+                vm.charge_fuel(1 + len / 64)?
                 let aid = vm.realm.alloc_array(len)?
                 let mut i = 0
                 while i < len { vm.realm.objects.as_mut_slice()[aid as i64].elements.push(ScriptValue.undefined()); i += 1 }
@@ -1314,6 +1295,29 @@ fn loose_eq(mut vm: RegisterVm, a: ScriptValue, b: ScriptValue) -> Result[bool, 
     return Ok(false)
 }
 
+fn try_invoke_proto_setter(mut vm: RegisterVm, shid: u32, recv: ScriptValue, key: u32, val: ScriptValue) -> Result[bool, ScriptError] {
+    let mut proto = vm.realm.shapes.get_proto(shid)
+    while proto >= 0 {
+        let pshid = vm.realm.objects.as_slice()[proto].shape_id
+        if let Some(pprop) = vm.realm.shapes.find_prop(pshid, key) {
+            if (pprop.attrs & PROP_ACCESSOR) != 0 {
+                let acc_idx = vm.realm.objects.as_slice()[proto].slots.iter_get(pprop.slot as i64).payload
+                let setter = vm.realm.objects.as_slice()[proto].accessors.iter_get(acc_idx).setter
+                if setter.is_undefined() {
+                    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot set property which has only a getter"))
+                }
+                let mut sargs = Vec[ScriptValue].with_capacity(1)
+                sargs.push(val)
+                let _ = vm.call_value(setter, recv, sargs)?
+                return Ok(true)
+            }
+            return Ok(false)
+        }
+        proto = vm.realm.shapes.get_proto(pshid)
+    }
+    return Ok(false)
+}
+
 fn has_property_js(mut vm: RegisterVm, oid: u32, key: u32) -> Result[bool, ScriptError] {
     let ek = vm.realm.objects.as_slice()[oid as i64].exotic_kind
     let ei = vm.realm.objects.as_slice()[oid as i64].exotic_idx
@@ -1336,7 +1340,6 @@ fn has_property_js(mut vm: RegisterVm, oid: u32, key: u32) -> Result[bool, Scrip
         }
         return Ok(false)
     }
-    if ek == EXOTIC_NATIVE_FN && key == ATOM_NAME { return Ok(true) }
     if ek == EXOTIC_ARRAY {
         if key == ATOM_LENGTH { return Ok(true) }
         if !is_symbol_prop_key(key) {
@@ -1470,23 +1473,15 @@ fn construct_error_builtin(mut vm: RegisterVm, builtin_id: i64, args: Vec[Script
 }
 
 fn construct_aggregate_error_builtin(sem: TsSemantics, mut vm: RegisterVm, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
-    let err_arr = vm.realm.alloc_array(4)?
-    let _pin_ae = vm.realm.pinned_roots.len()
-    defer { while vm.realm.pinned_roots.len() > _pin_ae { let _ = vm.realm.pinned_roots.pop() } }
-    vm.realm.pinned_roots.push(ScriptValue.from_object(err_arr))
-    let iter_v = sem.get_iterator(mut vm, arg_at(args, 0), false)?
-    if iter_v.is_object() { vm.realm.pinned_roots.push(iter_v) }
-    while true {
-        vm.realm.consume_fuel(1)?
-        let step = sem.iter_next(mut vm, iter_v)?
-        if step.done { break }
-        vm.realm.objects.as_mut_slice()[err_arr as i64].elements.push(step.value)
-    }
+    // Per ECMAScript AggregateError(errors, message, options):
+    // 1. Convert `message` and retrieve optional `options.cause` BEFORE consuming `errors`.
     let msg = if args.len() >= 2 && !arg_at(args, 1).is_undefined() {
         sem.to_string_val(mut vm, arg_at(args, 1))?
     } else {
         ""
     }
+    let _pin_ae = vm.realm.pinned_roots.len()
+    defer { while vm.realm.pinned_roots.len() > _pin_ae { let _ = vm.realm.pinned_roots.pop() } }
     let mut has_cause = false
     let mut cause = ScriptValue.undefined()
     if args.len() >= 3 && arg_at(args, 2).is_object() {
@@ -1494,7 +1489,19 @@ fn construct_aggregate_error_builtin(sem: TsSemantics, mut vm: RegisterVm, args:
         if has_property_js(vm, opts.obj_id(), ATOM_CAUSE)? {
             has_cause = true
             cause = vm.get_prop_fast_or_slow(opts, ATOM_CAUSE, -1)?
+            if cause.is_object() { vm.realm.pinned_roots.push(cause) }
         }
+    }
+    // 2. Allocate `.errors` array and consume iterable with `cause` and `err_arr` pinned.
+    let err_arr = vm.realm.alloc_array(4)?
+    vm.realm.pinned_roots.push(ScriptValue.from_object(err_arr))
+    let iter_v = sem.get_iterator(mut vm, arg_at(args, 0), false)?
+    if iter_v.is_object() { vm.realm.pinned_roots.push(iter_v) }
+    while true {
+        vm.charge_fuel(1)?
+        let step = sem.iter_next(mut vm, iter_v)?
+        if step.done { break }
+        vm.realm.objects.as_mut_slice()[err_arr as i64].elements.push(step.value)
     }
     let oid = vm.realm.alloc_error("AggregateError", msg, has_cause, cause)?
     let errors_atom = vm.realm.atoms.intern("errors")
@@ -1539,8 +1546,6 @@ fn has_own_property(mut vm: RegisterVm, value: ScriptValue, key: u32) -> bool {
     }
     if !value.is_object() { return false }
     let oid = value.obj_id() as i64
-    let ek = vm.realm.objects.as_slice()[oid].exotic_kind
-    if ek == EXOTIC_NATIVE_FN && key == ATOM_NAME { return true }
     let sid = vm.realm.objects.as_slice()[oid].shape_id
     return match vm.realm.shapes.find_prop(sid, key) { Some(_) => true, None => false }
 }
@@ -1773,11 +1778,6 @@ fn dispatch_object_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this_
                 let _ = vm.realm.globals.remove(key as i64)
             } else if let Some(v) = desc.value {
                 let _ = vm.realm.globals.insert(key as i64, v)
-            }
-            if (desc.attr_mask & PROP_WRITABLE) != 0 && (desc.attrs & PROP_WRITABLE) == 0 {
-                let _ = vm.realm.const_globals.insert(key as i64, 1)
-            } else if (desc.attr_mask & PROP_WRITABLE) != 0 && (desc.attrs & PROP_WRITABLE) != 0 {
-                let _ = vm.realm.const_globals.remove(key as i64)
             }
         }
         return Ok(a0)
@@ -2136,7 +2136,7 @@ fn dispatch_array_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this_v
         if s < 0 { s = if len + s < 0 { 0 } else { len + s } }
         if e < 0 { e = if len + e < 0 { 0 } else { len + e } }
         if e > len { e = len }
-        if e > s { vm.realm.consume_fuel(e - s)? }
+        if e > s { vm.charge_fuel(e - s)? }
         let mut i = s
         while i < e { let _ = vm.realm.objects.as_mut_slice()[oid as i64].elements.set(i, fill_v); i += 1 }
         return Ok(this_val)
@@ -2272,7 +2272,7 @@ fn flatten_into(mut vm: RegisterVm, out_id: u32, src_oid: u32, depth: i64) -> Re
     stack.push(FlattenFrame { arr_oid: src_oid, index: 0, depth: depth })
     while let Some(mut frame) = stack.pop() {
         while frame.index < vm.realm.objects.as_slice()[frame.arr_oid as i64].elements.len() {
-            vm.realm.consume_fuel(1)?
+            vm.charge_fuel(1)?
             let val = vm.realm.objects.as_slice()[frame.arr_oid as i64].elements.iter_get(frame.index)
             frame.index += 1
             if frame.depth > 0 && val.is_object() {
@@ -2594,7 +2594,7 @@ fn dispatch_string_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this_
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid string length"))
         }
         vm.realm.reserve_arena_bytes(result_bytes)?
-        vm.realm.consume_fuel(cnt)?
+        vm.charge_fuel(cnt)?
         let buf = unsafe { keel_buf_new() }
         defer { unsafe { keel_buf_free(buf) } }
         let mut i = 0
@@ -2622,7 +2622,7 @@ fn dispatch_string_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this_
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid string length"))
         }
         vm.realm.reserve_arena_bytes(result_bytes)?
-        vm.realm.consume_fuel(1 + result_bytes / 16)?
+        vm.charge_fuel(1 + result_bytes / 16)?
         let buf = unsafe { keel_buf_new() }
         defer { unsafe { keel_buf_free(buf) } }
         if bid == BI_STR_PAD_END { unsafe { keel_buf_push_str(buf, s) } }
@@ -3573,7 +3573,7 @@ fn match_global_regexp(mut vm: RegisterVm, recv: ScriptValue, regex: RegExpCell,
     let mut result: Option[u32] = None
     let mut from = 0
     while from <= end_offset {
-        vm.realm.consume_fuel(1)?
+        vm.charge_fuel(1)?
         let found = (exec_regexp_match_first(vm, regex.pattern, regex.flags, text, from, sticky, Vec[CaptureSpan].new())?) ?? { break }
         let aid = result ?? { vm.realm.alloc_array(4)? }
         result = Some(aid)
@@ -3613,7 +3613,7 @@ fn construct_typed_array(mut vm: RegisterVm, kind: u8, args: Vec[ScriptValue]) -
         let count = if is_nan(length) || length <= 0.0 { 0 } else { js_to_index(vm, ScriptValue.from_f64(length))? }
         let mut i = 0
         while i < count {
-            vm.realm.consume_fuel(1)?
+            vm.charge_fuel(1)?
             let _lang = vm.lang
             let item = _lang.get_elem(mut vm, source, ScriptValue.from_i64(i))?
             numbers.push(js_to_number(vm, item)?)
@@ -3624,7 +3624,7 @@ fn construct_typed_array(mut vm: RegisterVm, kind: u8, args: Vec[ScriptValue]) -
         let iter = vm.call_value(method, source, empty)?
         let next = vm.get_prop_fast_or_slow(iter, ATOM_NEXT, -1)?
         while true {
-            vm.realm.consume_fuel(1)?
+            vm.charge_fuel(1)?
             let step = step_script_iterator(vm, iter, next)?
             if step.done { break }
             numbers.push(js_to_number(vm, step.value)?)
@@ -3723,7 +3723,7 @@ fn dispatch_binary_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this_
         }
         if new_len > ab_len {
             vm.realm.reserve_arena_bytes(new_len - ab_len)?
-            vm.realm.consume_fuel(1 + (new_len - ab_len) / 4096)?
+            vm.charge_fuel(1 + (new_len - ab_len) / 4096)?
         }
         while vm.realm.buffers.as_slice()[o_idx].bytes.len() > new_len { let _ = vm.realm.buffers.as_mut_slice()[o_idx].bytes.pop() }
         while vm.realm.buffers.as_slice()[o_idx].bytes.len() < new_len { vm.realm.buffers.as_mut_slice()[o_idx].bytes.push(0) }

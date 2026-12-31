@@ -58,28 +58,49 @@ impl Realm {
     pub fn register_host_fn(mut self, name: String, callback: HostCallback) -> Result[ScriptValue, ScriptError] {
         let host_idx = self.host_fns.len()
         let fn_obj = self.alloc_native_fn(name, -1, host_idx)?
-        self.host_fns.push(HostFnEntry { name: "" + name, callback: callback })
         let fn_val = ScriptValue.from_object(fn_obj)
         let atom = self.atoms.intern(name)
-        let _ = self.globals.insert(atom as i64, fn_val)
         let goid = self.counter(CNT_GLOBAL_OBJ)
         if goid >= 0 && self.is_object_alive(goid as u32) {
-            let _ = self.define_own_prop(goid as u32, atom, fn_val, PROP_DEFAULT)
+            let gidx = goid as i64
+            let gflags = self.objects.as_slice()[gidx].flags
+            let gsh = self.objects.as_slice()[gidx].shape_id
+            if let Some(prop) = self.shapes.find_prop(gsh, atom) {
+                if (gflags & OBJ_FROZEN) != 0 || (prop.attrs & PROP_ACCESSOR) != 0 || (prop.attrs & PROP_WRITABLE) == 0 {
+                    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot redefine non-writable global property"))
+                }
+            }
+            self.define_own_prop(goid as u32, atom, fn_val, PROP_DEFAULT)?
         }
+        self.host_fns.push(HostFnEntry { name: "" + name, callback: callback })
+        let _ = self.globals.insert(atom as i64, fn_val)
         return Ok(fn_val)
     }
 
-    pub fn set_global(mut self, name: String, val: ScriptValue, is_const: bool) -> void {
+    pub fn try_set_global(mut self, name: String, val: ScriptValue, is_const: bool) -> Result[void, ScriptError] {
         let atom = self.atoms.intern(name)
+        let goid = self.counter(CNT_GLOBAL_OBJ)
+        if goid >= 0 && self.is_object_alive(goid as u32) {
+            let gidx = goid as i64
+            let gflags = self.objects.as_slice()[gidx].flags
+            let gsh = self.objects.as_slice()[gidx].shape_id
+            if let Some(prop) = self.shapes.find_prop(gsh, atom) {
+                if (gflags & OBJ_FROZEN) != 0 || (prop.attrs & PROP_ACCESSOR) != 0 || (prop.attrs & PROP_WRITABLE) == 0 {
+                    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot assign to read-only global property"))
+                }
+            }
+            let attrs: u8 = if is_const { 0 } else { PROP_DEFAULT }
+            self.define_own_prop(goid as u32, atom, val, attrs)?
+        }
         let _ = self.globals.insert(atom as i64, val)
         if is_const {
             let _ = self.const_globals.insert(atom as i64, 1)
         }
-        let goid = self.counter(CNT_GLOBAL_OBJ)
-        if goid >= 0 && self.is_object_alive(goid as u32) {
-            let attrs: u8 = if is_const { 0 } else { PROP_DEFAULT }
-            let _ = self.define_own_prop(goid as u32, atom, val, attrs)
-        }
+        return Ok(void)
+    }
+
+    pub fn set_global(mut self, name: String, val: ScriptValue, is_const: bool) -> void {
+        let _ = self.try_set_global(name, val, is_const)
     }
 
     pub fn get_global_by_name(mut self, name: String) -> ScriptValue {

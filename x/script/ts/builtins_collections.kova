@@ -58,7 +58,7 @@ pub fn alloc_map_like(mut vm: RegisterVm, is_set: bool, is_weak: bool, init_arg:
             vm.realm.pinned_roots.push(iter_v)
         }
         while true {
-            vm.realm.consume_fuel(1)?
+            vm.charge_fuel(1)?
             let step = lang.iter_next(mut vm, iter_v)?
             if step.done { break }
             if is_set {
@@ -201,7 +201,7 @@ pub fn exec_set_algebra(mut vm: RegisterVm, bid: i64, set_idx: i64, other: SetLi
         let mut init_keys = Vec[ScriptValue].with_capacity(live_len)
         let mut ci = 0
         while ci < vm.realm.maps.as_slice()[set_idx].entries.len() {
-            vm.realm.consume_fuel(1)?
+            vm.charge_fuel(1)?
             let entry = vm.realm.maps.as_slice()[set_idx].entries.iter_get(ci)
             if entry.alive {
                 let mut ek = entry.key
@@ -215,7 +215,7 @@ pub fn exec_set_algebra(mut vm: RegisterVm, bid: i64, set_idx: i64, other: SetLi
         }
         let mut ki = 0
         while ki < init_keys.len() {
-            vm.realm.consume_fuel(1)?
+            vm.charge_fuel(1)?
             let ek = init_keys.iter_get(ki)
             ki += 1
             let present = set_like_has(mut vm, other, ek)?
@@ -238,7 +238,7 @@ pub fn exec_set_algebra(mut vm: RegisterVm, bid: i64, set_idx: i64, other: SetLi
         }
         let mut i = 0
         while i < vm.realm.maps.as_slice()[set_idx].entries.len() {
-            vm.realm.consume_fuel(1)?
+            vm.charge_fuel(1)?
             let entry = vm.realm.maps.as_slice()[set_idx].entries.iter_get(i)
             i += 1
             if !entry.alive { continue }
@@ -255,7 +255,7 @@ pub fn exec_set_algebra(mut vm: RegisterVm, bid: i64, set_idx: i64, other: SetLi
         if bid == BI_SET_UNION || bid == BI_SET_DIFFERENCE || bid == BI_SET_SYM_DIFFERENCE {
             let mut i = 0
             while i < vm.realm.maps.as_slice()[set_idx].entries.len() {
-                vm.realm.consume_fuel(1)?
+                vm.charge_fuel(1)?
                 let entry = vm.realm.maps.as_slice()[set_idx].entries.iter_get(i)
                 if entry.alive {
                     let mut ek = entry.key
@@ -273,7 +273,7 @@ pub fn exec_set_algebra(mut vm: RegisterVm, bid: i64, set_idx: i64, other: SetLi
             vm.realm.pinned_roots.push(next)
         }
         while true {
-            vm.realm.consume_fuel(1)?
+            vm.charge_fuel(1)?
             let step = step_script_iterator(mut vm, iter, next)?
             if step.done { break }
             let mut key = step.value
@@ -609,7 +609,7 @@ pub fn exec_math_sum_precise(mut vm: RegisterVm, iterable: ScriptValue) -> Resul
     let unit = bits_to_f64(0x7fd0000000000000)
     let mut carry: i128 = 0
     while true {
-        vm.realm.consume_fuel(1)?
+        vm.charge_fuel(1)?
         let step = lang.iter_next(mut vm, iter)?
         if step.done { break }
         if !step.value.is_number() {
@@ -675,7 +675,7 @@ pub fn alloc_array_buffer(mut vm: RegisterVm, byte_len: i64, max_len: i64, resiz
         return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid ArrayBuffer length"))
     }
     vm.realm.reserve_arena_bytes(byte_len)?
-    vm.realm.consume_fuel(1 + byte_len / 4096)?
+    vm.charge_fuel(1 + byte_len / 4096)?
     let bidx = vm.realm.buffers.len() as u32
     let oid = vm.realm.alloc_object_with_proto(vm.realm.counter(CNT_PROTO_ARRAYBUFFER), EXOTIC_ARRAY_BUFFER, bidx)?
     let mut bytes = Vec[u8].with_capacity(byte_len)

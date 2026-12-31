@@ -367,7 +367,7 @@ impl ModuleCompiler {
                     let gatom = self.atoms.intern(nm)
                     let u = self.alloc_reg()
                     let _ = self.emit(OP_LOAD_UNDEF, u, 0, 0, 0, soff)
-                    let _ = self.emit(OP_DEF_GLOBAL, u, 0, 0, gatom as i64, soff)
+                    let _ = self.emit(OP_DEF_GLOBAL, u, 0, 1, gatom as i64, soff)
                 } else {
                     if !self.has_local_in_current_fn(nm) {
                         let r = self.declare_local(nm, false, true)
@@ -415,7 +415,7 @@ impl ModuleCompiler {
                         let gatom = self.atoms.intern(nm)
                         let u = self.alloc_reg()
                         let _ = self.emit(OP_LOAD_UNDEF, u, 0, 0, 0, soff)
-                        let _ = self.emit(OP_DEF_GLOBAL, u, 0, 0, gatom as i64, soff)
+                        let _ = self.emit(OP_DEF_GLOBAL, u, 0, 1, gatom as i64, soff)
                     } else if !self.has_local_in_current_fn(nm) {
                         let r = self.declare_local(nm, false, true)
                         let _ = self.emit(OP_LOAD_UNDEF, r, 0, 0, 0, soff)

@@ -1,6 +1,6 @@
 //! Keel-native ES2023-ES2026 conformance and runtime leak checks.
 
-import x.script.{HostCallCtx, Realm, ScriptErrKind, ScriptError, ScriptValue}
+import x.script.{HostCallCtx, InterruptHandle, Realm, ScriptErrKind, ScriptError, ScriptValue, is_interrupted}
 import x.script.ts.{TsRuntime}
 
 extern "C" fn keel_rt_audit_live_bytes() -> i64
@@ -146,6 +146,82 @@ fn conformance_source() -> String {
     return source
 }
 
+fn r2_regression_source() -> String {
+    return
+        // P0: global deletion compacts slots so subsequent additions do not alias.
+        "globalThis.r2a = 'first'; globalThis.r2keep = 'survive';\n" +
+        "delete globalThis.r2a; globalThis.r2b = 'second';\n" +
+        "check(globalThis.r2keep === 'survive' && globalThis.r2b === 'second' && !Object.hasOwn(globalThis, 'r2a'), 'R2 global delete compacts slots');\n" +
+        // P1: deleted configurable read-only global clears const metadata.
+        "Object.defineProperty(globalThis, 'r2ro', { value: 1, writable: false, configurable: true });\n" +
+        "let roBlocked = false; try { r2ro = 2; } catch (e) { roBlocked = e instanceof TypeError; }\n" +
+        "check(roBlocked, 'R2 read-only global blocks write');\n" +
+        "delete globalThis.r2ro; globalThis.r2ro = 3;\n" +
+        "check(globalThis.r2ro === 3 && r2ro === 3, 'R2 delete clears read-only global metadata');\n" +
+        // P1: AggregateError evaluates message -> cause -> iterator in spec order.
+        "const aeOrder = [];\n" +
+        "const aeMsg = { toString() { aeOrder.push('msg'); return 'boom'; } };\n" +
+        "const aeCauseVal = { id: 7 };\n" +
+        "const aeOpts = { get cause() { aeOrder.push('cause'); return aeCauseVal; } };\n" +
+        "const aeIter = { [Symbol.iterator]() { aeOrder.push('iter'); let i = 0; return { next() { if (i < 2) { aeOrder.push('next'); return { value: i++, done: false }; } return { value: undefined, done: true }; } }; } };\n" +
+        "const ae = new AggregateError(aeIter, aeMsg, aeOpts);\n" +
+        "check(ae.message === 'boom' && ae.cause === aeCauseVal && ae.errors.join(',') === '0,1' && aeOrder.join(',') === 'msg,cause,iter,next,next,next', 'R2 AggregateError evaluation order');\n" +
+        // P1: native function .name is materialized as configurable own data property.
+        "check(Object.hasOwn(Object, 'name') && Object.name === 'Object', 'R2 native fn .name materialized');\n" +
+        "const objNameDesc = Object.getOwnPropertyDescriptor(Object, 'name');\n" +
+        "check(objNameDesc.configurable === true && objNameDesc.writable === false && objNameDesc.enumerable === false, 'R2 native fn .name descriptor');\n" +
+        "check(delete Object.name && !Object.hasOwn(Object, 'name') && Object.name === undefined, 'R2 native fn .name deletion persists');\n" +
+        // P1: global assignment invokes inherited setter even when globalThis is non-extensible.
+        "let setterRan = 0; const proto = Object.create(Object.getPrototypeOf(globalThis));\n" +
+        "Object.defineProperty(proto, 'r2inherited', { set(v) { setterRan = v; }, configurable: true });\n" +
+        "Object.setPrototypeOf(globalThis, proto);\n" +
+        "Object.preventExtensions(globalThis);\n" +
+        "globalThis.r2inherited = 99;\n" +
+        "check(setterRan === 99, 'R2 global assignment invokes inherited setter');\n" +
+        // P1: var hoisting preserves existing non-configurable/frozen binding.
+        "Object.freeze(globalThis);\n" +
+        "var Object;\n" +
+        "check(typeof Object === 'function', 'R2 var hoisting preserves frozen global');\n"
+}
+
+fn run_r2_regressions() -> Result[void, ScriptError] {
+    let mut rt = TsRuntime.create()?
+    defer { rt.destroy() }
+    let _ = rt.register_fn("check", check_script)?
+    let _ = rt.eval(r2_regression_source())?
+    // P1: host registration after preventExtensions fails without publishing into globals.
+    match rt.vm.realm.try_set_global("r2hostFail", ScriptValue.from_i64(42), false) {
+        Ok(_) => return Err(ScriptError.runtime(ScriptErrKind.TypeError, "ConformanceError", "try_set_global must fail on frozen globalThis")),
+        Err(_) => {},
+    }
+    if rt.vm.realm.globals.contains(rt.vm.realm.atoms.intern("r2hostFail") as i64) {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "ConformanceError", "failed try_set_global must not publish to globals"))
+    }
+    match rt.register_fn("r2hostFnFail", check_script) {
+        Ok(_) => return Err(ScriptError.runtime(ScriptErrKind.TypeError, "ConformanceError", "register_fn must fail on frozen globalThis")),
+        Err(_) => {},
+    }
+    if rt.vm.realm.globals.contains(rt.vm.realm.atoms.intern("r2hostFnFail") as i64) {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "ConformanceError", "failed register_fn must not publish to globals"))
+    }
+    // P1: native work charging polls interrupt handle even on short native loops.
+    let mut rt_intr = TsRuntime.create()?
+    defer { rt_intr.destroy() }
+    let intr = InterruptHandle.create()?
+    defer { let _ = intr.destroy() }
+    intr.request()?
+    rt_intr.vm.set_interrupt(Some(intr))
+    match rt_intr.eval("[[1],[2]].flat()") {
+        Ok(_) => return Err(ScriptError.runtime(ScriptErrKind.TypeError, "ConformanceError", "interrupted native flat must not succeed")),
+        Err(e) => {
+            if !is_interrupted(e) {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "ConformanceError", "expected Interrupted from native flat, got " + e.format()))
+            }
+        },
+    }
+    return Ok(void)
+}
+
 fn run() -> i64 {
     let baseline = Audit.read()
     let mut rt = TsRuntime.create() catch error {
@@ -170,6 +246,13 @@ fn run() -> i64 {
         Ok(_) => {},
         Err(error) => {
             println("conformance failure: " + error.format())
+            return 1
+        },
+    }
+    match run_r2_regressions() {
+        Ok(_) => {},
+        Err(error) => {
+            println("r2 regression failure: " + error.format())
             return 1
         },
     }

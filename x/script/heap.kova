@@ -634,6 +634,8 @@ impl Realm {
         let fn_idx = self.native_fns.len() as u32
         let obj_id = self.alloc_object_with_proto(self.counter(CNT_PROTO_FUNCTION), EXOTIC_NATIVE_FN, fn_idx)?
         let name_atom = self.atoms.intern(name)
+        // Materialize `.name` as configurable, non-writable, non-enumerable own data property.
+        self.define_own_prop(obj_id, ATOM_NAME, ScriptValue.from_atom(name_atom), PROP_CONFIGURABLE)?
         self.native_fns.push(NativeFnCell {
             name_atom: name_atom,
             builtin_id: builtin_id,

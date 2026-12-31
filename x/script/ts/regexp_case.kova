@@ -656,7 +656,7 @@ struct RegexCase {
 
 fn find_case_equivalents(table: [][5]i32, code: i64) -> Option[RegexCase] {
     let mut low: i64 = 0
-    let mut high = table.len
+    let mut high = table.len()
     while low < high {
         let mid = low + (high - low) / 2
         let row = table[mid]

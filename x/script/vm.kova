@@ -86,6 +86,12 @@ impl RegisterVm {
     }
 
     @no_suspend
+    pub fn charge_fuel(mut self, steps: i64) -> Result[void, ScriptError] {
+        poll_interrupt(self.current_interrupt())?
+        return self.realm.consume_fuel(steps)
+    }
+
+    @no_suspend
     fn tick_interrupt(mut self) -> Result[void, ScriptError] {
         let next = self.dispatch_ticks.iter_get(0) + 1
         if next >= INTERRUPT_POLL_INTERVAL {
@@ -734,8 +740,7 @@ impl RegisterVm {
 
     pub fn drain_microtasks(mut self) -> Result[void, ScriptError] {
         while let Some(job) = self.realm.pop_microtask() {
-            poll_interrupt(self.current_interrupt())?
-            self.realm.consume_fuel(1)?
+            self.charge_fuel(1)?
             if job.resume_module >= 0 {
                 self.resume_module_evaluation(job.resume_module as u32, job.arg, job.is_rejection)?
                 continue
@@ -1732,13 +1737,76 @@ impl RegisterVm {
                 } else {
                     let goid = self.realm.counter(CNT_GLOBAL_OBJ)
                     if goid >= 0 && self.realm.is_object_alive(goid as u32) {
-                        let attrs: u8 = if ins.b != 0 { 0 } else { PROP_DEFAULT }
-                        if let Err(e) = self.realm.define_own_prop(goid as u32, gatom, val, attrs) {
-                            pending_err = Some(e)
+                        let gidx = goid as i64
+                        let gflags = self.realm.objects.as_slice()[gidx].flags
+                        let gsh = self.realm.objects.as_slice()[gidx].shape_id
+                        let existing = self.realm.shapes.find_prop(gsh, gatom)
+                        if ins.c != 0 {
+                            // `var` hoisting preserves any existing binding untouched
+                            // (including frozen, non-configurable, read-only, and accessor props).
+                            if existing == None && !self.realm.globals.contains(gatom as i64) {
+                                if (gflags & OBJ_EXTENSIBLE) == 0 {
+                                    pending_err = Some(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot add property to non-extensible global object"))
+                                } else if let Err(e) = self.realm.define_own_prop(goid as u32, gatom, val, PROP_DEFAULT) {
+                                    pending_err = Some(e)
+                                } else {
+                                    let _ = self.realm.globals.insert(gatom as i64, val)
+                                }
+                            }
+                        } else if let Some(prop) = existing {
+                            let cur_slot = self.realm.objects.as_slice()[gidx].slots.iter_get(prop.slot as i64)
+                            if (prop.attrs & PROP_ACCESSOR) == 0 && cur_slot.is_uninitialized() {
+                                // Completing a lexical TDZ binding initialized by OP_LOAD_UNINIT.
+                                if ins.b != 0 {
+                                    if let Err(e) = self.realm.define_own_prop(goid as u32, gatom, val, 0) {
+                                        pending_err = Some(e)
+                                    } else {
+                                        let _ = self.realm.globals.insert(gatom as i64, val)
+                                        let _ = self.realm.const_globals.insert(gatom as i64, 1)
+                                    }
+                                } else {
+                                    let _ = self.realm.objects.as_mut_slice()[gidx].slots.set(prop.slot as i64, val)
+                                    let _ = self.realm.globals.insert(gatom as i64, val)
+                                }
+                            } else if val.is_uninitialized() {
+                                // Lexical TDZ pre-declaration conflicts with non-configurable/frozen/accessor props.
+                                if (gflags & OBJ_FROZEN) != 0 || (prop.attrs & PROP_ACCESSOR) != 0 || (prop.attrs & PROP_CONFIGURABLE) == 0 {
+                                    pending_err = Some(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot redeclare non-configurable global property"))
+                                } else {
+                                    let _ = self.realm.objects.as_mut_slice()[gidx].slots.set(prop.slot as i64, val)
+                                    let _ = self.realm.globals.insert(gatom as i64, val)
+                                }
+                            } else if ins.b != 0 {
+                                if (gflags & OBJ_FROZEN) != 0 || (prop.attrs & PROP_ACCESSOR) != 0 || (prop.attrs & PROP_WRITABLE) == 0 || (prop.attrs & PROP_CONFIGURABLE) == 0 {
+                                    pending_err = Some(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot redefine non-configurable global property"))
+                                } else if let Err(e) = self.realm.define_own_prop(goid as u32, gatom, val, 0) {
+                                    pending_err = Some(e)
+                                } else {
+                                    let _ = self.realm.globals.insert(gatom as i64, val)
+                                    let _ = self.realm.const_globals.insert(gatom as i64, 1)
+                                }
+                            } else if (prop.attrs & PROP_ACCESSOR) != 0 {
+                                if let Err(e) = self.set_prop_fast_or_slow(ScriptValue.from_object(goid as u32), gatom, val, -1) {
+                                    pending_err = Some(e)
+                                }
+                            } else if (gflags & OBJ_FROZEN) != 0 || (prop.attrs & PROP_WRITABLE) == 0 {
+                                pending_err = Some(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot assign to read-only global property"))
+                            } else {
+                                // Preserve existing descriptor attributes when updating value.
+                                let _ = self.realm.objects.as_mut_slice()[gidx].slots.set(prop.slot as i64, val)
+                                let _ = self.realm.globals.insert(gatom as i64, val)
+                            }
                         } else {
-                            let _ = self.realm.globals.insert(gatom as i64, val)
-                            if ins.b != 0 {
-                                let _ = self.realm.const_globals.insert(gatom as i64, 1)
+                            let attrs: u8 = if ins.b != 0 { 0 } else { PROP_DEFAULT }
+                            if (gflags & OBJ_EXTENSIBLE) == 0 {
+                                pending_err = Some(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot add property to non-extensible global object"))
+                            } else if let Err(e) = self.realm.define_own_prop(goid as u32, gatom, val, attrs) {
+                                pending_err = Some(e)
+                            } else {
+                                let _ = self.realm.globals.insert(gatom as i64, val)
+                                if ins.b != 0 {
+                                    let _ = self.realm.const_globals.insert(gatom as i64, 1)
+                                }
                             }
                         }
                     } else {
@@ -2458,7 +2526,7 @@ impl RegisterVm {
         self.realm.pinned_roots.push(iter_v)
         let lang = self.lang
         while true {
-            self.realm.consume_fuel(1)?
+            self.charge_fuel(1)?
             let step = lang.iter_next(mut self, iter_v)?
             if step.done { break }
             self.realm.objects.as_mut_slice()[arr_id as i64].elements.push(step.value)

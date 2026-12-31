@@ -198,7 +198,7 @@ impl ShapeTable {
         while i < base_props.len() {
             let p = base_props[i]
             if p.key != key {
-                next_props.push(p)
+                next_props.push(ShapeProp { key: p.key, slot: next_props.len() as u32, attrs: p.attrs })
             }
             i += 1
         }
