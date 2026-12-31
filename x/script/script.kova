@@ -558,6 +558,13 @@ impl FrozenModule {
         }
     }
 
+    // Copyable retained handle for cross-fiber task admission where `@unique`
+    // values cannot be captured directly. Pair with `copy_frozen_share` and
+    // keep the owning FrozenModule alive across all workers.
+    pub fn retained_handle(self) -> i64 {
+        return builtin.lossy_to[i64](builtin.addr(unsafe { keel_island_retain_frozen(self.island) }))
+    }
+
     pub fn len(self) -> i64 {
         return self.byte_len
     }
@@ -623,4 +630,20 @@ pub fn copy_frozen_module(move frozen: FrozenModule) -> Result[ScriptModule, Scr
     }
     let base = builtin.lossy_to[i64](builtin.addr(root))
     return deserialize_module(base, frozen.byte_len)
+}
+
+// Deserialize a retained raw island handle obtained from `FrozenModule.retained_handle()`
+// and release that share.
+pub fn consume_retained_frozen(raw_handle: i64, byte_len: i64) -> Result[ScriptModule, ScriptError] {
+    if raw_handle == 0 {
+        return Err(slab_corrupt("frozen module handle is null"))
+    }
+    let ptr = unsafe { ptr.from_addr[*mut void](builtin.lossy_to[usize](raw_handle)) }
+    defer { unsafe { keel_island_release_frozen(ptr) } }
+    let root = unsafe { keel_island_get_root(ptr) }
+    if builtin.addr(root) == 0 {
+        return Err(slab_corrupt("frozen module root is null"))
+    }
+    let base = builtin.lossy_to[i64](builtin.addr(root))
+    return deserialize_module(base, byte_len)
 }

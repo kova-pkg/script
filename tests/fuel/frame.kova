@@ -10,9 +10,9 @@ import x.script.heap.{DisposeEntry, TryEntry}
 import x.script.value.{ScriptValue}
 
 fn make_frame(marker: u32, pc: i64) -> ExecFrame {
-    let upvals = Vec[u32].with_capacity(1)
+    let mut upvals = Vec[u32].with_capacity(1)
     upvals.push(marker)
-    let try_stack = Vec[TryEntry].with_capacity(1)
+    let mut try_stack = Vec[TryEntry].with_capacity(1)
     try_stack.push(TryEntry {
         catch_pc: pc,
         finally_pc: -1,
@@ -22,7 +22,7 @@ fn make_frame(marker: u32, pc: i64) -> ExecFrame {
         dispose_base: 0,
         pending: None,
     })
-    let dispose_stack = Vec[DisposeEntry].with_capacity(1)
+    let mut dispose_stack = Vec[DisposeEntry].with_capacity(1)
     dispose_stack.push(DisposeEntry {
         resource: ScriptValue.undefined(),
         method: ScriptValue.undefined(),
@@ -44,12 +44,9 @@ fn make_frame(marker: u32, pc: i64) -> ExecFrame {
 }
 
 fn discard_frame(move frame: ExecFrame) -> void {
-    let upvals = frame.upvals
-    let try_stack = frame.try_stack
-    let dispose_stack = frame.dispose_stack
-    upvals.destroy()
-    try_stack.destroy()
-    dispose_stack.destroy()
+    let _upvals = move frame.upvals
+    let _try_stack = move frame.try_stack
+    let _dispose_stack = move frame.dispose_stack
 }
 
 fn expect_depth_ok(result: Result[void, ScriptError], label: String) -> void {
@@ -73,7 +70,7 @@ fn expect_depth_error(result: Result[void, ScriptError], label: String) -> void 
     }
 }
 
-fn pop_ok(stack: FrameStack, label: String) -> ExecFrame {
+fn pop_ok(mut stack: FrameStack, label: String) -> ExecFrame {
     return match stack.pop() {
         Ok(frame) => frame,
         Err(error) => {
@@ -94,8 +91,8 @@ fn __test_tests_fuel_frame_0_17() -> void {
 
 @test("rejected push preserves the existing stack and caller state")
 fn __test_tests_fuel_frame_0_18() -> void {
-    let stack = FrameStack.create(2)
-    defer stack.destroy()
+    let mut stack = FrameStack.create(2)
+    defer { stack.destroy() }
 
     match stack.push(make_frame(1, 10), 2) {
         Ok(_) => {},
@@ -117,25 +114,25 @@ fn __test_tests_fuel_frame_0_18() -> void {
     }
     assert_eq(stack.depth(), 2)
 
-    let callee = pop_ok(stack, "callee pop")
+    let callee = pop_ok(mut stack, "callee pop")
     assert_eq(callee.pc, 20)
     assert_eq(callee.upvals.iter_get(0), 2)
-    assert_eq(callee.try_stack.iter_get(0).catch_pc, 20)
-    discard_frame(callee)
+    assert_eq(callee.try_stack.as_slice()[0].catch_pc, 20)
+    discard_frame(move callee)
 
-    let caller = pop_ok(stack, "caller pop")
+    let caller = pop_ok(mut stack, "caller pop")
     assert_eq(caller.pc, 10)
     assert_eq(caller.upvals.iter_get(0), 1)
-    assert_eq(caller.try_stack.iter_get(0).catch_pc, 10)
-    discard_frame(caller)
+    assert_eq(caller.try_stack.as_slice()[0].catch_pc, 10)
+    discard_frame(move caller)
 
     assert_msg(stack.is_empty(), "stack drains after all returns")
 }
 
 @test("nested returns resume callers in LIFO order")
 fn __test_tests_fuel_frame_0_19() -> void {
-    let stack = FrameStack.create(3)
-    defer stack.destroy()
+    let mut stack = FrameStack.create(3)
+    defer { stack.destroy() }
 
     match stack.push(make_frame(11, 101), 3) {
         Ok(_) => {},
@@ -151,32 +148,32 @@ fn __test_tests_fuel_frame_0_19() -> void {
     }
     assert_eq(stack.depth(), 3)
 
-    let inner = pop_ok(stack, "inner return")
+    let inner = pop_ok(mut stack, "inner return")
     assert_eq(inner.mod_idx, 13)
     assert_eq(inner.pc, 103)
-    discard_frame(inner)
+    discard_frame(move inner)
 
-    let middle = pop_ok(stack, "middle return")
+    let middle = pop_ok(mut stack, "middle return")
     assert_eq(middle.mod_idx, 12)
     assert_eq(middle.pc, 102)
-    discard_frame(middle)
+    discard_frame(move middle)
 
-    let outer = pop_ok(stack, "outer return")
+    let outer = pop_ok(mut stack, "outer return")
     assert_eq(outer.mod_idx, 11)
     assert_eq(outer.pc, 101)
-    discard_frame(outer)
+    discard_frame(move outer)
 
     assert_msg(stack.is_empty(), "all nested frames returned")
 }
 
 @test("popping an empty frame stack reports an internal error")
 fn __test_tests_fuel_frame_0_20() -> void {
-    let stack = FrameStack.create(0)
-    defer stack.destroy()
+    let mut stack = FrameStack.create(0)
+    defer { stack.destroy() }
 
     match stack.pop() {
         Ok(frame) => {
-            discard_frame(frame)
+            discard_frame(move frame)
             assert_msg(false, "empty pop must fail")
         },
         Err(error) => {

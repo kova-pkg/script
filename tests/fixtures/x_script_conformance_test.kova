@@ -1,10 +1,10 @@
 //! Keel-native ES2023-ES2026 conformance and runtime leak checks.
 
-import x.script.{HostCallCtx, ScriptErrKind, ScriptError, ScriptValue}
+import x.script.{HostCallCtx, Realm, ScriptErrKind, ScriptError, ScriptValue}
 import x.script.ts.{TsRuntime}
 
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
 
 struct Audit {
     bytes: i64,
@@ -58,14 +58,14 @@ fn digit_text(value: i64) -> String {
     }
 }
 
-fn check_script(ctx: HostCallCtx, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+fn check_script(ctx: HostCallCtx, mut realm: Realm, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
     let condition = args.iter_get(0)
     let label = args.iter_get(1)
     if condition.is_bool() && condition.payload != 0 {
         return Ok(ScriptValue.undefined())
     }
     return Err(ScriptError.runtime(ScriptErrKind.TypeError, "ConformanceError",
-        ctx.realm.atoms.resolve(label.atom_id())))
+        realm.atoms.resolve(label.atom_id())))
 }
 
 fn conformance_source() -> String {
@@ -148,7 +148,7 @@ fn conformance_source() -> String {
 
 fn run() -> i64 {
     let baseline = Audit.read()
-    let rt = TsRuntime.create() catch error {
+    let mut rt = TsRuntime.create() catch error {
         println("failed to create runtime: " + error.format())
         return 1
     }

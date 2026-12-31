@@ -1,0 +1,132 @@
+//! Atomic external-interruption contract for x.script.
+//!
+//! An `InterruptHandle` is a shareable, sticky cancellation token. The value
+//! owner creates it, any task may request it, and every realm that borrows the
+//! token polls it. Copies alias the same atomic flag; the owner destroys the
+//! backing state exactly once after all requesters and realms have stopped
+//! using it. Requesting is idempotent and latching: clearing is deliberately
+//! not part of this contract.
+//!
+//! Interruption is not a guest-visible exception. The VM must propagate the
+//! `Interrupted` error through `try`, `catch`, and `finally` without invoking
+//! guest handlers and without materializing it as a JavaScript value.
+//!
+//! The handle token is a runtime-issued, kind-checked capability. It remains
+//! valid only while the owning completion latch is alive, so stale copies
+//! cannot resolve freed state or reach another execution.
+
+package x.script
+
+import std.task.{is_canceled}
+
+import diagnostic
+
+const INTERRUPT_SHARE_KIND: i64 = 4
+
+extern "C" fn keel_sync_completion_create() -> i64
+extern "C" fn keel_sync_export_handle(handle: i64, kind: i64) -> i64
+extern "C" fn keel_sync_import_handle(token: i64, kind: i64) -> i64
+extern "C" fn keel_sync_completion_complete(completion: i64) -> void
+extern "C" fn keel_completion_is_done(completion: i64) -> bool
+extern "C" fn keel_sync_completion_destroy(completion: i64) -> void
+
+// Poll at least once every 256 dispatch ticks in addition to every native
+// work charge, so a runaway opcode loop is preempted promptly.
+pub const INTERRUPT_POLL_INTERVAL: i64 = 256
+
+// Opaque owner token. Copies intentionally share one latching atomic flag.
+pub struct InterruptHandle {
+    token: i64,
+}
+
+impl InterruptHandle {
+    // Returns the sole owning handle. The completion latch is runtime-backed
+    // so its token can be resolved safely from another fiber.
+    pub fn create() -> Result[InterruptHandle, ScriptError] {
+        let cell = unsafe { keel_sync_completion_create() }
+        if cell == 0 {
+            return Err(interrupt_handle_error("could not allocate interruption state"))
+        }
+        let token = unsafe { keel_sync_export_handle(cell, INTERRUPT_SHARE_KIND) }
+        if token == 0 {
+            unsafe { keel_sync_completion_destroy(cell) }
+            return Err(interrupt_handle_error("could not publish interruption state"))
+        }
+        return Ok(InterruptHandle { token: token })
+    }
+
+    // May be called from another task or worker. The request is sticky.
+    @no_suspend
+pub fn request(self) -> Result[void, ScriptError] {
+        let cell = self.resolve()?
+        unsafe { keel_sync_completion_complete(cell) }
+        return Ok(void)
+    }
+
+    @no_suspend
+pub fn is_requested(self) -> Result[bool, ScriptError] {
+        let cell = self.resolve()?
+        return Ok(unsafe { keel_completion_is_done(cell) })
+    }
+
+    // Releases the shared atomic state. Destroying an already-released handle
+    // is a safe no-op; later requests fail because the token no longer resolves.
+    pub fn destroy(self) -> Result[void, ScriptError] {
+        let cell = unsafe { keel_sync_import_handle(self.token, INTERRUPT_SHARE_KIND) }
+        if cell == 0 {
+            return Ok(void)
+        }
+        unsafe { keel_sync_completion_destroy(cell) }
+        return Ok(void)
+    }
+
+    @no_suspend
+fn resolve(self) -> Result[i64, ScriptError] {
+        let cell = unsafe { keel_sync_import_handle(self.token, INTERRUPT_SHARE_KIND) }
+        if cell == 0 {
+            return Err(interrupt_handle_error("interrupt handle is stale or destroyed"))
+        }
+        return Ok(cell)
+    }
+}
+
+// Polls task cancellation and, when present, the external token. The optional
+// handle mirrors realms that run without an external preemption owner.
+@no_suspend
+pub fn poll_interrupt(handle: Option[InterruptHandle]) -> Result[void, ScriptError] {
+    if is_canceled() {
+        return Err(interrupted_error())
+    }
+    if let Some(token) = handle {
+        if token.is_requested()? {
+            return Err(interrupted_error())
+        }
+    }
+    return Ok(void)
+}
+
+@no_suspend
+pub fn interrupted_error() -> ScriptError {
+    return ScriptError.runtime(ScriptErrKind.HostError, "Interrupted",
+        "script execution interrupted",
+    )
+}
+
+@no_suspend
+pub fn is_interrupted(error: ScriptError) -> bool {
+    return error.kind == ScriptErrKind.HostError && error.name == "Interrupted"
+}
+
+// Fuel exhaustion, memory quota exhaustion, and external interruption all
+// escape guest control flow. Consumers must check this before entering a
+// catch or promise-rejection path.
+@no_suspend
+pub fn is_uncatchable(error: ScriptError) -> bool {
+    return error.kind == ScriptErrKind.FuelExhausted ||
+    error.kind == ScriptErrKind.MemoryQuotaExceeded ||
+    is_interrupted(error)
+}
+
+fn interrupt_handle_error(message: String) -> ScriptError {
+    return ScriptError.runtime(ScriptErrKind.HostError, "InvalidHandle", message)
+}

@@ -3,12 +3,12 @@
 import std.task.{monotonic_now_ns}
 import std.text.{contains}
 import x.script.{
-    HostCallCtx, SandboxLimits, ScriptErrKind, ScriptError, ScriptValue,
+    HostCallCtx, Realm, SandboxLimits, ScriptErrKind, ScriptError, ScriptValue,
 }
 import x.script.ts.{TsRuntime, eval_ts_sandboxed}
 
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
 
 struct Audit {
     bytes: i64,
@@ -40,8 +40,8 @@ fn limits(fuel: i64, max_call_depth: i64, max_objects: i64) -> SandboxLimits {
 
 fn run_case(code: String, fuel: i64, max_call_depth: i64, max_objects: i64,
     arena_budget: i64) -> Result[Option[ScriptError], ScriptError] {
-    let rt = try TsRuntime.with_limits(limits(fuel, max_call_depth, max_objects), arena_budget)
-    defer rt.destroy()
+    let mut rt = TsRuntime.with_limits(limits(fuel, max_call_depth, max_objects), arena_budget)?
+    defer { rt.destroy() }
     return match rt.eval(code) {
         Ok(_) => Ok(None),
         Err(err) => Ok(Some(err)),
@@ -53,7 +53,7 @@ fn is_quota_or_fuel(err: ScriptError) -> bool {
 }
 
 fn expect_fuel(code: String, fuel: i64, label: String) -> Result[void, ScriptError] {
-    match try run_case(code, fuel, 32, 4096, 2 * 1024 * 1024) {
+    match (run_case(code, fuel, 32, 4096, 2 * 1024 * 1024))? {
         Some(err) => assert_msg(err.kind == ScriptErrKind.FuelExhausted, label),
         None => assert_msg(false, label),
     }
@@ -62,7 +62,7 @@ fn expect_fuel(code: String, fuel: i64, label: String) -> Result[void, ScriptErr
 
 fn expect_exhaustion(code: String, fuel: i64, max_objects: i64, arena_budget: i64,
     label: String) -> Result[void, ScriptError] {
-    match try run_case(code, fuel, 32, max_objects, arena_budget) {
+    match (run_case(code, fuel, 32, max_objects, arena_budget))? {
         Some(err) => assert_msg(is_quota_or_fuel(err), label),
         None => assert_msg(false, label),
     }
@@ -70,7 +70,7 @@ fn expect_exhaustion(code: String, fuel: i64, max_objects: i64, arena_budget: i6
 }
 
 fn expect_depth_error(code: String, label: String) -> Result[void, ScriptError] {
-    match try run_case(code, 100000, 64, 4096, 2 * 1024 * 1024) {
+    match (run_case(code, 100000, 64, 4096, 2 * 1024 * 1024))? {
         Some(err) => assert_msg(
             err.kind == ScriptErrKind.RangeError || err.kind == ScriptErrKind.FuelExhausted,
             label,
@@ -143,11 +143,11 @@ fn case_string_repeat_bomb() -> Result[void, ScriptError] {
 }
 
 fn case_string_repeat_coercion() -> Result[void, ScriptError] {
-    let rt = try TsRuntime.with_limits(limits(100000, 32, 4096), 2 * 1024 * 1024)
-    defer rt.destroy()
-    let result = try rt.eval_to_string(
+    let mut rt = TsRuntime.with_limits(limits(100000, 32, 4096), 2 * 1024 * 1024)?
+    defer { rt.destroy() }
+    let result = rt.eval_to_string(
         "[''.repeat(1e16), ''.repeat(NaN), 'a'.repeat(NaN), 'a'.repeat(-0.5), 'a'.repeat(2.9), 'a'.repeat(-0)].join('|');"
-    )
+    )?
     assert_msg(result == "||||aa|", "repeat must apply ToIntegerOrInfinity before validation")
     match rt.eval("'a'.repeat(1e16);") {
         Err(err) => assert_msg(err.kind == ScriptErrKind.RangeError, "oversized repeat must throw RangeError"),
@@ -161,14 +161,14 @@ fn case_string_repeat_coercion() -> Result[void, ScriptError] {
 }
 
 fn case_padding_linear() -> Result[void, ScriptError] {
-    let rt = try TsRuntime.with_limits(limits(1000000, 32, 4096), 16 * 1024 * 1024)
-    defer rt.destroy()
+    let mut rt = TsRuntime.with_limits(limits(1000000, 32, 4096), 16 * 1024 * 1024)?
+    defer { rt.destroy() }
     let started = monotonic_now_ns()
-    let result = try rt.eval_to_string(
+    let result = rt.eval_to_string(
         "'a'.padStart(1000001, 'xy').length + ':' + " +
         "'a'.padEnd(1000001, '😀').length + ':' + " +
         "'a'.padStart(5, 'xy') + ':' + 'a'.padEnd(5, 'xy');"
-    )
+    )?
     let elapsed = monotonic_now_ns() - started
     assert_msg(result == "1000001:1000001:xyxya:axyxy", "padding must preserve exact UTF-16 lengths")
     assert_msg(elapsed < 2000000000, "padding must complete in linear time")
@@ -249,13 +249,13 @@ fn case_recursive_getter() -> Result[void, ScriptError] {
 }
 
 fn case_deep_json() -> Result[void, ScriptError] {
-    match try run_case(
+    match (run_case(
         "JSON.parse('['.repeat(500) + ']'.repeat(500));",
         100000,
         64,
         4096,
         2 * 1024 * 1024,
-    ) {
+    ))? {
         Some(err) => assert_msg(
             err.kind == ScriptErrKind.RangeError || err.kind == ScriptErrKind.SyntaxError,
             "deep JSON nesting must be rejected without a native stack overflow",
@@ -267,8 +267,8 @@ fn case_deep_json() -> Result[void, ScriptError] {
 
 // 4. Linear-time regular-expression execution.
 
-fn run_regexp_case(rt: TsRuntime, code: String, label: String) -> Result[void, ScriptError] {
-    rt.realm.set_fuel(100000)
+fn run_regexp_case(mut rt: TsRuntime, code: String, label: String) -> Result[void, ScriptError] {
+    rt.vm.realm.set_fuel(100000)
     let started = monotonic_now_ns()
     let result = rt.eval_to_string(code)
     let elapsed = monotonic_now_ns() - started
@@ -281,36 +281,36 @@ fn run_regexp_case(rt: TsRuntime, code: String, label: String) -> Result[void, S
 }
 
 fn case_regexp_family() -> Result[void, ScriptError] {
-    let rt = try TsRuntime.with_limits(limits(100000, 32, 4096), 4 * 1024 * 1024)
-    defer rt.destroy()
-    try run_regexp_case(
+    let mut rt = TsRuntime.with_limits(limits(100000, 32, 4096), 4 * 1024 * 1024)?
+    defer { rt.destroy() }
+    run_regexp_case(
         rt,
         "/^(a+)+$/.test('a'.repeat(32) + '!');",
         "nested plus quantifiers must complete or exhaust fuel",
-    )
-    try run_regexp_case(
+    )?
+    run_regexp_case(
         rt,
         "/([a-zA-Z]+)*$/.test('a'.repeat(32) + '!');",
         "nested character-class quantifiers must complete or exhaust fuel",
-    )
-    try run_regexp_case(
+    )?
+    run_regexp_case(
         rt,
         "/(a|aa)+$/.test('a'.repeat(32) + '!');",
         "overlapping alternatives must complete or exhaust fuel",
-    )
-    try run_regexp_case(
+    )?
+    run_regexp_case(
         rt,
         "/(a|a?)+$/.test('a'.repeat(32) + '!');",
         "optional nested alternatives must complete or exhaust fuel",
-    )
+    )?
     return Ok(void)
 }
 
 fn case_global_regexp_scan() -> Result[void, ScriptError] {
-    let rt = try TsRuntime.with_limits(limits(100000, 32, 4096), 4 * 1024 * 1024)
-    defer rt.destroy()
-    let _ = try rt.eval("Array.scanText = 'a'.repeat(1000);")
-    rt.realm.set_fuel(100)
+    let mut rt = TsRuntime.with_limits(limits(100000, 32, 4096), 4 * 1024 * 1024)?
+    defer { rt.destroy() }
+    let _ = rt.eval("Array.scanText = 'a'.repeat(1000);")?
+    rt.vm.realm.set_fuel(100)
     match rt.eval("Array.scanText.match(/a*b|/g);") {
         Err(err) => assert_msg(
             err.kind == ScriptErrKind.FuelExhausted,
@@ -389,109 +389,109 @@ fn case_isolated_recovery() -> Result[void, ScriptError] {
 
 // 6. Generational external handles and independent realms.
 
-fn host_resource(ctx: HostCallCtx, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+fn host_resource(ctx: HostCallCtx, mut realm: Realm, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
     let op = args.iter_get(0).payload
     let value = args.iter_get(1)
-    if op == 0 { return Ok(ctx.realm.register_external(value.payload)) }
-    let word = if op == 1 { ctx.realm.resolve_external(value) } else { ctx.realm.release_external(value) }
+    if op == 0 { return Ok(realm.register_external(value.payload)) }
+    let word = if op == 1 { realm.resolve_external(value) } else { realm.release_external(value) }
     return Ok(ScriptValue.from_i64(word ?? -1))
 }
 
 fn case_external_handles() -> Result[void, ScriptError] {
-    let rt = try TsRuntime.create()
-    defer rt.destroy()
-    let _ = try rt.register_fn("hostResource", host_resource)
-    let result = try rt.eval_to_string(
+    let mut rt = TsRuntime.create()?
+    defer { rt.destroy() }
+    let _ = rt.register_fn("hostResource", host_resource)?
+    let result = rt.eval_to_string(
         "const first = hostResource(0, 41);\n" +
         "const released = hostResource(2, first);\n" +
         "const fresh = hostResource(0, 42);\n" +
         "[released, hostResource(1, first), hostResource(2, first), hostResource(1, fresh), hostResource(2, fresh)].join(',');"
-    )
+    )?
     assert_msg(result == "41,-1,-1,42,42", "stale external handles must be rejected after generation reuse")
 
-    let valid = rt.realm.register_external(7)
-    let wrong_generation = ScriptValue.from_external(valid.payload as u32, valid.aux + 1)
-    let wrong_payload = ScriptValue.from_external(999999, valid.aux)
-    assert_msg(rt.realm.resolve_external(wrong_generation) == None, "wrong generation must not resolve")
-    assert_msg(rt.realm.release_external(wrong_generation) == None, "wrong generation must not release")
-    assert_msg(rt.realm.resolve_external(wrong_payload) == None, "invalid handle payload must not resolve")
-    assert_msg(rt.realm.release_external(wrong_payload) == None, "invalid handle payload must not release")
-    assert_msg(rt.realm.release_external(valid) == Some(7), "valid handle releases exactly once")
-    assert_msg(rt.realm.resolve_external(valid) == None, "released handle stays stale")
+    let valid = rt.vm.realm.register_external(7)
+    let wrong_generation = ScriptValue.from_external(valid.external_idx() as u32, valid.aux + 1, rt.vm.realm.realm_id)
+    let wrong_payload = ScriptValue.from_external(999999, valid.aux, rt.vm.realm.realm_id)
+    assert_msg(rt.vm.realm.resolve_external(wrong_generation) == None, "wrong generation must not resolve")
+    assert_msg(rt.vm.realm.release_external(wrong_generation) == None, "wrong generation must not release")
+    assert_msg(rt.vm.realm.resolve_external(wrong_payload) == None, "invalid handle payload must not resolve")
+    assert_msg(rt.vm.realm.release_external(wrong_payload) == None, "invalid handle payload must not release")
+    assert_msg(rt.vm.realm.release_external(valid) == Some(7), "valid handle releases exactly once")
+    assert_msg(rt.vm.realm.resolve_external(valid) == None, "released handle stays stale")
     return Ok(void)
 }
 
 fn case_realm_isolation() -> Result[void, ScriptError] {
-    let first = try TsRuntime.create()
-    defer first.destroy()
-    let second = try TsRuntime.create()
-    defer second.destroy()
-    let _ = try first.eval("Array.realmMarker = 99;")
-    assert_msg(try first.eval_to_string("Array.realmMarker;") == "99", "mutation is visible inside its realm")
+    let mut first = TsRuntime.create()?
+    defer { first.destroy() }
+    let mut second = TsRuntime.create()?
+    defer { second.destroy() }
+    let _ = first.eval("Array.realmMarker = 99;")?
+    assert_msg(first.eval_to_string("Array.realmMarker;")? == "99", "mutation is visible inside its realm")
     assert_msg(
-        try second.eval_to_string("typeof Array.realmMarker;") == "undefined",
+        second.eval_to_string("typeof Array.realmMarker;")? == "undefined",
         "mutation in realm A must not affect realm B",
     )
-    let _ = try second.eval("Array.realmMarker = 7;")
-    assert_msg(try first.eval_to_string("Array.realmMarker;") == "99", "realm B mutation must not affect realm A")
+    let _ = second.eval("Array.realmMarker = 7;")?
+    assert_msg(first.eval_to_string("Array.realmMarker;")? == "99", "realm B mutation must not affect realm A")
     return Ok(void)
 }
 
 fn run() -> Result[void, ScriptError] {
     let baseline = Audit.read()
 
-    try case_while_loop()
+    case_while_loop()?
     baseline.unchanged()
-    try case_for_loop()
+    case_for_loop()?
     baseline.unchanged()
-    try case_nested_loops()
+    case_nested_loops()?
     baseline.unchanged()
-    try case_generator_loop()
+    case_generator_loop()?
     baseline.unchanged()
-    try case_microtask_loop()
-    baseline.unchanged()
-
-    try case_object_quota()
-    baseline.unchanged()
-    try case_string_doubling()
-    baseline.unchanged()
-    try case_string_repeat_bomb()
-    baseline.unchanged()
-    try case_string_repeat_coercion()
-    baseline.unchanged()
-    try case_padding_linear()
-    baseline.unchanged()
-    try case_arraybuffer_bomb()
-    baseline.unchanged()
-    try case_typed_array_bomb()
-    baseline.unchanged()
-    try case_array_growth()
-    baseline.unchanged()
-    try case_map_growth()
-    baseline.unchanged()
-    try case_set_growth()
+    case_microtask_loop()?
     baseline.unchanged()
 
-    try case_direct_recursion()
+    case_object_quota()?
     baseline.unchanged()
-    try case_mutual_recursion()
+    case_string_doubling()?
     baseline.unchanged()
-    try case_recursive_getter()
+    case_string_repeat_bomb()?
     baseline.unchanged()
-    try case_deep_json()
+    case_string_repeat_coercion()?
+    baseline.unchanged()
+    case_padding_linear()?
+    baseline.unchanged()
+    case_arraybuffer_bomb()?
+    baseline.unchanged()
+    case_typed_array_bomb()?
+    baseline.unchanged()
+    case_array_growth()?
+    baseline.unchanged()
+    case_map_growth()?
+    baseline.unchanged()
+    case_set_growth()?
     baseline.unchanged()
 
-    try case_regexp_family()
+    case_direct_recursion()?
     baseline.unchanged()
-    try case_global_regexp_scan()
+    case_mutual_recursion()?
+    baseline.unchanged()
+    case_recursive_getter()?
+    baseline.unchanged()
+    case_deep_json()?
     baseline.unchanged()
 
-    try case_isolated_recovery()
+    case_regexp_family()?
+    baseline.unchanged()
+    case_global_regexp_scan()?
     baseline.unchanged()
 
-    try case_external_handles()
+    case_isolated_recovery()?
     baseline.unchanged()
-    try case_realm_isolation()
+
+    case_external_handles()?
+    baseline.unchanged()
+    case_realm_isolation()?
     baseline.unchanged()
     return Ok(void)
 }

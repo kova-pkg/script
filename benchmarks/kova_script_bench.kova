@@ -39,8 +39,8 @@ fn sort_samples(mut samples: Vec[i64]) -> void {
     }
 }
 
-fn summarize(samples: Vec[i64]) -> BenchStat {
-    sort_samples(samples)
+fn summarize(mut samples: Vec[i64]) -> BenchStat {
+    sort_samples(mut samples)
     let count = samples.len()
     let median = if count == 0 {
         0
@@ -62,14 +62,14 @@ fn measure_frozen(mut rt: TsRuntime, move frozen: FrozenModule, warmup: i64,
     let mut samples = Vec[i64].with_capacity(iterations)
     let mut i = 0
     while i < warmup {
-        rt.realm.set_fuel(200000000)
+        rt.vm.realm.set_fuel(200000000)
         let warmed = rt.eval_frozen_module(frozen.retain())?
         assert_msg(warmed.is_int(), label)
         i += 1
     }
     i = 0
     while i < iterations {
-        rt.realm.set_fuel(200000000)
+        rt.vm.realm.set_fuel(200000000)
         let started = monotonic_now_ns()
         let value = rt.eval_frozen_module(frozen.retain())?
         let elapsed = monotonic_now_ns() - started
@@ -80,19 +80,19 @@ fn measure_frozen(mut rt: TsRuntime, move frozen: FrozenModule, warmup: i64,
     return Ok(summarize(samples))
 }
 
-fn measure_compile_eval(rt: TsRuntime, source: String, warmup: i64, iterations: i64,
+fn measure_compile_eval(mut rt: TsRuntime, source: String, warmup: i64, iterations: i64,
     label: String) -> Result[BenchStat, ScriptError] {
     let mut samples = Vec[i64].with_capacity(iterations)
     let mut i = 0
     while i < warmup {
-        rt.realm.set_fuel(200000000)
+        rt.vm.realm.set_fuel(200000000)
         let warmed = rt.eval_named("<benchmark:type-strip>", source)?
         assert_msg(warmed.is_number(), label)
         i += 1
     }
     i = 0
     while i < iterations {
-        rt.realm.set_fuel(200000000)
+        rt.vm.realm.set_fuel(200000000)
         let started = monotonic_now_ns()
         let value = rt.eval_named("<benchmark:type-strip>", source)?
         let elapsed = monotonic_now_ns() - started
@@ -107,7 +107,7 @@ fn measure_cold_eval(iterations: i64) -> Result[BenchStat, ScriptError] {
     let mut samples = Vec[i64].with_capacity(iterations)
     let mut i = 0
     while i < 3 {
-        let rt = TsRuntime.create()?
+        let mut rt = TsRuntime.create()?
         let value = rt.eval("1 + 2;")?
         rt.destroy()
         assert_msg(value.is_int() && value.payload == 3, "cold eval warmup")
@@ -116,7 +116,7 @@ fn measure_cold_eval(iterations: i64) -> Result[BenchStat, ScriptError] {
     i = 0
     while i < iterations {
         let started = monotonic_now_ns()
-        let rt = TsRuntime.create()?
+        let mut rt = TsRuntime.create()?
         let value = rt.eval("1 + 2;")?
         rt.destroy()
         let elapsed = monotonic_now_ns() - started
@@ -185,17 +185,17 @@ fn main() -> i64 {
         return 1
     }
 
-    let rt = TsRuntime.with_limits(benchmark_limits(), 256 * 1024 * 1024) catch error {
+    let mut rt = TsRuntime.with_limits(benchmark_limits(), 256 * 1024 * 1024) catch error {
         println(error.format())
         return 2
     }
-    defer rt.destroy()
+    defer { rt.destroy() }
 
     let arith_frozen = compile_frozen_ts("<benchmark:arith>", arith_source, 8 * 1024 * 1024) catch error {
         println(error.format())
         return 3
     }
-    let arith = measure_frozen(rt, move arith_frozen, 2, 20, "arith_loop result") catch error {
+    let arith = measure_frozen(mut rt, move arith_frozen, 2, 20, "arith_loop result") catch error {
         println(error.format())
         return 4
     }
@@ -204,7 +204,7 @@ fn main() -> i64 {
         println(error.format())
         return 5
     }
-    let shape = measure_frozen(rt, move shape_frozen, 2, 20, "shape_ic_props result") catch error {
+    let shape = measure_frozen(mut rt, move shape_frozen, 2, 20, "shape_ic_props result") catch error {
         println(error.format())
         return 6
     }
@@ -213,7 +213,7 @@ fn main() -> i64 {
         println(error.format())
         return 7
     }
-    let json = measure_frozen(rt, move json_frozen, 1, 10, "json_transform result") catch error {
+    let json = measure_frozen(mut rt, move json_frozen, 1, 10, "json_transform result") catch error {
         println(error.format())
         return 8
     }
@@ -222,12 +222,12 @@ fn main() -> i64 {
         println(error.format())
         return 9
     }
-    let regexp = measure_frozen(rt, move regexp_frozen, 0, 3, "redos_linear result") catch error {
+    let regexp = measure_frozen(mut rt, move regexp_frozen, 0, 3, "redos_linear result") catch error {
         println(error.format())
         return 10
     }
 
-    let type_strip = measure_compile_eval(rt, type_strip_source, 1, 10, "ts_type_strip_eval result") catch error {
+    let type_strip = measure_compile_eval(mut rt, type_strip_source, 1, 10, "ts_type_strip_eval result") catch error {
         println(error.format())
         return 11
     }

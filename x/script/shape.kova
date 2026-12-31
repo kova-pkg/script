@@ -19,9 +19,14 @@ pub struct ShapeProp {
     pub attrs: u8,
 }
 
+pub const SHAPE_STAT_ALLOCS: i64 = 0
+pub const SHAPE_STAT_TRANSITIONS: i64 = 1
+
 pub struct Shape {
     pub id: u32,
     pub proto_obj: i64,
+    pub flags: u16,
+    pub next_sibling: i64,
     pub props: Vec[ShapeProp],
 }
 
@@ -33,29 +38,70 @@ pub struct InlineCache {
 
 pub struct ShapeTable {
     pub shapes: Vec[Shape],
+    pub root_shapes: HashMap[i64, i64],
     pub transitions: HashMap[i64, i64],
+    pub stats: Vec[i64],
 }
 
-fn pack_transition_key(from_shape: u32, prop_key: u32, attrs: u8) -> i64 {
-    let hi = ((from_shape as u64) << 33) ^ ((attrs as u64) << 25)
-    return (hi ^ (prop_key as u64)) as i64
+fn pack_root_key(proto_obj: i64, flags: u16) -> i64 {
+    return ((proto_obj + 1) << 16) | (flags as i64)
+}
+
+fn pack_transition_key(from_shape: u32, prop_key: u32) -> i64 {
+    return builtin.bitcast[i64](((from_shape as u64) << 32) | (prop_key as u64))
 }
 
 impl ShapeTable {
     pub fn create() -> ShapeTable {
+        let mut stats = Vec[i64].with_capacity(2)
+        stats.push(1)
+        stats.push(0)
         let mut t = ShapeTable {
             shapes: Vec[Shape].with_capacity(32),
+            root_shapes: HashMap[i64, i64].with_capacity(32),
             transitions: HashMap[i64, i64].with_capacity(64),
+            stats: stats,
         }
-        // Shape 0: empty null-prototype root shape.
-        t.shapes.push(Shape { id: 0, proto_obj: -1, props: Vec[ShapeProp].new() })
+        // Shape 0: empty null-prototype extensible root shape.
+        t.shapes.push(Shape { id: 0, proto_obj: -1, flags: 1, next_sibling: -1, props: Vec[ShapeProp].new() })
+        let _ = t.root_shapes.insert(pack_root_key(-1, 1), 0)
         return t
     }
 
-    pub fn new_root(mut self, proto_obj: i64) -> u32 {
+    pub fn shape_allocs(self) -> i64 {
+        return self.stats.iter_get(SHAPE_STAT_ALLOCS)
+    }
+
+    pub fn shape_transitions(self) -> i64 {
+        return self.stats.iter_get(SHAPE_STAT_TRANSITIONS)
+    }
+
+    pub fn shape_count(self) -> i64 {
+        return self.shapes.len()
+    }
+
+    fn record_alloc(mut self) -> void {
+        let _ = self.stats.set(SHAPE_STAT_ALLOCS, self.stats.iter_get(SHAPE_STAT_ALLOCS) + 1)
+    }
+
+    fn record_transition(mut self) -> void {
+        let _ = self.stats.set(SHAPE_STAT_TRANSITIONS, self.stats.iter_get(SHAPE_STAT_TRANSITIONS) + 1)
+    }
+
+    pub fn get_or_create_root(mut self, proto_obj: i64, flags: u16) -> u32 {
+        let rkey = pack_root_key(proto_obj, flags)
+        if let Some(existing) = self.root_shapes.get_copy(rkey) {
+            return existing as u32
+        }
         let id = self.shapes.len() as u32
-        self.shapes.push(Shape { id: id, proto_obj: proto_obj, props: Vec[ShapeProp].new() })
+        self.shapes.push(Shape { id: id, proto_obj: proto_obj, flags: flags, next_sibling: -1, props: Vec[ShapeProp].new() })
+        let _ = self.root_shapes.insert(rkey, id as i64)
+        self.record_alloc()
         return id
+    }
+
+    pub fn new_root(mut self, proto_obj: i64) -> u32 {
+        return self.get_or_create_root(proto_obj, 1)
     }
 
     pub fn get_proto(self, shape_id: u32) -> i64 {
@@ -85,41 +131,48 @@ impl ShapeTable {
     }
 
     pub fn transition_add(mut self, from_shape: u32, key: u32, attrs: u8) -> u32 {
-        let tkey = pack_transition_key(from_shape, key, attrs)
-        if let Some(cached) = self.transitions.get_copy(tkey) {
-            let shapes = self.shapes.as_slice()
-            if cached >= 0 && cached < shapes.len() {
-                let props = shapes[cached].props.as_slice()
-                if props.len() > 0 {
-                    let last = props[props.len() - 1]
-                    if last.key == key && last.attrs == attrs {
-                        return cached as u32
-                    }
+        let tkey = pack_transition_key(from_shape, key)
+        let head = self.transitions.get_copy(tkey) ?? -1
+        let mut cur = head
+        while cur >= 0 {
+            let props = self.shapes.as_slice()[cur].props.as_slice()
+            if props.len() > 0 {
+                let last = props[props.len() - 1]
+                if last.key == key && last.attrs == attrs {
+                    return cur as u32
                 }
             }
+            cur = self.shapes.as_slice()[cur].next_sibling
         }
         let base_proto = self.shapes.as_slice()[from_shape as i64].proto_obj
+        let base_flags = self.shapes.as_slice()[from_shape as i64].flags
         let mut next_props = self.shapes.as_slice()[from_shape as i64].props.clone()
         let next_slot = next_props.len() as u32
         next_props.push(ShapeProp { key: key, slot: next_slot, attrs: attrs })
         let next_id = self.shapes.len() as u32
-        self.shapes.push(Shape { id: next_id, proto_obj: base_proto, props: next_props })
+        self.shapes.push(Shape { id: next_id, proto_obj: base_proto, flags: base_flags, next_sibling: head, props: next_props })
         let _ = self.transitions.insert(tkey, next_id as i64)
+        self.record_alloc()
+        self.record_transition()
         return next_id
     }
 
     // Re-shape an object when prototype or descriptor attributes mutate in place.
     pub fn fork_with_proto(mut self, from_shape: u32, new_proto: i64) -> u32 {
-        let base_proto = self.shapes.as_slice()[from_shape as i64].proto_obj
-        let _ = base_proto
+        let base_flags = self.shapes.as_slice()[from_shape as i64].flags
         let props = self.shapes.as_slice()[from_shape as i64].props.clone()
+        if props.len() == 0 {
+            return self.get_or_create_root(new_proto, base_flags)
+        }
         let id = self.shapes.len() as u32
-        self.shapes.push(Shape { id: id, proto_obj: new_proto, props: props })
+        self.shapes.push(Shape { id: id, proto_obj: new_proto, flags: base_flags, next_sibling: -1, props: props })
+        self.record_alloc()
         return id
     }
 
     pub fn fork_update_attrs(mut self, from_shape: u32, key: u32, attrs: u8) -> u32 {
         let base_proto = self.shapes.as_slice()[from_shape as i64].proto_obj
+        let base_flags = self.shapes.as_slice()[from_shape as i64].flags
         let mut next_props = self.shapes.as_slice()[from_shape as i64].props.clone()
         let mut i = 0
         while i < next_props.len() {
@@ -131,12 +184,14 @@ impl ShapeTable {
             i += 1
         }
         let id = self.shapes.len() as u32
-        self.shapes.push(Shape { id: id, proto_obj: base_proto, props: next_props })
+        self.shapes.push(Shape { id: id, proto_obj: base_proto, flags: base_flags, next_sibling: -1, props: next_props })
+        self.record_alloc()
         return id
     }
 
     pub fn fork_remove_prop(mut self, from_shape: u32, key: u32) -> u32 {
         let base_proto = self.shapes.as_slice()[from_shape as i64].proto_obj
+        let base_flags = self.shapes.as_slice()[from_shape as i64].flags
         let base_props = self.shapes.as_slice()[from_shape as i64].props.as_slice()
         let mut next_props = Vec[ShapeProp].with_capacity(base_props.len())
         let mut i = 0
@@ -148,7 +203,8 @@ impl ShapeTable {
             i += 1
         }
         let id = self.shapes.len() as u32
-        self.shapes.push(Shape { id: id, proto_obj: base_proto, props: next_props })
+        self.shapes.push(Shape { id: id, proto_obj: base_proto, flags: base_flags, next_sibling: -1, props: next_props })
+        self.record_alloc()
         return id
     }
 }

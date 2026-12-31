@@ -148,14 +148,17 @@ pub const BI_MATH_CLZ32: i64 = 171
 pub const BI_MATH_SUM_PRECISE: i64 = 172
 
 // Error & ES2026 Error.isError + SuppressedError (190..199)
+pub const BI_ERROR_TO_STRING: i64 = 188
+pub const BI_ERROR_IS_ERROR: i64 = 189
 pub const BI_ERROR_CTOR: i64 = 190
 pub const BI_TYPE_ERROR_CTOR: i64 = 191
 pub const BI_REF_ERROR_CTOR: i64 = 192
 pub const BI_RANGE_ERROR_CTOR: i64 = 193
 pub const BI_SYNTAX_ERROR_CTOR: i64 = 194
-pub const BI_SUPPRESSED_ERROR_CTOR: i64 = 195
-pub const BI_ERROR_IS_ERROR: i64 = 196
-pub const BI_ERROR_TO_STRING: i64 = 197
+pub const BI_URI_ERROR_CTOR: i64 = 195
+pub const BI_EVAL_ERROR_CTOR: i64 = 196
+pub const BI_AGGREGATE_ERROR_CTOR: i64 = 197
+pub const BI_SUPPRESSED_ERROR_CTOR: i64 = 198
 
 // Promise & Microtasks (200..219)
 pub const BI_PROMISE_CTOR: i64 = 200

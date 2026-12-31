@@ -16,9 +16,12 @@ import x.script.{
     BIN_NE_LOOSE, BIN_NE_STRICT, BIN_POW, BIN_SAR, BIN_SHL, BIN_SHR, BIN_SUB,
     CNT_INTRINSIC_PROMISE_ADOPT, CNT_INTRINSIC_PROMISE_RESOLVE, CNT_PROTO_ARRAY, CNT_PROTO_ARRAYBUFFER, CNT_PROTO_BOOLEAN, CNT_PROTO_ERROR,
     CNT_PROTO_FLOAT16ARRAY, CNT_PROTO_FUNCTION, CNT_PROTO_ITERATOR, CNT_PROTO_MAP,
-    CNT_PROTO_NUMBER, CNT_PROTO_OBJECT, CNT_PROTO_PROMISE, CNT_PROTO_REGEXP,
-    CNT_PROTO_SET, CNT_PROTO_STRING, CNT_PROTO_UINT8ARRAY, CNT_PROTO_WEAKMAP, CNT_PROTO_WEAKSET,
-    EXOTIC_ARRAY, EXOTIC_ARRAY_BUFFER, EXOTIC_CLOSURE, EXOTIC_ERROR, EXOTIC_ITERATOR,
+    CNT_GLOBAL_OBJ, CNT_PROTO_AGGREGATE_ERROR, CNT_PROTO_EVAL_ERROR,
+    CNT_PROTO_NUMBER, CNT_PROTO_OBJECT, CNT_PROTO_PROMISE, CNT_PROTO_RANGE_ERROR,
+    CNT_PROTO_REF_ERROR, CNT_PROTO_REGEXP, CNT_PROTO_SET, CNT_PROTO_STRING,
+    CNT_PROTO_SUPPRESSED_ERROR, CNT_PROTO_SYNTAX_ERROR, CNT_PROTO_TYPE_ERROR,
+    CNT_PROTO_UINT8ARRAY, CNT_PROTO_URI_ERROR, CNT_PROTO_WEAKMAP, CNT_PROTO_WEAKSET,
+    EXOTIC_ARRAY, EXOTIC_ARRAY_BUFFER, EXOTIC_CLOSURE, EXOTIC_ERROR, EXOTIC_GLOBAL, EXOTIC_ITERATOR,
     EXOTIC_MAP, EXOTIC_NATIVE_FN, EXOTIC_ORDINARY, EXOTIC_PROMISE, EXOTIC_PROXY,
     EXOTIC_RAW_JSON, EXOTIC_REGEXP, EXOTIC_TYPED_ARRAY,
     ITER_ARRAY_ENTRIES, ITER_ARRAY_KEYS, ITER_ARRAY_VALUES, ITER_GENERATOR,
@@ -454,6 +457,32 @@ impl LangSemantics for TsSemantics {
         let eidx = vm.realm.objects.as_slice()[oidx].exotic_idx as i64
         let shid = vm.realm.objects.as_slice()[oidx].shape_id
 
+        // globalThis reflects realm.globals live.
+        if ek == EXOTIC_GLOBAL {
+            if !is_symbol_prop_key(key) {
+                if let Some(gv) = vm.realm.globals.get_copy(key as i64) {
+                    if !gv.is_uninitialized() {
+                        return Ok(gv)
+                    }
+                }
+            }
+            if let Some(prop) = vm.realm.shapes.find_prop(shid, key) {
+                let slot_v = vm.realm.objects.as_slice()[oidx].slots.iter_get(prop.slot as i64)
+                if (prop.attrs & PROP_ACCESSOR) != 0 {
+                    let getter = vm.realm.objects.as_slice()[oidx].accessors.iter_get(slot_v.payload).getter
+                    if getter.is_undefined() { return Ok(ScriptValue.undefined()) }
+                    let empty = Vec[ScriptValue].new()
+                    return vm.call_value(getter, recv, empty)
+                }
+                return Ok(slot_v)
+            }
+            let proto = vm.realm.shapes.get_proto(shid)
+            if proto >= 0 {
+                return lookup_proto_chain(vm, proto, recv, key)
+            }
+            return Ok(ScriptValue.undefined())
+        }
+
         // Proxy `get` trap!
         if ek == EXOTIC_PROXY {
             let px = vm.realm.proxies.iter_get(eidx)
@@ -545,6 +574,18 @@ impl LangSemantics for TsSemantics {
         let eidx = vm.realm.objects.as_slice()[oidx].exotic_idx as i64
         let shid = vm.realm.objects.as_slice()[oidx].shape_id
         let flags = vm.realm.objects.as_slice()[oidx].flags
+
+        if ek == EXOTIC_GLOBAL {
+            if !is_symbol_prop_key(key) {
+                if (vm.realm.const_globals.get_copy(key as i64) ?? 0) != 0 {
+                    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot assign to read-only global property"))
+                }
+                let _ = vm.realm.globals.insert(key as i64, val)
+                return Ok(void)
+            }
+            vm.realm.define_own_prop(oid, key, val, PROP_DEFAULT)?
+            return Ok(void)
+        }
 
         if ek == EXOTIC_PROXY {
             let px = vm.realm.proxies.iter_get(eidx)
@@ -712,6 +753,15 @@ impl LangSemantics for TsSemantics {
         let eidx = vm.realm.objects.as_slice()[oidx].exotic_idx as i64
         let shid = vm.realm.objects.as_slice()[oidx].shape_id
         let flags = vm.realm.objects.as_slice()[oidx].flags
+        if ek == EXOTIC_GLOBAL {
+            if !is_symbol_prop_key(key) {
+                if (vm.realm.const_globals.get_copy(key as i64) ?? 0) != 0 {
+                    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot delete non-configurable global property"))
+                }
+                let _ = vm.realm.globals.remove(key as i64)
+                return Ok(true)
+            }
+        }
         if ek == EXOTIC_PROXY {
             let px = vm.realm.proxies.iter_get(eidx)
             let del_atom = vm.realm.atoms.intern("deleteProperty")
@@ -878,7 +928,7 @@ impl LangSemantics for TsSemantics {
             vm.realm.objects.as_mut_slice()[aid as i64].elements.extend(args)
             return Ok(ScriptValue.from_object(aid))
         }
-        if builtin_id >= BI_ERROR_CTOR && builtin_id <= BI_SYNTAX_ERROR_CTOR {
+        if builtin_id >= BI_ERROR_CTOR && builtin_id <= BI_AGGREGATE_ERROR_CTOR {
             return construct_error_builtin(vm, builtin_id, args)
         }
         if builtin_id == BI_SUPPRESSED_ERROR_CTOR {
@@ -1072,7 +1122,7 @@ impl LangSemantics for TsSemantics {
         }
 
         // 7. Error & ES2026 Error.isError
-        if builtin_id >= BI_ERROR_CTOR && builtin_id <= BI_ERROR_TO_STRING {
+        if builtin_id >= BI_ERROR_TO_STRING && builtin_id <= BI_SUPPRESSED_ERROR_CTOR {
             if builtin_id == BI_ERROR_IS_ERROR {
                 let v = arg_at(args, 0)
                 if !v.is_object() { return Ok(ScriptValue.from_bool(false)) }
@@ -1243,6 +1293,11 @@ fn has_property_js(mut vm: RegisterVm, oid: u32, key: u32) -> Result[bool, Scrip
         }
         return Ok(false)
     }
+    if ek == EXOTIC_GLOBAL {
+        if !is_symbol_prop_key(key) {
+            if let Some(_) = vm.realm.globals.get_copy(key as i64) { return Ok(true) }
+        }
+    }
     if ek == EXOTIC_ARRAY {
         if key == ATOM_LENGTH { return Ok(true) }
         if !is_symbol_prop_key(key) {
@@ -1352,6 +1407,9 @@ fn construct_error_builtin(mut vm: RegisterVm, builtin_id: i64, args: Vec[Script
                 else if builtin_id == BI_REF_ERROR_CTOR { "ReferenceError" }
                 else if builtin_id == BI_RANGE_ERROR_CTOR { "RangeError" }
                 else if builtin_id == BI_SYNTAX_ERROR_CTOR { "SyntaxError" }
+                else if builtin_id == BI_URI_ERROR_CTOR { "URIError" }
+                else if builtin_id == BI_EVAL_ERROR_CTOR { "EvalError" }
+                else if builtin_id == BI_AGGREGATE_ERROR_CTOR { "AggregateError" }
                 else { "Error" }
     let msg = if args.len() >= 1 && !arg_at(args, 0).is_undefined() {
         let _lang = vm.lang
@@ -3989,32 +4047,25 @@ pub fn install_ts_intrinsics(mut realm: Realm) -> Result[void, ScriptError] {
     put_method(realm, math_obj, "sumPrecise", BI_MATH_SUM_PRECISE)?
     realm.set_global("Math", ScriptValue.from_object(math_obj), false)
 
-    // Error family & ES2026 Error.isError + SuppressedError
+    // Error family & ES2026 Error.isError + SuppressedError (distinct prototype per subtype)
     put_method(realm, err_proto, "toString", BI_ERROR_TO_STRING)?
+    let _err_name_a = realm.atoms.intern("Error")
+    realm.define_own_prop(err_proto, ATOM_NAME, ScriptValue.from_atom(_err_name_a), PROP_WRITABLE | PROP_CONFIGURABLE)?
+    realm.define_own_prop(err_proto, ATOM_MESSAGE, ScriptValue.from_atom(ATOM_EMPTY), PROP_WRITABLE | PROP_CONFIGURABLE)?
     let err_ctor = realm.alloc_native_fn("Error", BI_ERROR_CTOR, -1)?
+    realm.define_own_prop(err_proto, ATOM_CONSTRUCTOR, ScriptValue.from_object(err_ctor), PROP_METHOD)?
     realm.define_own_prop(err_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(err_proto), 0)?
     put_method(realm, err_ctor, "isError", BI_ERROR_IS_ERROR)?
     realm.set_global("Error", ScriptValue.from_object(err_ctor), false)
 
-    let te_ctor = realm.alloc_native_fn("TypeError", BI_TYPE_ERROR_CTOR, -1)?
-    realm.define_own_prop(te_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(err_proto), 0)?
-    realm.set_global("TypeError", ScriptValue.from_object(te_ctor), false)
-
-    let re_ctor = realm.alloc_native_fn("ReferenceError", BI_REF_ERROR_CTOR, -1)?
-    realm.define_own_prop(re_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(err_proto), 0)?
-    realm.set_global("ReferenceError", ScriptValue.from_object(re_ctor), false)
-
-    let rge_ctor = realm.alloc_native_fn("RangeError", BI_RANGE_ERROR_CTOR, -1)?
-    realm.define_own_prop(rge_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(err_proto), 0)?
-    realm.set_global("RangeError", ScriptValue.from_object(rge_ctor), false)
-
-    let se_ctor = realm.alloc_native_fn("SyntaxError", BI_SYNTAX_ERROR_CTOR, -1)?
-    realm.define_own_prop(se_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(err_proto), 0)?
-    realm.set_global("SyntaxError", ScriptValue.from_object(se_ctor), false)
-
-    let sup_ctor = realm.alloc_native_fn("SuppressedError", BI_SUPPRESSED_ERROR_CTOR, -1)?
-    realm.define_own_prop(sup_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(err_proto), 0)?
-    realm.set_global("SuppressedError", ScriptValue.from_object(sup_ctor), false)
+    install_error_subtype(mut realm, err_proto, err_ctor, "TypeError", BI_TYPE_ERROR_CTOR, CNT_PROTO_TYPE_ERROR)?
+    install_error_subtype(mut realm, err_proto, err_ctor, "ReferenceError", BI_REF_ERROR_CTOR, CNT_PROTO_REF_ERROR)?
+    install_error_subtype(mut realm, err_proto, err_ctor, "RangeError", BI_RANGE_ERROR_CTOR, CNT_PROTO_RANGE_ERROR)?
+    install_error_subtype(mut realm, err_proto, err_ctor, "SyntaxError", BI_SYNTAX_ERROR_CTOR, CNT_PROTO_SYNTAX_ERROR)?
+    install_error_subtype(mut realm, err_proto, err_ctor, "URIError", BI_URI_ERROR_CTOR, CNT_PROTO_URI_ERROR)?
+    install_error_subtype(mut realm, err_proto, err_ctor, "EvalError", BI_EVAL_ERROR_CTOR, CNT_PROTO_EVAL_ERROR)?
+    install_error_subtype(mut realm, err_proto, err_ctor, "AggregateError", BI_AGGREGATE_ERROR_CTOR, CNT_PROTO_AGGREGATE_ERROR)?
+    install_error_subtype(mut realm, err_proto, err_ctor, "SuppressedError", BI_SUPPRESSED_ERROR_CTOR, CNT_PROTO_SUPPRESSED_ERROR)?
 
     // Promise (including ES2024 withResolvers & ES2025 Promise.try)
     put_method(realm, prom_proto, "then", BI_PROMISE_THEN)?
@@ -4165,5 +4216,25 @@ pub fn install_ts_intrinsics(mut realm: Realm) -> Result[void, ScriptError] {
     put_method(realm, console_obj, "warn", BI_CONSOLE_LOG)?
     realm.set_global("console", ScriptValue.from_object(console_obj), false)
 
+    let global_obj = realm.alloc_object_with_proto(obj_proto as i64, EXOTIC_GLOBAL, 0)?
+    realm.set_counter(CNT_GLOBAL_OBJ, global_obj as i64)
+    realm.set_global("globalThis", ScriptValue.from_object(global_obj), false)
+
+    return Ok(void)
+}
+
+fn install_error_subtype(mut realm: Realm, err_proto: u32, err_ctor: u32, name: String, builtin_id: i64, proto_slot: i64) -> Result[void, ScriptError] {
+    let sub_proto = realm.alloc_object_with_proto(err_proto as i64, EXOTIC_ORDINARY, 0)?
+    realm.set_counter(proto_slot, sub_proto as i64)
+    let ctor = realm.alloc_native_fn(name, builtin_id, -1)?
+    let old_shape = realm.objects.as_slice()[ctor as i64].shape_id
+    let new_shape = realm.shapes.fork_with_proto(old_shape, err_ctor as i64)
+    realm.objects.as_mut_slice()[ctor as i64].shape_id = new_shape
+    let name_atom = realm.atoms.intern(name)
+    realm.define_own_prop(sub_proto, ATOM_NAME, ScriptValue.from_atom(name_atom), PROP_WRITABLE | PROP_CONFIGURABLE)?
+    realm.define_own_prop(sub_proto, ATOM_MESSAGE, ScriptValue.from_atom(ATOM_EMPTY), PROP_WRITABLE | PROP_CONFIGURABLE)?
+    realm.define_own_prop(sub_proto, ATOM_CONSTRUCTOR, ScriptValue.from_object(ctor), PROP_METHOD)?
+    realm.define_own_prop(ctor, ATOM_PROTOTYPE, ScriptValue.from_object(sub_proto), 0)?
+    realm.set_global(name, ScriptValue.from_object(ctor), false)
     return Ok(void)
 }

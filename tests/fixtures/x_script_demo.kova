@@ -1,23 +1,24 @@
 //! RFC-0009 acceptance gates for the polyglot VM and TypeScript runtime.
 
 import std.collections.{Vec}
-import std.mem.{ArenaMgr, FrozenIsland}
+import std.bytes.{ByteSize}
+import std.mem.{ArenaMgr}
 import std.sync.{Mutex, WaitGroup}
 import std.task.{TaskMgr, TaskScope}
 import std.text.{contains}
-import std.time.{monotonic_now_ns}
+import std.time.{Deadline, monotonic_now_ns}
 import x.script.{
     CNT_GC_RUNS, CNT_IC_HITS, CNT_LIVE_OBJECTS,
     HostCallCtx, IterStepResult, LangSemantics, NativeFnCell, Realm, RegisterVm,
-    SandboxLimits, ScriptErrKind, ScriptError, ScriptModule, ScriptValue,
+    FrozenModule, SandboxLimits, ScriptErrKind, ScriptError, ScriptModule, ScriptValue, consume_retained_frozen,
 }
 import x.script.ts.{TsRuntime, compile_frozen_ts, compile_ts_module, eval_ts_sandboxed}
 
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
-extern "c" fn keel_island_get_root(handle: *mut void) -> *mut void
-extern "c" fn keel_island_retain_frozen(handle: *mut void) -> *mut void
-extern "c" fn keel_island_release_frozen(handle: *mut void) -> void
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_island_get_root(handle: *mut void) -> *mut void
+extern "C" fn keel_island_retain_frozen(handle: *mut void) -> *mut void
+extern "C" fn keel_island_release_frozen(handle: *mut void) -> void
 
 struct Audit {
     bytes: i64,
@@ -48,158 +49,174 @@ fn unsupported_rule_operation() -> ScriptError {
 impl LangSemantics for RuleSemantics {
     pub fn lang_name(self) -> String { return "rules" }
 
+    @no_suspend
     pub fn is_truthy(self, _realm: Realm, value: ScriptValue) -> bool {
         return !value.is_nullish() && (!value.is_bool() || value.payload != 0)
     }
 
+    @no_suspend
     pub fn typeof_str(self, _realm: Realm, _value: ScriptValue) -> String { return "rule value" }
 
-    pub fn to_string_val(self, _vm: RegisterVm, _value: ScriptValue) -> Result[String, ScriptError] {
+    @no_suspend
+    pub fn to_string_val(self, mut _vm: RegisterVm, _value: ScriptValue) -> Result[String, ScriptError] {
         return Err(unsupported_rule_operation())
     }
-    pub fn to_prop_key(self, _vm: RegisterVm, _value: ScriptValue) -> Result[u32, ScriptError] {
+    @no_suspend
+    pub fn to_prop_key(self, mut _vm: RegisterVm, _value: ScriptValue) -> Result[u32, ScriptError] {
         return Err(unsupported_rule_operation())
     }
-    pub fn binary_op(self, _vm: RegisterVm, _op: u16, _lhs: ScriptValue, _rhs: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    @no_suspend
+    pub fn binary_op(self, mut _vm: RegisterVm, _op: u16, _lhs: ScriptValue, _rhs: ScriptValue) -> Result[ScriptValue, ScriptError] {
         return Err(unsupported_rule_operation())
     }
-    pub fn unary_op(self, _vm: RegisterVm, _op: u16, _value: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    @no_suspend
+    pub fn unary_op(self, mut _vm: RegisterVm, _op: u16, _value: ScriptValue) -> Result[ScriptValue, ScriptError] {
         return Err(unsupported_rule_operation())
     }
-    pub fn get_prop_slow(self, _vm: RegisterVm, _recv: ScriptValue, _key: u32) -> Result[ScriptValue, ScriptError] {
+    @no_suspend
+    pub fn get_prop_slow(self, mut _vm: RegisterVm, _recv: ScriptValue, _key: u32) -> Result[ScriptValue, ScriptError] {
         return Err(unsupported_rule_operation())
     }
-    pub fn set_prop_slow(self, _vm: RegisterVm, _recv: ScriptValue, _key: u32, _val: ScriptValue) -> Result[void, ScriptError] {
+    @no_suspend
+    pub fn set_prop_slow(self, mut _vm: RegisterVm, _recv: ScriptValue, _key: u32, _val: ScriptValue) -> Result[void, ScriptError] {
         return Err(unsupported_rule_operation())
     }
-    pub fn get_elem(self, _vm: RegisterVm, _recv: ScriptValue, _key: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    @no_suspend
+    pub fn get_elem(self, mut _vm: RegisterVm, _recv: ScriptValue, _key: ScriptValue) -> Result[ScriptValue, ScriptError] {
         return Err(unsupported_rule_operation())
     }
-    pub fn set_elem(self, _vm: RegisterVm, _recv: ScriptValue, _key: ScriptValue, _val: ScriptValue) -> Result[void, ScriptError] {
+    @no_suspend
+    pub fn set_elem(self, mut _vm: RegisterVm, _recv: ScriptValue, _key: ScriptValue, _val: ScriptValue) -> Result[void, ScriptError] {
         return Err(unsupported_rule_operation())
     }
-    pub fn delete_prop(self, _vm: RegisterVm, _recv: ScriptValue, _key: u32) -> Result[bool, ScriptError] {
+    @no_suspend
+    pub fn delete_prop(self, mut _vm: RegisterVm, _recv: ScriptValue, _key: u32) -> Result[bool, ScriptError] {
         return Err(unsupported_rule_operation())
     }
-    pub fn delete_elem(self, _vm: RegisterVm, _recv: ScriptValue, _key: ScriptValue) -> Result[bool, ScriptError] {
+    @no_suspend
+    pub fn delete_elem(self, mut _vm: RegisterVm, _recv: ScriptValue, _key: ScriptValue) -> Result[bool, ScriptError] {
         return Err(unsupported_rule_operation())
     }
-    pub fn call_builtin(self, _vm: RegisterVm, _id: i64, _recv: ScriptValue, _args: Vec[ScriptValue], _fn: NativeFnCell) -> Result[ScriptValue, ScriptError] {
+    @no_suspend
+    pub fn call_builtin(self, mut _vm: RegisterVm, _id: i64, _recv: ScriptValue, _args: Vec[ScriptValue], _fn: NativeFnCell) -> Result[ScriptValue, ScriptError] {
         return Err(unsupported_rule_operation())
     }
-    pub fn construct_builtin(self, _vm: RegisterVm, _id: i64, _args: Vec[ScriptValue], _fn: NativeFnCell) -> Result[ScriptValue, ScriptError] {
+    @no_suspend
+    pub fn construct_builtin(self, mut _vm: RegisterVm, _id: i64, _args: Vec[ScriptValue], _fn: NativeFnCell) -> Result[ScriptValue, ScriptError] {
         return Err(unsupported_rule_operation())
     }
-    pub fn get_iterator(self, _vm: RegisterVm, _iterable: ScriptValue, _async: bool) -> Result[ScriptValue, ScriptError] {
+    @no_suspend
+    pub fn get_iterator(self, mut _vm: RegisterVm, _iterable: ScriptValue, _async: bool) -> Result[ScriptValue, ScriptError] {
         return Err(unsupported_rule_operation())
     }
-    pub fn iter_next(self, _vm: RegisterVm, _iter: ScriptValue) -> Result[IterStepResult, ScriptError] {
+    @no_suspend
+    pub fn iter_next(self, mut _vm: RegisterVm, _iter: ScriptValue) -> Result[IterStepResult, ScriptError] {
         return Err(unsupported_rule_operation())
     }
-    pub fn make_runtime_error_val(self, _vm: RegisterVm, err: ScriptError) -> Result[ScriptValue, ScriptError] {
+    @no_suspend
+    pub fn make_runtime_error_val(self, mut _vm: RegisterVm, err: ScriptError) -> Result[ScriptValue, ScriptError] {
         return Err(err)
     }
-    pub fn resolve_import(self, _vm: RegisterVm, _referrer: String, _specifier: String, _json: bool) -> Result[u32, ScriptError] {
+    @no_suspend
+    pub fn resolve_import(self, mut _vm: RegisterVm, _referrer: String, _specifier: String, _json: bool) -> Result[u32, ScriptError] {
         return Err(unsupported_rule_operation())
     }
 }
 
 fn rule_plugin() -> Result[void, ScriptError] {
     let source = "0 && '' ? 7 : 3;"
-    let arena = ArenaMgr.create(1024 * 1024)
-    defer arena.destroy()
+    let arena = ArenaMgr.create(ByteSize.b(1024 * 1024))
+    defer { arena.destroy() }
     let answer = with (mem: arena) {
-        let realm = Realm.create(SandboxLimits.default_limits())
-        defer realm.destroy()
-        let language: dyn LangSemantics = RuleSemantics {}
-        let vm = RegisterVm.create(realm, language)
-        defer vm.destroy()
-        let module = try compile_ts_module("<rule>", source)
-        let id = try realm.register_module_owned(module, true)
+        let mut realm = Realm.create(SandboxLimits.default_limits())
+            let language: dyn LangSemantics = RuleSemantics {}
+        let mut vm = RegisterVm.create(move realm, language)
+            let module = compile_ts_module("<rule>", source)?
+        let id = vm.realm.register_module_owned(move module, true)?
         vm.eval_module(id)
     }
-    let rule = try answer
+    let rule = answer?
     assert_msg(rule.is_int() && rule.payload == 7, "rule VM treats zero and empty string as truthy")
 
-    let rt = try TsRuntime.create()
-    defer rt.destroy()
-    let js = try rt.eval(source)
+    let mut rt = TsRuntime.create()?
+    defer { rt.destroy() }
+    let js = rt.eval(source)?
     assert_msg(js.is_int() && js.payload == 3, "JS VM treats zero as falsy on the same branch")
-    assert_msg(try rt.eval_to_string("'' ? 7 : 3;") == "3", "JS VM treats empty string as falsy")
+    assert_msg(rt.eval_to_string("'' ? 7 : 3;")? == "3", "JS VM treats empty string as falsy")
     return Ok(void)
 }
 
-fn host_resource(ctx: HostCallCtx, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+fn host_resource(ctx: HostCallCtx, mut realm: Realm, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
     let op = args.iter_get(0).payload
     let value = args.iter_get(1)
-    if op == 0 { return Ok(ctx.realm.register_external(value.payload)) }
-    let word = if op == 1 { ctx.realm.resolve_external(value) } else { ctx.realm.release_external(value) }
+    if op == 0 { return Ok(realm.register_external(value.payload)) }
+    let word = if op == 1 { realm.resolve_external(value) } else { realm.release_external(value) }
     return Ok(ScriptValue.from_i64(word ?? -1))
 }
 
-fn host_collect(ctx: HostCallCtx, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
-    let _ = ctx.realm.collect_gc(args)
+fn host_collect(ctx: HostCallCtx, mut realm: Realm, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let _ = realm.collect_gc(args)
     return Ok(ScriptValue.undefined())
 }
 
 fn realm_features() -> Result[void, ScriptError] {
-    let rt = try TsRuntime.create()
-    defer rt.destroy()
-    let host = try rt.register_fn("hostResource", host_resource)
+    let mut rt = TsRuntime.create()?
+    defer { rt.destroy() }
+    let host = rt.register_fn("hostResource", host_resource)?
     assert_msg(host.is_object(), "host registration returns a callable object")
-    let _ = try rt.register_fn("hostCollect", host_collect)
-    assert_msg(try rt.eval_to_string(
+    let _ = rt.register_fn("hostCollect", host_collect)?
+    assert_msg(rt.eval_to_string(
         "function gcOuter() { const captured = { n: 30 }; return function() {\n" +
         "  const local = { n: 2 }; function nested() { hostCollect(); return local.n; }\n" +
         "  return nested() + captured.n + this.n; }; }\n" +
         "gcOuter().call({ n: 10 });"
-    ) == "42", "host GC keeps registers, receivers and active closure captures alive")
-    let result = try rt.eval_to_string(
+    )? == "42", "host GC keeps registers, receivers and active closure captures alive")
+    let result = rt.eval_to_string(
         "const old = hostResource(0, 41); const released = hostResource(2, old);\n" +
         "const fresh = hostResource(0, 42);\n" +
         "[released, hostResource(1, old), hostResource(2, old), hostResource(1, fresh), hostResource(2, fresh)].join(',');"
-    )
+    )?
     assert_msg(result == "41,-1,-1,42,42", "JS host callbacks reject the stale generation and resolve the fresh handle")
-    let previous = rt.realm.register_external(11)
-    assert_msg(rt.realm.release_external(previous) == Some(11), "release initial external payload")
-    let next = rt.realm.register_external(21)
+    let previous = rt.vm.realm.register_external(11)
+    assert_msg(rt.vm.realm.release_external(previous) == Some(11), "release initial external payload")
+    let next = rt.vm.realm.register_external(21)
     assert_msg(next.payload == previous.payload && next.aux != previous.aux, "external slot is reused with a new generation")
-    assert_msg(rt.realm.resolve_external(previous) == None && rt.realm.resolve_external(next) == Some(21), "old handle cannot resolve the new slot")
-    assert_msg(rt.realm.release_external(next) == Some(21), "release replacement external payload")
+    assert_msg(rt.vm.realm.resolve_external(previous) == None && rt.vm.realm.resolve_external(next) == Some(21), "old handle cannot resolve the new slot")
+    assert_msg(rt.vm.realm.release_external(next) == Some(21), "release replacement external payload")
 
-    let sum = try rt.eval(
+    let sum = rt.eval(
         "const record = { n: 7 }; let total = 0;\n" +
         "for (let i = 0; i < 20; i++) { total += record.n; } total;"
-    )
+    )?
     assert_msg(sum.is_int() && sum.payload == 140, "repeated monomorphic property access produces the exact sum")
-    assert_msg(rt.realm.counter(CNT_IC_HITS) > 0, "monomorphic access records Shape IC hits")
+    assert_msg(rt.vm.realm.counter(CNT_IC_HITS) > 0, "monomorphic access records Shape IC hits")
 
-    let _ = try rt.eval(
+    let _ = rt.eval(
         "let rootKey = {}; const firstWeak = new WeakMap(); const secondWeak = new WeakMap();\n" +
         "{ const firstValue = { key: {} }; firstWeak.set(rootKey, firstValue);\n" +
         "  secondWeak.set(firstValue.key, { answer: 42 }); firstWeak.set({}, { dead: {} }); }"
-    )
-    let before = rt.realm.counter(CNT_LIVE_OBJECTS)
+    )?
+    let before = rt.vm.realm.counter(CNT_LIVE_OBJECTS)
     let reclaimed = rt.collect_gc()
-    assert_msg(reclaimed >= 3 && rt.realm.counter(CNT_LIVE_OBJECTS) == before - reclaimed, "bitmap GC reclaims unreachable weak key and values")
-    assert_msg(rt.realm.maps.iter_get(0).live_len == 1 && rt.realm.maps.iter_get(1).live_len == 1, "ephemeron fixpoint retains only rooted weak entries")
-    assert_msg(try rt.eval_to_string("secondWeak.get(firstWeak.get(rootKey).key).answer;") == "42", "ephemeron value keeps the dependent key reachable")
-    let _ = try rt.eval("rootKey = null;")
-    assert_msg(rt.collect_gc() >= 4 && rt.realm.counter(CNT_GC_RUNS) >= 2, "second collection follows the released root")
-    assert_msg(rt.realm.maps.iter_get(0).live_len == 0 && rt.realm.maps.iter_get(1).live_len == 0, "both weak tables remove dead entries")
+    assert_msg(reclaimed >= 3 && rt.vm.realm.counter(CNT_LIVE_OBJECTS) == before - reclaimed, "bitmap GC reclaims unreachable weak key and values")
+    assert_msg(rt.vm.realm.maps.as_slice()[0].live_len == 1 && rt.vm.realm.maps.as_slice()[1].live_len == 1, "ephemeron fixpoint retains only rooted weak entries")
+    assert_msg(rt.eval_to_string("secondWeak.get(firstWeak.get(rootKey).key).answer;")? == "42", "ephemeron value keeps the dependent key reachable")
+    let _ = rt.eval("rootKey = null;")?
+    assert_msg(rt.collect_gc() >= 4 && rt.vm.realm.counter(CNT_GC_RUNS) >= 2, "second collection follows the released root")
+    assert_msg(rt.vm.realm.maps.as_slice()[0].live_len == 0 && rt.vm.realm.maps.as_slice()[1].live_len == 0, "both weak tables remove dead entries")
 
     match rt.eval("throw new Error('expected fixture failure');") {
         Err(err) => assert_msg(err.message == "expected fixture failure", "exception crosses the host bridge"),
         Ok(_) => assert_msg(false, "throw must reach the host"),
     }
-    assert_msg(try rt.eval_to_string("6 * 7;") == "42", "realm can execute after a script exception")
+    assert_msg(rt.eval_to_string("6 * 7;")? == "42", "realm can execute after a script exception")
     return Ok(void)
 }
 
 fn exhausted_realm() -> Result[void, ScriptError] {
     let limits = SandboxLimits { fuel: 10, max_call_depth: 128, max_objects: 4096 }
-    let rt = try TsRuntime.with_limits(limits, 4 * 1024 * 1024)
-    defer rt.destroy()
+    let mut rt = TsRuntime.with_limits(limits, 4 * 1024 * 1024)?
+    defer { rt.destroy() }
     match rt.eval("while (true) {}") {
         Err(err) => assert_msg(err.kind == ScriptErrKind.FuelExhausted, "realm reports typed fuel exhaustion"),
         Ok(_) => assert_msg(false, "fuel must stop an unbounded loop"),
@@ -209,8 +226,8 @@ fn exhausted_realm() -> Result[void, ScriptError] {
 
 fn exhausted_regexp() -> Result[void, ScriptError] {
     let limits = SandboxLimits { fuel: 500, max_call_depth: 128, max_objects: 4096 }
-    let rt = try TsRuntime.with_limits(limits, 4 * 1024 * 1024)
-    defer rt.destroy()
+    let mut rt = TsRuntime.with_limits(limits, 4 * 1024 * 1024)?
+    defer { rt.destroy() }
     match rt.eval("'a'.repeat(1000).match(/a*b|/g);") {
         Err(err) => assert_msg(err.kind == ScriptErrKind.FuelExhausted, "global RegExp search charges scanning against fuel"),
         Ok(_) => assert_msg(false, "global RegExp scanning must obey the fuel limit"),
@@ -239,53 +256,45 @@ fn compile_error() -> void {
 }
 
 fn frozen_compilation() -> Result[void, ScriptError] {
-    let frozen = try compile_frozen_ts("<compile>", "21 * 2;", 1024 * 1024)
+    let frozen = compile_frozen_ts("<compile>", "21 * 2;", 1024 * 1024)?
     defer frozen.destroy()
-    let rt = try TsRuntime.create()
-    defer rt.destroy()
+    let mut rt = TsRuntime.create()?
+    defer { rt.destroy() }
     let share = frozen.retain()
-    let value = try rt.eval_frozen_module(move share)
+    let value = rt.eval_frozen_module(move share)?
     assert_msg(value.is_int() && value.payload == 42, "frozen module runs after compiler scratch is destroyed")
     return Ok(void)
 }
 
-fn frozen_worker(handle: *mut void) -> Result[i64, ScriptError] {
-    let share = unsafe { keel_island_retain_frozen(handle) }
-    defer { unsafe { keel_island_release_frozen(share) } }
-    let module = unsafe { *(keel_island_get_root(share) as *mut ScriptModule) }
-    let rt = try TsRuntime.create()
-    defer rt.destroy()
+fn frozen_worker(raw_handle: i64, byte_len: i64) -> Result[i64, ScriptError] {
+    let mut rt = TsRuntime.create()?
+    defer { rt.destroy() }
     let answer = with (mem: rt.string_arena) {
-        let id = try rt.realm.register_module_owned(module, false)
+        let module = consume_retained_frozen(raw_handle, byte_len)?
+        let id = rt.vm.realm.register_module_owned(move module, false)?
         rt.vm.eval_module(id)
     }
-    let value = try answer
+    let value = answer?
     assert_msg(value.is_int(), "frozen script returns an integer")
     return Ok(value.payload)
 }
 
 fn concurrent_frozen() -> Result[void, ScriptError] {
-    let frozen = try compile_frozen_ts("<shared>", "let total = 0; for (let i = 1; i <= 100; i++) { total += i; } total;", 1024 * 1024)
-    // Task admission forbids capturing a unique value. Keep one reference
-    // through the join and let each admitted worker retain its own share.
-    let FrozenIsland { handle: handle } = move frozen
-    defer { unsafe { keel_island_release_frozen(handle) } }
-    let manager = TaskMgr.isolated(2, 8)
-    defer manager.destroy()
-    let scope = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
-    defer scope.destroy()
-    let ready = WaitGroup.create()
-    defer ready.destroy()
-    let completed = Mutex[i64].create(0)
-    defer completed.destroy()
+    let frozen = compile_frozen_ts("<shared>", "let total = 0; for (let i = 1; i <= 100; i++) { total += i; } total;", 1024 * 1024)?
+    let blen = frozen.len()
+    let mut manager = TaskMgr.isolated(2, 8)
+    let mut scope = TaskScope.new(manager, Deadline.at_ns(monotonic_now_ns() + 10000000000))
+    let mut ready = WaitGroup.create()
+    let mut completed = Mutex[i64].create(0)
 
     ready.add(4)
     let mut i = 0
     while i < 4 {
+        let worker_h = frozen.retained_handle()
         match scope.spawn(move || {
             ready.done()
             ready.wait() catch { assert_msg(false, "frozen worker rendezvous") }
-            let value = frozen_worker(handle) catch e { println(e.format()); return }
+            let value = frozen_worker(worker_h, blen) catch e { println(e.format()); return }
             assert_msg(value == 5050, "each fiber gets the exact frozen script result")
             let _ = completed.update(|n| { return n + 1 })
         }) {
@@ -294,23 +303,23 @@ fn concurrent_frozen() -> Result[void, ScriptError] {
         }
         i += 1
     }
-    assert_msg(scope.join() == 0 && completed.get() == 4, "all frozen workers complete")
+    assert_msg((match scope.join() { Ok(_) => true, Err(_) => false }) && completed.get() == 4, "all frozen workers complete")
     return Ok(void)
 }
 
-fn check_script(ctx: HostCallCtx, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+fn check_script(ctx: HostCallCtx, mut realm: Realm, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
     let condition = args.iter_get(0)
     let label = args.iter_get(1)
-    assert_msg(condition.is_bool() && condition.payload != 0, ctx.realm.atoms.resolve(label.atom_id()))
+    assert_msg(condition.is_bool() && condition.payload != 0, realm.atoms.resolve(label.atom_id()))
     return Ok(ScriptValue.undefined())
 }
 
 fn type_stripping() -> Result[void, ScriptError] {
-    let rt = try TsRuntime.create()
-    defer rt.destroy()
-    let _ = try rt.register_fn("check", check_script)
+    let mut rt = TsRuntime.create()?
+    defer { rt.destroy() }
+    let _ = rt.register_fn("check", check_script)?
     rt.add_module("./typed-import.ts", "export interface A { n: number } export function runtimeFn(n: number) { return n * 2; }")
-    let _ = try rt.eval(
+    let _ = rt.eval(
         "import type { NeverLoaded } from './missing-types.ts';\n" +
         "import { type A, runtimeFn } from './typed-import.ts';\n" +
         "interface Constraint { n: number }\n" +
@@ -344,15 +353,15 @@ fn type_stripping() -> Result[void, ScriptError] {
         "check(a < b && c > d, 'generic-call checkpoint rewinds to relational operators');\n" +
         "check(typedArrow(x) === 11 && (true ? (x) : y) === 8 && (false ? (x) : y) === 11,\n" +
         "      'typed-arrow checkpoint preserves ternary colon and arrow body');\n"
-    )
+    )?
     return Ok(void)
 }
 
 fn modern_syntax() -> Result[void, ScriptError] {
-    let rt = try TsRuntime.create()
-    defer rt.destroy()
-    let _ = try rt.register_fn("check", check_script)
-    let result = try rt.eval(
+    let mut rt = TsRuntime.create()?
+    defer { rt.destroy() }
+    let _ = rt.register_fn("check", check_script)?
+    let result = rt.eval(
         "function makeCounter(n) { return () => ++n; }\n" +
         "const next = makeCounter(5);\n" +
         "check(next() === 6 && next() === 7 && makeCounter(1)() === 2, 'closures retain independent mutable upvalues');\n" +
@@ -514,15 +523,15 @@ fn modern_syntax() -> Result[void, ScriptError] {
         "async function doubleAfterAwait(n) { const value = await Promise.resolve(n); return value * 2; }\n" +
         "check(await doubleAfterAwait(21) === 42, 'async function returns to a top-level await');\n" +
         "42;"
-    )
+    )?
     assert_msg(result.is_int() && result.payload == 42, "top-level await completes the script")
     return Ok(void)
 }
 
 fn modules() -> Result[void, ScriptError] {
-    let rt = try TsRuntime.create()
-    defer rt.destroy()
-    let _ = try rt.register_fn("check", check_script)
+    let mut rt = TsRuntime.create()?
+    defer { rt.destroy() }
+    let _ = rt.register_fn("check", check_script)?
     rt.add_module("./state.ts", "export let count = await Promise.resolve(0); export function inc() { count += 1; } export default 99;")
     rt.add_module("./middle.ts", "export * from './state.ts';")
     rt.add_module("./barrel.ts", "export * from './middle.ts'; export * from './state.ts'; export { count as mirror } from './state.ts'; export * as state from './state.ts';")
@@ -530,7 +539,7 @@ fn modules() -> Result[void, ScriptError] {
     rt.add_module("./other.ts", "export const count = -1;")
     rt.add_module("./conflict.ts", "export * from './barrel.ts'; export * from './other.ts';")
     rt.add_module("./config.json", "{\"service\":{\"port\":8080},\"enabled\":true}")
-    let _ = try rt.eval(
+    let _ = rt.eval(
         "import { count, inc, mirror, state } from './barrel.ts';\n" +
         "import * as namespace from './barrel.ts';\n" +
         "import cfg from './config.json' with { type: 'json' };\n" +
@@ -547,34 +556,34 @@ fn modules() -> Result[void, ScriptError] {
         "try { count = 99; } catch (err) { readonly = err.name === 'TypeError'; }\n" +
         "check(readonly && count === 1, 'import binding rejects writes');\n" +
         "check(cfg.service.port === 8080 && cfg.enabled === true, 'JSON module exposes parsed configuration through its default export');\n"
-    )
+    )?
     match rt.eval("import { count } from './conflict.ts'; count;") {
         Err(err) => assert_msg(err.kind == ScriptErrKind.SyntaxError, "ambiguous named import fails to link"),
         Ok(_) => assert_msg(false, "ambiguous named import must fail"),
     }
-    assert_msg(try rt.eval_to_string("import { count } from './state.ts'; count;") == "1", "module stays live after a link failure")
+    assert_msg(rt.eval_to_string("import { count } from './state.ts'; count;")? == "1", "module stays live after a link failure")
     rt.add_module("./cycle-a.ts",
         "import { duringCycle } from './cycle-b.ts'; export var marker = 1; export let lexical = 2;\n" +
         "export function hoisted() { let tdz; try { lexical; } catch (e) { tdz = e.name; }\n" +
         "    return marker === undefined && tdz === 'ReferenceError' ? 42 : -1; }\n" +
         "export const answer = duringCycle;")
     rt.add_module("./cycle-b.ts", "import * as a from './cycle-a.ts'; export const duringCycle = a.hoisted();")
-    assert_msg(try rt.eval_to_string("import { answer } from './cycle-a.ts'; answer;") == "42", "cyclic imports can call hoisted functions before the exporting body runs")
+    assert_msg(rt.eval_to_string("import { answer } from './cycle-a.ts'; answer;")? == "42", "cyclic imports can call hoisted functions before the exporting body runs")
 
-    let _ = try rt.eval("const moduleLog = []; const gate = Promise.withResolvers(); const badGate = Promise.withResolvers();")
+    let _ = rt.eval("const moduleLog = []; const gate = Promise.withResolvers(); const badGate = Promise.withResolvers();")?
     rt.add_module("./pending.ts", "moduleLog.push('start'); await gate.promise; moduleLog.push('dependency');")
     rt.add_module("./waiting.ts", "import './pending.ts'; moduleLog.push('importer');")
-    let _ = try rt.eval("import './waiting.ts'; moduleLog.push('root');")
-    let _ = try rt.eval("import './pending.ts'; moduleLog.push('second importer');")
-    assert_msg(try rt.eval_to_string("moduleLog.join(',');") == "start", "pending top-level await blocks direct and transitive importers")
-    let _ = try rt.eval("gate.resolve();")
-    assert_msg(try rt.eval_to_string("moduleLog.join(',');") == "start,dependency,importer,second importer,root", "fulfillment releases pending importers in dependency order")
+    let _ = rt.eval("import './waiting.ts'; moduleLog.push('root');")?
+    let _ = rt.eval("import './pending.ts'; moduleLog.push('second importer');")?
+    assert_msg(rt.eval_to_string("moduleLog.join(',');")? == "start", "pending top-level await blocks direct and transitive importers")
+    let _ = rt.eval("gate.resolve();")?
+    assert_msg(rt.eval_to_string("moduleLog.join(',');")? == "start,dependency,importer,second importer,root", "fulfillment releases pending importers in dependency order")
 
     rt.add_module("./pending-reject.ts", "await badGate.promise;")
     rt.add_module("./blocked.ts", "import './pending-reject.ts'; moduleLog.push('must not run');")
-    let blocked = try rt.eval("import './blocked.ts'; moduleLog.push('must not run either');")
-    rt.realm.set_global("blockedEvaluation", blocked, true)
-    let _ = try rt.eval("badGate.reject(new Error('dependency rejected'));")
+    let blocked = rt.eval("import './blocked.ts'; moduleLog.push('must not run either');")?
+    rt.vm.realm.set_global("blockedEvaluation", blocked, true)
+    let _ = rt.eval("badGate.reject(new Error('dependency rejected'));")?
     match rt.eval("await blockedEvaluation;") {
         Err(err) => assert_msg(err.message == "dependency rejected", "the original pending evaluation rejects with the dependency error"),
         Ok(_) => assert_msg(false, "the original pending evaluation must reject"),
@@ -583,24 +592,24 @@ fn modules() -> Result[void, ScriptError] {
         Err(err) => assert_msg(err.message == "dependency rejected", "async dependency rejection reaches subsequent importers"),
         Ok(_) => assert_msg(false, "a rejected dependency must reject its importer"),
     }
-    assert_msg(try rt.eval_to_string("moduleLog.join(',');") == "start,dependency,importer,second importer,root", "dependency rejection prevents importer bodies from running")
+    assert_msg(rt.eval_to_string("moduleLog.join(',');")? == "start,dependency,importer,second importer,root", "dependency rejection prevents importer bodies from running")
 
-    let _ = try rt.eval("moduleLog.length = 0; const cycleGate = Promise.withResolvers();")
+    let _ = rt.eval("moduleLog.length = 0; const cycleGate = Promise.withResolvers();")?
     rt.add_module("./async-cycle-a.ts", "import './async-cycle-b.ts'; moduleLog.push('start a'); await cycleGate.promise; moduleLog.push('finish a');")
     rt.add_module("./async-cycle-b.ts", "import './async-cycle-a.ts'; moduleLog.push('b');")
-    let _ = try rt.eval("import './async-cycle-a.ts'; moduleLog.push('from a');")
-    let _ = try rt.eval("import './async-cycle-b.ts'; moduleLog.push('from b');")
-    assert_msg(try rt.eval_to_string("moduleLog.join(',');") == "b,start a", "importers of either cyclic module wait on top-level await")
-    let _ = try rt.eval("cycleGate.resolve();")
-    assert_msg(try rt.eval_to_string("moduleLog.join(',');") == "b,start a,finish a,from a,from b", "completing the cycle releases its importers")
+    let _ = rt.eval("import './async-cycle-a.ts'; moduleLog.push('from a');")?
+    let _ = rt.eval("import './async-cycle-b.ts'; moduleLog.push('from b');")?
+    assert_msg(rt.eval_to_string("moduleLog.join(',');")? == "b,start a", "importers of either cyclic module wait on top-level await")
+    let _ = rt.eval("cycleGate.resolve();")?
+    assert_msg(rt.eval_to_string("moduleLog.join(',');")? == "b,start a,finish a,from a,from b", "completing the cycle releases its importers")
     return Ok(void)
 }
 
 fn objects_arrays() -> Result[void, ScriptError] {
-    let rt = try TsRuntime.create()
-    defer rt.destroy()
-    let _ = try rt.register_fn("check", check_script)
-    let _ = try rt.eval(
+    let mut rt = TsRuntime.create()?
+    defer { rt.destroy() }
+    let _ = rt.register_fn("check", check_script)?
+    let _ = rt.eval(
         "const base = { a: 1, b: 2 };\n" +
         "check(Object.hasOwn(base, 'a') && !Object.hasOwn(base, 'toString'), 'Object.hasOwn ignores inherited properties');\n" +
         "const pairs = Object.entries(base);\n" +
@@ -648,15 +657,15 @@ fn objects_arrays() -> Result[void, ScriptError] {
         "const err = new Error('failed', { cause });\n" +
         "check(err.message === 'failed' && err.cause === cause && Error.isError(err) && !Error.isError({ name: 'Error', message: 'failed' }),\n" +
         "      'Error cause preserves identity and Error.isError checks the internal brand');\n"
-    )
+    )?
     return Ok(void)
 }
 
 fn iterators_collections() -> Result[void, ScriptError] {
-    let rt = try TsRuntime.create()
-    defer rt.destroy()
-    let _ = try rt.register_fn("check", check_script)
-    let _ = try rt.eval(
+    let mut rt = TsRuntime.create()?
+    defer { rt.destroy() }
+    let _ = rt.register_fn("check", check_script)?
+    let _ = rt.eval(
         "const closeLog = [];\n" +
         "function iterable(fail) { return { [Symbol.iterator]() { return this; }, next() { return { value: 42, done: false }; },\n" +
         "    return() { closeLog.push('close'); if (fail) throw 'close error'; return {}; } }; }\n" +
@@ -725,15 +734,15 @@ fn iterators_collections() -> Result[void, ScriptError] {
         "check(weak.getOrInsertComputed(other, key => { computes++; return key === other ? chosen : {}; }) === chosen &&\n" +
         "      weak.getOrInsertComputed(other, () => { computes++; return {}; }) === chosen &&\n" +
         "      weak.get(other) === chosen && computes === 2, 'WeakMap getOrInsertComputed observes identity and runs only once');\n"
-    )
+    )?
     return Ok(void)
 }
 
 fn promises_binary() -> Result[void, ScriptError] {
-    let rt = try TsRuntime.create()
-    defer rt.destroy()
-    let _ = try rt.register_fn("check", check_script)
-    let result = try rt.eval(
+    let mut rt = TsRuntime.create()?
+    defer { rt.destroy() }
+    let _ = rt.register_fn("check", check_script)?
+    let result = rt.eval(
         "const deferred = Promise.withResolvers();\n" +
         "let progress = '';\n" +
         "deferred.promise.then(value => { progress += value; });\n" +
@@ -779,16 +788,16 @@ fn promises_binary() -> Result[void, ScriptError] {
         "check(half.length === 3 && half.BYTES_PER_ELEMENT === 2 && half[0] === 1.0009765625 &&\n" +
         "      Object.is(half[1], -0) && half[2] === 65504, 'Float16Array stores rounded half precision and signed zero');\n" +
         "42;"
-    )
+    )?
     assert_msg(result.is_int() && result.payload == 42, "top-level await completes the script")
     return Ok(void)
 }
 
 fn numeric_json_regexp() -> Result[void, ScriptError] {
-    let rt = try TsRuntime.create()
-    defer rt.destroy()
-    let _ = try rt.register_fn("check", check_script)
-    let _ = try rt.eval(
+    let mut rt = TsRuntime.create()?
+    defer { rt.destroy() }
+    let _ = rt.register_fn("check", check_script)?
+    let _ = rt.eval(
         "check(Math.sumPrecise([1e20, 1.0, -1e20]) === 1, 'Math.sumPrecise recovers a small term lost to cancellation');\n" +
         "check(Object.is(Math.sumPrecise([-0, -0]), -0) && Object.is(Math.sumPrecise([-0, 0]), 0), 'Math.sumPrecise preserves negative zero only for all-negative-zero inputs');\n" +
         "check(Number.isNaN(Math.sumPrecise([1, NaN])) && Number.isNaN(Math.sumPrecise([Infinity, -Infinity])) &&\n" +
@@ -831,41 +840,41 @@ fn numeric_json_regexp() -> Result[void, ScriptError] {
         "const stickyUnit = /./y; stickyUnit.lastIndex = 1; const lastHalf = stickyUnit.exec('😀');\n" +
         "check(lastHalf.index === 1 && lastHalf[0].charCodeAt(0) === 56832 && stickyUnit.lastIndex === 2, 'sticky matches start at a UTF-16 offset inside a pair');\n" +
         "check('😀'.match(/./g).length === 2 && '😀'.match(/./gu).length === 1 && !/^[😀]$/.test('😀') && /^[😀]$/u.test('😀'), 'global matches and character classes use the selected unit');\n"
-    )
+    )?
     return Ok(void)
 }
 
 fn run() -> Result[void, ScriptError] {
     let baseline = Audit.read()
-    try rule_plugin()
+    rule_plugin()?
     baseline.unchanged()
-    try realm_features()
+    realm_features()?
     baseline.unchanged()
-    try exhausted_realm()
+    exhausted_realm()?
     baseline.unchanged()
-    try exhausted_regexp()
+    exhausted_regexp()?
     baseline.unchanged()
     sandbox_recovery()
     baseline.unchanged()
-    try frozen_compilation()
+    frozen_compilation()?
     baseline.unchanged()
     compile_error()
     baseline.unchanged()
-    try concurrent_frozen()
+    concurrent_frozen()?
     baseline.unchanged()
-    try type_stripping()
+    type_stripping()?
     baseline.unchanged()
-    try modern_syntax()
+    modern_syntax()?
     baseline.unchanged()
-    try modules()
+    modules()?
     baseline.unchanged()
-    try objects_arrays()
+    objects_arrays()?
     baseline.unchanged()
-    try iterators_collections()
+    iterators_collections()?
     baseline.unchanged()
-    try promises_binary()
+    promises_binary()?
     baseline.unchanged()
-    try numeric_json_regexp()
+    numeric_json_regexp()?
     baseline.unchanged()
     return Ok(void)
 }

@@ -4,6 +4,7 @@ package fuel.interrupt_test
 
 import std.sync.{Completion, Mutex}
 import std.task.{TaskMgr, cancel_current, is_canceled, monotonic_now_ns}
+import std.time.{Deadline}
 
 import x.script.diagnostic.{ScriptErrKind, ScriptError}
 import x.script.fuel.interrupt.{
@@ -99,10 +100,8 @@ fn __test_tests_fuel_interrupt_0_19() -> void {
 @test("another fiber can request the shared handle")
 fn __test_tests_fuel_interrupt_0_20() -> void {
     let handle = must_create()
-    let manager = TaskMgr.isolated(1, 8)
-    defer manager.destroy()
-    let outcome = Mutex[i64].create(0)
-    defer outcome.destroy()
+    let mut manager = TaskMgr.isolated(1, 8)
+    let mut outcome = Mutex[i64].create(0)
     let deadline = monotonic_now_ns() + 5000000000
 
     match manager.spawn(move || {
@@ -119,19 +118,17 @@ fn __test_tests_fuel_interrupt_0_20() -> void {
         Err(_) => assert_msg(false, "spawn requesting fiber"),
     }
 
-    assert_msg(manager.join(deadline), "requesting fiber joins")
+    assert_msg(manager.join(Deadline.at_ns(deadline)), "requesting fiber joins")
     assert_eq(outcome.get(), 1)
-    assert_msg(handle.is_requested() == Ok(true), "owner observes the cross-fiber request")
+    assert_msg(match handle.is_requested() { Ok(true) => true, _ => false }, "owner observes the cross-fiber request")
     expect_interrupted(poll_interrupt(Some(handle)), "cross-fiber interruption")
     expect_ok(handle.destroy(), "destroy shared handle")
 }
 
 @test("poll observes the host task cancellation path")
 fn __test_tests_fuel_interrupt_0_21() -> void {
-    let manager = TaskMgr.isolated(1, 8)
-    defer manager.destroy()
-    let interrupted = Completion.create()
-    defer interrupted.destroy()
+    let mut manager = TaskMgr.isolated(1, 8)
+    let mut interrupted = Completion.create()
     let deadline = monotonic_now_ns() + 5000000000
 
     match manager.spawn(move || {
@@ -150,8 +147,8 @@ fn __test_tests_fuel_interrupt_0_21() -> void {
         Err(_) => assert_msg(false, "spawn canceled fiber"),
     }
 
-    assert_msg(manager.join(deadline), "canceled fiber joins")
-    assert_msg(interrupted.wait_until(deadline) == Ok(void), "canceled poll reports interruption")
+    assert_msg(manager.join(Deadline.at_ns(deadline)), "canceled fiber joins")
+    assert_msg(match interrupted.wait_until(Deadline.at_ns(deadline)) { Ok(_) => true, Err(_) => false }, "canceled poll reports interruption")
 }
 
 @test("destroy invalidates aliases and repeated destruction is safe")
@@ -199,10 +196,8 @@ fn __test_tests_fuel_interrupt_0_23() -> void {
 @test("concurrent fiber requests share one live latch")
 fn __test_tests_fuel_interrupt_0_24() -> void {
     let handle = must_create()
-    let manager = TaskMgr.isolated(2, 16)
-    defer manager.destroy()
-    let failures = Mutex[i64].create(0)
-    defer failures.destroy()
+    let mut manager = TaskMgr.isolated(2, 16)
+    let mut failures = Mutex[i64].create(0)
     let deadline = monotonic_now_ns() + 5000000000
 
     for _ in 0..4 {
@@ -222,7 +217,7 @@ fn __test_tests_fuel_interrupt_0_24() -> void {
         }
     }
 
-    assert_msg(manager.join(deadline), "requesting fibers join")
+    assert_msg(manager.join(Deadline.at_ns(deadline)), "requesting fibers join")
     assert_eq(failures.get(), 0)
     expect_interrupted(poll_interrupt(Some(handle)), "shared latch interruption")
     expect_ok(handle.destroy(), "destroy concurrent latch")

@@ -1,11 +1,13 @@
-//! Test262 transport: harnesses are separate global scripts in one realm.
-//! Ported to Kova 0.5.2 std APIs (no std.internal.rt, extern "C", RAII Vec, Buf).
+//! Standalone TypeScript/JavaScript evaluator for Test262-style conformance runs.
 
 import std.collections.{Vec}
+import std.bytes.{ByteSize}
 import std.fmt.{Buf, fmt_i64}
-import std.fs.{FsErr, OsFs, canonicalize, path_basename, path_dirname, path_join}
+import std.fs.{FsErr, OsFs, path_basename, path_dirname, path_join}
+import std.fs.{canonicalize}
+import std.text.{byte_at, byte_len}
 import std.os.{args}
-import std.text.{byte_at, byte_len, byte_slice, ends_with, parse_i64, replace_all, split_vec, starts_with}
+import std.text.{byte_slice, ends_with, parse_i64, replace_all, split_vec, starts_with}
 import x.script.{
     HostCallCtx, SandboxLimits, ScriptErrKind, ScriptErrPhase, ScriptError, ScriptValue,
 }
@@ -64,22 +66,35 @@ fn fs_error_name(error: FsErr) -> String {
     return match error {
         FsErr.NotFound => "NotFound",
         FsErr.PermissionDenied => "PermissionDenied",
-        FsErr.InvalidPath => "InvalidPath",
-        FsErr.LimitExceeded => "LimitExceeded",
         FsErr.ReadOnly => "ReadOnly",
+        FsErr.PathEscape => "PathEscape",
+        FsErr.SymlinkEscape => "SymlinkEscape",
+        FsErr.CrossMount => "CrossMount",
+        FsErr.Unsupported => "Unsupported",
+        FsErr.InvalidPath => "InvalidPath",
+        FsErr.InvalidData => "InvalidData",
+        FsErr.InvalidOptions => "InvalidOptions",
+        FsErr.InvalidOffset => "InvalidOffset",
+        FsErr.InvalidHandle => "InvalidHandle",
+        FsErr.NotAFile => "NotAFile",
+        FsErr.NotADirectory => "NotADirectory",
+        FsErr.AlreadyExists => "AlreadyExists",
+        FsErr.DirectoryNotEmpty => "DirectoryNotEmpty",
+        FsErr.LimitExceeded => "LimitExceeded",
+        FsErr.Closed => "Closed",
         FsErr.Other => "Other",
     }
 }
 
 fn read_file(path: String) -> Result[String, String] {
-    let canonical = canonicalize(path) catch error {
-        return Err("cannot resolve '" + path + "': " + fs_error_name(error))
+    let canonical = (canonicalize(path) catch { "" })
+    if canonical == "" {
+        return Err("cannot resolve '" + path + "'")
     }
     let fs = OsFs.open(path_dirname(canonical)) catch error {
         return Err("cannot open directory for '" + path + "': " + fs_error_name(error))
     }
-    defer fs.destroy()
-    return match fs.read_to_string(path_basename(canonical), MAX_SOURCE_BYTES) {
+    return match fs.read_to_string(path_basename(canonical), ByteSize.b(builtin.lossy_to[u64](MAX_SOURCE_BYTES))) {
         Ok(source) => Ok(source),
         Err(error) => Err("cannot read '" + path + "': " + fs_error_name(error)),
     }
@@ -143,12 +158,11 @@ fn precheck_source(file: String, source: String) -> i64 {
             error.kind == ScriptErrKind.MemoryQuotaExceeded { return 3 }
         return 2
     }
-    frozen.destroy()
     return 0
 }
 
 fn usage() -> void {
-    println("usage: kova-script-eval [--file] <path> [--harness <path>]... [--fuel <n>]")
+    println("usage: keel-script-eval [--file] <path> [--harness <path>]... [--fuel <n>]")
     println("       [--max-objects <n>] [--max-call-depth <n>] [--module] [--strict] [--print-composed]")
     println("       [--check-leaks] [--async]")
 }
@@ -166,24 +180,24 @@ fn parse_args(argv: Vec[String]) -> Result[Options, String] {
     let mut require_done = false
     let mut index = 1
     while index < argv.len() {
-        let arg = argv.iter_get(index)
+        let arg = ("" + argv.as_slice()[index])
         if arg == "--file" {
             if index + 1 >= argv.len() || file != "" {
                 return Err("--file requires exactly one path")
             }
-            file = argv.iter_get(index + 1)
+            file = ("" + argv.as_slice()[index + 1])
             index += 2
         } else if arg == "--harness" {
             if index + 1 >= argv.len() {
                 return Err("--harness requires a path")
             }
-            harnesses.push(argv.iter_get(index + 1))
+            harnesses.push(("" + argv.as_slice()[index + 1]))
             index += 2
         } else if arg == "--fuel" {
             if index + 1 >= argv.len() {
                 return Err("--fuel requires a positive integer")
             }
-            fuel = parse_i64(argv.iter_get(index + 1)) ?? {
+            fuel = parse_i64(("" + argv.as_slice()[index + 1])) ?? {
                 return Err("--fuel requires a positive integer")
             }
             if fuel <= 0 { return Err("--fuel requires a positive integer") }
@@ -192,7 +206,7 @@ fn parse_args(argv: Vec[String]) -> Result[Options, String] {
             if index + 1 >= argv.len() {
                 return Err("--max-objects requires a positive integer")
             }
-            max_objects = parse_i64(argv.iter_get(index + 1)) ?? {
+            max_objects = parse_i64(("" + argv.as_slice()[index + 1])) ?? {
                 return Err("--max-objects requires a positive integer")
             }
             if max_objects <= 0 { return Err("--max-objects requires a positive integer") }
@@ -201,7 +215,7 @@ fn parse_args(argv: Vec[String]) -> Result[Options, String] {
             if index + 1 >= argv.len() {
                 return Err("--max-call-depth requires a positive integer")
             }
-            max_call_depth = parse_i64(argv.iter_get(index + 1)) ?? {
+            max_call_depth = parse_i64(("" + argv.as_slice()[index + 1])) ?? {
                 return Err("--max-call-depth requires a positive integer")
             }
             if max_call_depth <= 0 { return Err("--max-call-depth requires a positive integer") }
@@ -250,12 +264,12 @@ fn parse_args(argv: Vec[String]) -> Result[Options, String] {
     })
 }
 
-fn host_done(ctx: HostCallCtx, callback_args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
-    ctx.realm.set_global("__keelDoneCalled", ScriptValue.from_bool(true), false)
+fn host_done(ctx: HostCallCtx, mut realm: Realm, callback_args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    realm.set_global("__keelDoneCalled", ScriptValue.from_bool(true), false)
     if callback_args.len() > 0 {
         let reason = callback_args.iter_get(0)
         if !reason.is_undefined() {
-            ctx.realm.set_global("__keelAsyncError", reason, false)
+            realm.set_global("__keelAsyncError", reason, false)
         }
     }
     return Ok(ScriptValue.undefined())
@@ -269,7 +283,7 @@ fn append_source(mut writer: Buf, source: String) -> void {
 fn string_list_has(items: Vec[String], needle: String) -> bool {
     let mut index = 0
     while index < items.len() {
-        if items.iter_get(index) == needle {
+        if ("" + items.as_slice()[index]) == needle {
             return true
         }
         index += 1
@@ -283,10 +297,10 @@ fn normalize_path(path: String) -> String {
     let mut parts = Vec[String].new()
     let mut index = 0
     while index < segments.len() {
-        let part = segments.iter_get(index)
+        let part = ("" + segments.as_slice()[index])
         if part != "" && part != "." {
             if part == ".." {
-                if parts.len() > 0 && parts.iter_get(parts.len() - 1) != ".." {
+                if parts.len() > 0 && ("" + parts.as_slice()[parts.len() - 1]) != ".." {
                     let _ = parts.pop()
                 } else if !absolute {
                     parts.push(part)
@@ -303,7 +317,7 @@ fn normalize_path(path: String) -> String {
         if absolute || index > 0 {
             writer.write_str("/") catch {}
         }
-        writer.write_str(parts.iter_get(index)) catch {}
+        writer.write_str(("" + parts.as_slice()[index])) catch {}
         index += 1
     }
     if absolute && parts.len() == 0 {
@@ -370,7 +384,7 @@ fn relative_import_specifiers(source: String) -> Vec[String] {
     return result
 }
 
-fn preload_imports(rt: TsRuntime, parent_path: String, source: String,
+fn preload_imports(mut rt: TsRuntime, parent_path: String, source: String,
                    mut loaded: Vec[String], depth: i64) -> void {
     if depth > 16 {
         return
@@ -378,7 +392,7 @@ fn preload_imports(rt: TsRuntime, parent_path: String, source: String,
     let specifiers = relative_import_specifiers(source)
     let mut index = 0
     while index < specifiers.len() {
-        let specifier = specifiers.iter_get(index)
+        let specifier = ("" + specifiers.as_slice()[index])
         let resolved = normalize_path(path_join(path_dirname(parent_path), specifier))
         if !string_list_has(loaded, resolved) {
             let module_source = match read_file(resolved) {
@@ -388,20 +402,27 @@ fn preload_imports(rt: TsRuntime, parent_path: String, source: String,
                     continue
                 },
             }
-            loaded.push(resolved)
-            rt.add_module(resolved, module_source)
+            loaded.push("" + resolved)
+            rt.add_module("" + resolved, module_source)
             if !ends_with(resolved, ".json") {
-                preload_imports(rt, resolved, module_source, loaded, depth + 1)
+                preload_imports(rt, "" + resolved, module_source, loaded, depth + 1)
             }
         }
         index += 1
     }
 }
 
-fn compose_source(body: String, strict_mode: bool) -> Result[String, String] {
+fn compose_source(harnesses: Vec[String], body: String, strict_mode: bool) -> Result[String, String] {
     let mut writer = Buf.new()
     if strict_mode {
         writer.write_str("\"use strict\";\n") catch {}
+    }
+    let mut index = 0
+    while index < harnesses.len() {
+        let harness_path = ("" + harnesses.as_slice()[index])
+        let harness = read_file(harness_path)?
+        append_source(writer, harness)
+        index += 1
     }
     append_source(writer, body)
     return Ok(writer.finish())
@@ -414,41 +435,24 @@ fn run_eval(options: Options, source: String) -> i64 {
         max_call_depth: options.max_call_depth,
         max_objects: options.max_objects,
     }
-    let rt = TsRuntime.with_limits(limits, 16 * 1024 * 1024) catch error {
+    let mut rt = TsRuntime.with_limits(limits, 16 * 1024 * 1024) catch error {
         print_script_error(error)
         return if error.kind == ScriptErrKind.MemoryQuotaExceeded ||
             error.kind == ScriptErrKind.FuelExhausted { 3 } else { 4 }
     }
+    defer { rt.destroy() }
     let registered = rt.register_fn("$DONE", host_done)
-    let register_error: Option[ScriptError] = match registered {
+    let register_error: Option[ScriptError] = match move registered {
         Ok(_) => None,
         Err(error) => Some(error),
     }
     if register_error != None {
         let error = register_error ?? ScriptError.runtime(ScriptErrKind.HostError, "HostError", "host registration failed")
         print_script_error(error)
-        rt.destroy()
         return 4
     }
-    rt.realm.set_global("__keelDoneCalled", ScriptValue.from_bool(false), false)
-    rt.realm.set_global("__keelAsyncError", ScriptValue.null(), false)
-    // Each helper has its own directive prologue and shares the global realm.
-    // The test has already been syntax checked before any helper can run.
-    let mut harness_index = 0
-    while harness_index < options.harnesses.len() {
-        let harness_path = options.harnesses.iter_get(harness_index)
-        let harness = read_file(harness_path) catch message {
-            print_error("IOError", "HostError", message)
-            rt.destroy()
-            return 4
-        }
-        let _ = rt.eval_named(normalize_path(harness_path), harness) catch error {
-            print_error(error.name, "HostError", error.message)
-            rt.destroy()
-            return 4
-        }
-        harness_index += 1
-    }
+    rt.vm.realm.set_global("__keelDoneCalled", ScriptValue.from_bool(false), false)
+    rt.vm.realm.set_global("__keelAsyncError", ScriptValue.null(), false)
     let module_name = normalize_path(options.file)
     if options.is_module {
         let mut loaded = Vec[String].new()
@@ -457,18 +461,16 @@ fn run_eval(options: Options, source: String) -> i64 {
     let evaluation = rt.eval_named(module_name, source)
     match evaluation {
         Ok(_) => {
-            let done_error = rt.realm.get_global_by_name("__keelAsyncError")
+            let done_error = rt.vm.realm.get_global_by_name("__keelAsyncError")
             if !done_error.is_null() && !done_error.is_undefined() {
                 let error = rt.vm.error_from_js_val(done_error)
                 print_script_error(error)
-                rt.destroy()
                 return 1
             }
             if options.require_done {
-                let done = rt.realm.get_global_by_name("__keelDoneCalled")
+                let done = rt.vm.realm.get_global_by_name("__keelDoneCalled")
                 if !done.is_bool() || done.payload == 0 {
                     print_error("AsyncTestIncomplete", "HostError", "$DONE was not called")
-                    rt.destroy()
                     return 1
                 }
             }
@@ -476,11 +478,9 @@ fn run_eval(options: Options, source: String) -> i64 {
         Err(error) => {
             print_script_error(error)
             let code = error_exit_code(error)
-            rt.destroy()
             return code
         },
     }
-    rt.destroy()
     if let Some(before) = baseline {
         let delta = before.delta_message()
         if delta != "" {
@@ -494,7 +494,7 @@ fn run_eval(options: Options, source: String) -> i64 {
 fn main() -> i64 {
     let argv = args()
     let parsed = parse_args(argv)
-    let options = match parsed {
+    let options = match move parsed {
         Ok(value) => value,
         Err(message) => {
             if message != "" {
@@ -509,8 +509,8 @@ fn main() -> i64 {
         print_error("IOError", "HostError", message)
         return 4
     }
-    let composed = compose_source(source, options.strict_mode)
-    let program = match composed {
+    let composed = compose_source(options.harnesses, source, options.strict_mode)
+    let program = match move composed {
         Ok(value) => value,
         Err(message) => {
             print_error("IOError", "HostError", message)

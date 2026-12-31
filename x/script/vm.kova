@@ -4,6 +4,7 @@ package x.script
 
 import atom
 import diagnostic
+import interrupt
 import heap
 import host
 import opcode
@@ -53,19 +54,31 @@ pub struct RegisterVm {
     pub reg_stack: Vec[ScriptValue],
     pub open_upvals: Vec[u32],
     pub call_depth: Vec[i64],
+    pub interrupt: Vec[Option[InterruptHandle]],
 }
 
 impl RegisterVm {
     pub fn create(move realm: Realm, lang: dyn LangSemantics) -> RegisterVm {
         let mut cd = Vec[i64].with_capacity(1)
         cd.push(0)
+        let mut intr = Vec[Option[InterruptHandle]].with_capacity(1)
+        intr.push(None)
         return RegisterVm {
             realm: move realm,
             lang: lang,
             reg_stack: Vec[ScriptValue].with_capacity(256),
             open_upvals: Vec[u32].with_capacity(32),
             call_depth: cd,
+            interrupt: intr,
         }
+    }
+
+    pub fn set_interrupt(mut self, handle: Option[InterruptHandle]) -> void {
+        let _ = self.interrupt.set(0, handle)
+    }
+
+    pub fn current_interrupt(self) -> Option[InterruptHandle] {
+        return self.interrupt.iter_get(0)
     }
 
     fn depth(self) -> i64 {
@@ -452,7 +465,7 @@ impl RegisterVm {
             Ok(result) => { return self.settle_promise(id, true, result) },
             Err(err) => {
                 self.fail_module(mod_idx, err)
-                if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+                if is_uncatchable(err) {
                     return Err(err.clone())
                 }
                 let js_err = self.error_to_js_val(err.clone())?
@@ -854,7 +867,7 @@ impl RegisterVm {
                 }
             },
             Err(err) => {
-                if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+                if is_uncatchable(err) {
                     return Err(err.clone())
                 }
                 let js_err = self.error_to_js_val(err.clone())?
@@ -1062,7 +1075,7 @@ impl RegisterVm {
     }
 
     fn combine_disposal_error(mut self, err: ScriptError, previous: Option[ScriptError]) -> Result[ScriptError, ScriptError] {
-        if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+        if is_uncatchable(err) {
             return Err(err)
         }
         let new_js = self.error_to_js_val(err)?
@@ -1104,7 +1117,7 @@ impl RegisterVm {
                 },
                 Err(err) => {
                     if entry.is_async && !entry.await_result {
-                        if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+                        if is_uncatchable(err) {
                             return Err(err)
                         }
                         let rejected = self.alloc_promise_object()?
@@ -1181,7 +1194,7 @@ impl RegisterVm {
     fn check_iterator_close(self, result: Result[Option[ScriptValue], ScriptError], preserve_throw: bool) -> Result[void, ScriptError] {
         match result {
             Err(err) => {
-                if !preserve_throw || err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+                if !preserve_throw || is_uncatchable(err) {
                     return Err(err.clone())
                 }
             },
@@ -1400,6 +1413,7 @@ impl RegisterVm {
         let is_isolated = self.realm.modules.as_slice()[mi].isolated
         let lang = self.lang
 
+        let mut dispatch_ticks: i64 = 0
         let mut pending_err: Option[ScriptError] = None
         let mut disposal = resumed_disposal
         if let Some(work) = resumed_disposal {
@@ -1415,6 +1429,15 @@ impl RegisterVm {
         }
 
         while true {
+            dispatch_ticks += 1
+            if dispatch_ticks >= INTERRUPT_POLL_INTERVAL {
+                dispatch_ticks = 0
+                if let Err(intr_err) = poll_interrupt(self.current_interrupt()) {
+                    self.set_depth(cur_depth)
+                    self.cleanup_frame_stack(base)
+                    return Err(intr_err)
+                }
+            }
             if let Some(saved_work) = disposal {
                 let mut work = saved_work.clone()
                 disposal = None
@@ -1545,7 +1568,7 @@ impl RegisterVm {
 
             if let Some(err) = pending_err {
                 pending_err = None
-                if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+                if is_uncatchable(err) {
                     self.set_depth(cur_depth)
                     self.cleanup_frame_stack(base)
                     return Err(err.clone())
