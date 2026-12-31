@@ -104,14 +104,6 @@ struct SuspTokenEntry {
     token: u64,
 }
 
-// Links an arrow closure created inside a derived constructor (or nested inside
-// such an arrow) to the shared lexical-`this` initialization-aware UpvalueCell.
-@derive(BitwiseCopy)
-struct ArrowThisCell {
-    closure_idx: u32,
-    upval_id: u32,
-}
-
 fn empty_script_error() -> ScriptError {
     return ScriptError {
         kind: ScriptErrKind.HostError,
@@ -221,7 +213,6 @@ pub struct RegisterVm {
     suspended_open_upvals: Vec[SuspendedUpval],
     susp_next_token: Vec[i64],
     susp_tokens: Vec[SuspTokenEntry],
-    arrow_this_cells: Vec[ArrowThisCell],
     stat_temp_arg_vec_allocs: Vec[i64],
     stat_arguments_array_allocs: Vec[i64],
 }
@@ -248,7 +239,6 @@ impl RegisterVm {
             suspended_open_upvals: Vec[SuspendedUpval].with_capacity(0),
             susp_next_token: snt,
             susp_tokens: Vec[SuspTokenEntry].with_capacity(0),
-            arrow_this_cells: Vec[ArrowThisCell].with_capacity(0),
             stat_temp_arg_vec_allocs: stat_vec,
             stat_arguments_array_allocs: stat_args,
         }
@@ -308,14 +298,29 @@ impl RegisterVm {
         return 0
     }
 
-    fn lookup_arrow_this_uv(self, cidx: i64) -> i64 {
-        let mut i = 0
-        while i < self.arrow_this_cells.len() {
-            let entry = self.arrow_this_cells.iter_get(i)
-            if (entry.closure_idx as i64) == cidx {
-                return entry.upval_id as i64
-            }
-            i += 1
+    // Derived-constructor arrow closures append their shared lexical-`this`
+    // UpvalueCell immediately after the compiler's `func.upvals.len()` entries.
+    // Because both `.bind()` and `SuspendedCell.upvals` copy `ClosureCell.upvals`
+    // verbatim, reading that trailing slot works identically across bound and
+    // async arrows with zero side-table or closure-ID aliasing.
+    fn closure_derived_this_uv(self, cidx: i64, mi: i64, fi: i64) -> i64 {
+        if !self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].is_arrow {
+            return -1
+        }
+        let expected = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].upvals.len()
+        if self.realm.closures.as_slice()[cidx].upvals.len() > expected {
+            return self.realm.closures.as_slice()[cidx].upvals.iter_get(expected) as i64
+        }
+        return -1
+    }
+
+    fn suspended_derived_this_uv(self, sidx: i64, mi: i64, fi: i64) -> i64 {
+        if !self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].is_arrow {
+            return -1
+        }
+        let expected = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].upvals.len()
+        if self.realm.suspended.as_slice()[sidx].upvals.len() > expected {
+            return self.realm.suspended.as_slice()[sidx].upvals.iter_get(expected) as i64
         }
         return -1
     }
@@ -1820,10 +1825,16 @@ impl RegisterVm {
         let saved_rlen = self.realm.suspended.as_slice()[sidx].regs.len()
         let window = f_rcount + FRAME_EXTRA_SLOTS
 
+        let susp_duv = self.suspended_derived_this_uv(sidx, mi, fi)
+        let eff_this_val = if susp_duv >= 0 {
+            self.realm.upvalues.iter_get(susp_duv).closed
+        } else {
+            this_val
+        }
         let mut i = 0
         while i < window {
             let rv = if i == f_rcount + FRAME_SLOT_THIS {
-                this_val
+                eff_this_val
             } else if i == f_rcount + FRAME_SLOT_CALLEE {
                 ScriptValue.from_object(susp_obj_id)
             } else if i == f_rcount + FRAME_SLOT_ERR_ROOT {
@@ -1916,7 +1927,7 @@ impl RegisterVm {
             pending_err: empty_script_error(),
             is_derived_ctor: is_derived,
             ctor_this_initialized: true,
-            derived_this_uv: -1,
+            derived_this_uv: susp_duv,
         })
 
         // Handle resume mode (resumed disposal / throw / return).
@@ -2041,7 +2052,7 @@ impl RegisterVm {
             let _ = self.realm.exec_state.reg_stack.set(new_base + pi, av)
             pi += 1
         }
-        let arrow_this_uv = if is_construct { -1 } else { self.lookup_arrow_this_uv(cidx) }
+        let arrow_this_uv = if is_construct { -1 } else { self.closure_derived_this_uv(cidx, mi, fi) }
         let frame_this = if arrow_this_uv >= 0 {
             self.realm.upvalues.iter_get(arrow_this_uv).closed
         } else {
@@ -2160,7 +2171,7 @@ impl RegisterVm {
             let _ = self.realm.exec_state.reg_stack.set(new_base + pi, av)
             pi += 1
         }
-        let arrow_this_uv = if is_construct { -1 } else { self.lookup_arrow_this_uv(cidx) }
+        let arrow_this_uv = if is_construct { -1 } else { self.closure_derived_this_uv(cidx, mi, fi) }
         let frame_this = if arrow_this_uv >= 0 {
             self.realm.upvalues.iter_get(arrow_this_uv).closed
         } else {
@@ -3723,12 +3734,6 @@ impl RegisterVm {
                 }
                 let cur_this = self.get_frame_this(top_idx)
                 let cidx = self.realm.closures.len() as u32
-                if shared_arrow_uv >= 0 {
-                    self.arrow_this_cells.push(ArrowThisCell {
-                        closure_idx: cidx,
-                        upval_id: shared_arrow_uv as u32,
-                    })
-                }
                 self.realm.closures.push(ClosureCell {
                     mod_idx: mod_idx,
                     func_idx: child_fn_idx,

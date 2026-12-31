@@ -434,6 +434,47 @@ fn test_ctor_super_spread_bound_and_rest() -> void {
         "check(e5 === 'ReferenceError', 'arrow before super throws ReferenceError');\n" +
         "check(r5.custom === 77, 'derived object return without super allowed');\n" +
         "check(r6.fromBase === 42 && r6.after === 99, 'arrow created before super sees replacement object');\n" +
+        "// Bound arrow created before super()\n" +
+        "class BoundArrowBeforeSuper extends BasePlain {\n" +
+        "  constructor() { const g = (() => this).bind(null); g(); super(); }\n" +
+        "}\n" +
+        "class BoundArrowSeesOverride extends BaseOverride {\n" +
+        "  constructor() {\n" +
+        "    const g = (() => this).bind(null);\n" +
+        "    super();\n" +
+        "    this.boundAfter = 55;\n" +
+        "    return g();\n" +
+        "  }\n" +
+        "}\n" +
+        "let e7 = ''; try { new BoundArrowBeforeSuper(); } catch (e) { e7 = e.name; }\n" +
+        "const r7 = new BoundArrowSeesOverride();\n" +
+        "check(e7 === 'ReferenceError', 'bound arrow before super throws ReferenceError');\n" +
+        "check(r7.fromBase === 42 && r7.boundAfter === 55, 'bound arrow sees replacement object');\n" +
+        "// Async arrow created before super() (across await boundary)\n" +
+        "let asyncBeforeErr = '';\n" +
+        "let asyncAfterRes = null;\n" +
+        "let preSuperPromise = null;\n" +
+        "class AsyncArrowPreSuper extends BasePlain {\n" +
+        "  constructor() {\n" +
+        "    const g = async () => { await Promise.resolve(1); return this; };\n" +
+        "    preSuperPromise = g();\n" +
+        "    return { ok: true };\n" +
+        "  }\n" +
+        "}\n" +
+        "class AsyncArrowSeesOverride extends BaseOverride {\n" +
+        "  constructor() {\n" +
+        "    const g = async () => { await Promise.resolve(1); return this; };\n" +
+        "    super();\n" +
+        "    this.asyncAfter = 88;\n" +
+        "    this.p = g();\n" +
+        "  }\n" +
+        "}\n" +
+        "new AsyncArrowPreSuper();\n" +
+        "try { await preSuperPromise; } catch (e) { asyncBeforeErr = e.name; }\n" +
+        "const r8 = new AsyncArrowSeesOverride();\n" +
+        "asyncAfterRes = await r8.p;\n" +
+        "check(asyncBeforeErr === 'ReferenceError', 'async arrow before super rejects with ReferenceError');\n" +
+        "check(asyncAfterRes.fromBase === 42 && asyncAfterRes.asyncAfter === 88, 'async arrow sees replacement object across await');\n" +
         "// Spread calls + rest args + bound functions\n" +
         "function collect(first, ...rest) { return [this ? this.tag : 'none', first, rest.join('-')].join(':'); }\n" +
         "const args = [10, 20, 30];\n" +
