@@ -565,7 +565,19 @@ fn test_r4_final_property_edge_cases() -> Result[void, String] {
         "check(!('Infinity' in r4Ta), 'R4 #4 Infinity rejected');\n" +
         "check(!('-Infinity' in r4Ta), 'R4 #4 -Infinity rejected');\n" +
         "check(!('4294967296' in r4Ta), 'R4 #4 >2^32-2 rejected');\n" +
-        "check((1 in r4Ta) === true, 'R4 #4 in-bounds index still true');\n"
+        "check((1 in r4Ta) === true, 'R4 #4 in-bounds index still true');\n" +
+        // R5 P1: trapless Proxy walks prototype chains deeper than 64 hops while preserving original receiver.
+        "let r5Root = { get deepVal() { return this.deepTag; } };\n" +
+        "let r5Cur = r5Root;\n" +
+        "for (let i = 0; i < 80; i++) { r5Cur = Object.create(r5Cur); }\n" +
+        "const r5Pass = new Proxy(r5Cur, {});\n" +
+        "const r5Recv = [];\n" +
+        "r5Recv.deepTag = 'deep_ok';\n" +
+        "Object.setPrototypeOf(r5Recv, r5Pass);\n" +
+        "check(r5Recv.deepVal === 'deep_ok', 'R5 trapless Proxy walks >70 proto hops');\n" +
+        "r5Root[40001] = 'deep_idx';\n" +
+        "check(r5Recv[40001] === 'deep_idx', 'R5 trapless Proxy integer miss walks >70 proto hops');\n" +
+        "check((40001 in r5Recv) === true, 'R5 has_index_js_no_intern walks >70 proto hops');\n"
     let _ = rt.eval(r4_js) catch e { return Err("r4_final_property_edge_cases: " + e.format()) }
     println("PASS test_r4_final_property_edge_cases")
     return Ok(void)

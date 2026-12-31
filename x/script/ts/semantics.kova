@@ -788,7 +788,7 @@ impl LangSemantics for TsSemantics {
                     // Hole or out-of-bounds with uninterned index: walk prototype chain without interning (P1 #8).
                     let mut cur: i64 = vm.realm.shapes.get_proto(shid)
                     let mut steps = 0
-                    while cur >= 0 && steps < 64 {
+                    while cur >= 0 && steps <= vm.realm.objects.len() {
                         let cek = vm.realm.objects.as_slice()[cur].exotic_kind
                         if cek == EXOTIC_PROXY {
                             return dispatch_proxy_get_key_str(mut vm, cur as u32, key_s, recv)
@@ -850,7 +850,7 @@ impl LangSemantics for TsSemantics {
                     }
                     let mut cur: i64 = vm.realm.shapes.get_proto(vm.realm.objects.as_slice()[oidx].shape_id)
                     let mut steps = 0
-                    while cur >= 0 && steps < 64 {
+                    while cur >= 0 && steps <= vm.realm.objects.len() {
                         let cek = vm.realm.objects.as_slice()[cur].exotic_kind
                         if cek == EXOTIC_PROXY {
                             return dispatch_proxy_get_key_str(mut vm, cur as u32, fmt_i64(idx), recv)
@@ -1549,8 +1549,12 @@ fn has_property_js(mut vm: RegisterVm, oid: u32, key: u32) -> Result[bool, Scrip
         return Ok(ta_idx >= 0 && ta_idx < typed_array_len(vm, oid))
     }
     let mut cur: i64 = oid as i64
-    while cur >= 0 {
+    let mut steps = 0
+    while cur >= 0 && steps <= vm.realm.objects.len() {
         let cek = vm.realm.objects.as_slice()[cur].exotic_kind
+        if cek == EXOTIC_PROXY {
+            return has_property_js(vm, cur as u32, key)
+        }
         if cek == EXOTIC_TYPED_ARRAY && (ta_idx >= 0 || is_canon_num) {
             return Ok(ta_idx >= 0 && ta_idx < typed_array_len(vm, cur as u32))
         }
@@ -1559,6 +1563,7 @@ fn has_property_js(mut vm: RegisterVm, oid: u32, key: u32) -> Result[bool, Scrip
             return Ok(true)
         }
         cur = vm.realm.shapes.get_proto(sid)
+        steps += 1
     }
     return Ok(false)
 }
@@ -1934,7 +1939,7 @@ fn dispatch_proxy_get_key_str(mut vm: RegisterVm, proxy_oid: u32, key_s: String,
         }
         let mut cur: i64 = px.target.obj_id() as i64
         let mut steps = 0
-        while cur >= 0 && steps < 64 {
+        while cur >= 0 && steps <= vm.realm.objects.len() {
             let c_ek = vm.realm.objects.as_slice()[cur].exotic_kind
             if c_ek == EXOTIC_PROXY {
                 return dispatch_proxy_get_key_str(mut vm, cur as u32, key_s, recv)
@@ -1972,7 +1977,7 @@ fn has_index_js_no_intern(mut vm: RegisterVm, oid: u32, index: i64) -> Result[bo
     if index < 0 { return Ok(false) }
     let mut cur: i64 = oid as i64
     let mut steps = 0
-    while cur >= 0 && steps < 64 {
+    while cur >= 0 && steps <= vm.realm.objects.len() {
         let ek = vm.realm.objects.as_slice()[cur].exotic_kind
         if ek == EXOTIC_PROXY {
             let key = vm.realm.atoms.intern(fmt_i64(index))
