@@ -34,6 +34,7 @@ pub const BI_OBJECT_GROUP_BY: i64 = 37
 pub const BI_OBJECT_DEFINE_PROP: i64 = 38
 pub const BI_OBJECT_TO_STRING: i64 = 39
 pub const BI_OBJECT_HAS_OWN_PROP: i64 = 40
+pub const BI_OBJECT_GET_OWN_PROP_DESC: i64 = 41
 
 // Function.prototype (50..55)
 pub const BI_FN_CALL: i64 = 50

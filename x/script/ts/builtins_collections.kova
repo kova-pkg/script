@@ -379,7 +379,8 @@ pub fn step_exotic_iterator(mut vm: RegisterVm, iter_oid: u32) -> Result[IterSte
             return Ok(IterStepResult { value: ScriptValue.undefined(), done: true })
         }
         vm.realm.iterators.as_mut_slice()[it_idx].index = idx + 1
-        let elem = vm.realm.objects.as_slice()[arr_id].elements.iter_get(idx)
+        let raw_elem = vm.realm.objects.as_slice()[arr_id].elements.iter_get(idx)
+        let elem = if raw_elem.is_uninitialized() { ScriptValue.undefined() } else { raw_elem }
         if it_kind == ITER_ARRAY_VALUES {
             return Ok(IterStepResult { value: elem, done: false })
         }
@@ -1466,7 +1467,8 @@ fn stringify_into(mut vm: RegisterVm, buf: i64, val: ScriptValue, replacer: Scri
         let mut i = 0
         while i < elen {
             if i > 0 { unsafe { keel_buf_push_byte(buf, 44) } }
-            let mut item = vm.realm.objects.as_slice()[obj_id].elements.iter_get(i)
+            let raw_item = vm.realm.objects.as_slice()[obj_id].elements.iter_get(i)
+            let mut item = if raw_item.is_uninitialized() { ScriptValue.undefined() } else { raw_item }
             if !replacer.is_nullish() && replacer.is_object() && vm.realm.objects.as_slice()[replacer.obj_id() as i64].exotic_kind != 1 {
                 let mut rargs = Vec[ScriptValue].with_capacity(2)
                 let iatom = vm.realm.atoms.intern(fmt_i64(i))

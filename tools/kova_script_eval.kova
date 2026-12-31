@@ -428,8 +428,7 @@ fn compose_source(harnesses: Vec[String], body: String, strict_mode: bool) -> Re
     return Ok(writer.finish())
 }
 
-fn run_eval(options: Options, source: String) -> i64 {
-    let baseline: Option[Audit] = if options.check_leaks { Some(Audit.read()) } else { None }
+fn run_eval_inner(options: Options, source: String) -> i64 {
     let limits = SandboxLimits {
         fuel: options.fuel,
         max_call_depth: options.max_call_depth,
@@ -477,10 +476,19 @@ fn run_eval(options: Options, source: String) -> i64 {
         },
         Err(error) => {
             print_script_error(error)
-            let code = error_exit_code(error)
-            return code
+            return error_exit_code(error)
         },
     }
+    return 0
+}
+
+fn run_eval(options: Options, source: String) -> i64 {
+    let baseline: Option[Audit] = if options.check_leaks { Some(Audit.read()) } else { None }
+    let code = run_eval_inner(options, source)
+    if code != 0 {
+        return code
+    }
+    // `run_eval_inner` has returned so `defer { rt.destroy() }` has completed.
     if let Some(before) = baseline {
         let delta = before.delta_message()
         if delta != "" {
