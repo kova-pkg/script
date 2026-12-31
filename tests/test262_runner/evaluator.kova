@@ -412,24 +412,16 @@ fn preload_imports(mut rt: TsRuntime, parent_path: String, source: String,
     }
 }
 
-fn compose_source(harnesses: Vec[String], body: String, strict_mode: bool) -> Result[String, String] {
+fn compose_source(body: String, strict_mode: bool) -> Result[String, String] {
     let mut writer = Buf.new()
     if strict_mode {
         writer.write_str("\"use strict\";\n") catch {}
-    }
-    let mut index = 0
-    while index < harnesses.len() {
-        let harness_path = ("" + harnesses.as_slice()[index])
-        let harness = read_file(harness_path)?
-        append_source(writer, harness)
-        index += 1
     }
     append_source(writer, body)
     return Ok(writer.finish())
 }
 
-fn run_eval(options: Options, source: String) -> i64 {
-    let baseline: Option[Audit] = if options.check_leaks { Some(Audit.read()) } else { None }
+fn run_eval_inner(options: Options, source: String) -> i64 {
     let limits = SandboxLimits {
         fuel: options.fuel,
         max_call_depth: options.max_call_depth,
@@ -453,6 +445,21 @@ fn run_eval(options: Options, source: String) -> i64 {
     }
     rt.vm.realm.set_global("__keelDoneCalled", ScriptValue.from_bool(false), false)
     rt.vm.realm.set_global("__keelAsyncError", ScriptValue.null(), false)
+    // Each harness runs with its own directive prologue in the shared realm
+    // after the test file has already been syntax-checked independently.
+    let mut harness_index = 0
+    while harness_index < options.harnesses.len() {
+        let harness_path = ("" + options.harnesses.as_slice()[harness_index])
+        let harness = read_file(harness_path) catch message {
+            print_error("IOError", "HostError", message)
+            return 4
+        }
+        let _ = rt.eval_named(normalize_path(harness_path), harness) catch error {
+            print_error(error.name, "HostError", error.message)
+            return 4
+        }
+        harness_index += 1
+    }
     let module_name = normalize_path(options.file)
     if options.is_module {
         let mut loaded = Vec[String].new()
@@ -477,10 +484,19 @@ fn run_eval(options: Options, source: String) -> i64 {
         },
         Err(error) => {
             print_script_error(error)
-            let code = error_exit_code(error)
-            return code
+            return error_exit_code(error)
         },
     }
+    return 0
+}
+
+fn run_eval(options: Options, source: String) -> i64 {
+    let baseline: Option[Audit] = if options.check_leaks { Some(Audit.read()) } else { None }
+    let code = run_eval_inner(options, source)
+    if code != 0 {
+        return code
+    }
+    // `run_eval_inner` has returned so `defer { rt.destroy() }` has completed.
     if let Some(before) = baseline {
         let delta = before.delta_message()
         if delta != "" {
@@ -509,7 +525,7 @@ fn main() -> i64 {
         print_error("IOError", "HostError", message)
         return 4
     }
-    let composed = compose_source(options.harnesses, source, options.strict_mode)
+    let composed = compose_source(source, options.strict_mode)
     let program = match move composed {
         Ok(value) => value,
         Err(message) => {

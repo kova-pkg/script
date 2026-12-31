@@ -55,6 +55,7 @@ pub struct RegisterVm {
     pub open_upvals: Vec[u32],
     pub call_depth: Vec[i64],
     pub interrupt: Vec[Option[InterruptHandle]],
+    dispatch_ticks: Vec[i64],
 }
 
 impl RegisterVm {
@@ -63,6 +64,8 @@ impl RegisterVm {
         cd.push(0)
         let mut intr = Vec[Option[InterruptHandle]].with_capacity(1)
         intr.push(None)
+        let mut dt = Vec[i64].with_capacity(1)
+        dt.push(0)
         return RegisterVm {
             realm: move realm,
             lang: lang,
@@ -70,6 +73,7 @@ impl RegisterVm {
             open_upvals: Vec[u32].with_capacity(32),
             call_depth: cd,
             interrupt: intr,
+            dispatch_ticks: dt,
         }
     }
 
@@ -79,6 +83,17 @@ impl RegisterVm {
 
     pub fn current_interrupt(self) -> Option[InterruptHandle] {
         return self.interrupt.iter_get(0)
+    }
+
+    @no_suspend
+    fn tick_interrupt(mut self) -> Result[void, ScriptError] {
+        let next = self.dispatch_ticks.iter_get(0) + 1
+        if next >= INTERRUPT_POLL_INTERVAL {
+            let _ = self.dispatch_ticks.set(0, 0)
+            return poll_interrupt(self.current_interrupt())
+        }
+        let _ = self.dispatch_ticks.set(0, next)
+        return Ok(void)
     }
 
     fn depth(self) -> i64 {
@@ -719,6 +734,7 @@ impl RegisterVm {
 
     pub fn drain_microtasks(mut self) -> Result[void, ScriptError] {
         while let Some(job) = self.realm.pop_microtask() {
+            poll_interrupt(self.current_interrupt())?
             self.realm.consume_fuel(1)?
             if job.resume_module >= 0 {
                 self.resume_module_evaluation(job.resume_module as u32, job.arg, job.is_rejection)?
@@ -746,6 +762,9 @@ impl RegisterVm {
                     }
                 },
                 Err(err) => {
+                    if is_uncatchable(err) {
+                        return Err(err.clone())
+                    }
                     if job.child_promise >= 0 {
                         let js_err = self.error_to_js_val(err)?
                         self.settle_promise(job.child_promise as u32, false, js_err)?
@@ -997,6 +1016,9 @@ impl RegisterVm {
     }
 
     pub fn error_to_js_val(mut self, err: ScriptError) -> Result[ScriptValue, ScriptError] {
+        if is_uncatchable(err) {
+            return Err(err.clone())
+        }
         if err.kind == ScriptErrKind.ThrownValue {
             return Ok(err.thrown)
         }
@@ -1413,7 +1435,6 @@ impl RegisterVm {
         let is_isolated = self.realm.modules.as_slice()[mi].isolated
         let lang = self.lang
 
-        let mut dispatch_ticks: i64 = 0
         let mut pending_err: Option[ScriptError] = None
         let mut disposal = resumed_disposal
         if let Some(work) = resumed_disposal {
@@ -1429,14 +1450,10 @@ impl RegisterVm {
         }
 
         while true {
-            dispatch_ticks += 1
-            if dispatch_ticks >= INTERRUPT_POLL_INTERVAL {
-                dispatch_ticks = 0
-                if let Err(intr_err) = poll_interrupt(self.current_interrupt()) {
-                    self.set_depth(cur_depth)
-                    self.cleanup_frame_stack(base)
-                    return Err(intr_err)
-                }
+            if let Err(intr_err) = self.tick_interrupt() {
+                self.set_depth(cur_depth)
+                self.cleanup_frame_stack(base)
+                return Err(intr_err)
             }
             if let Some(saved_work) = disposal {
                 let mut work = saved_work.clone()
@@ -1656,7 +1673,21 @@ impl RegisterVm {
                         let _ = self.reg_stack.set(ra, gv)
                     }
                 } else {
-                    pending_err = Some(ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "'" + self.realm.atoms.resolve(gatom) + "' is not defined"))
+                    let goid = self.realm.counter(CNT_GLOBAL_OBJ)
+                    let mut handled_accessor = false
+                    if goid >= 0 && self.realm.is_object_alive(goid as u32) {
+                        let gsh = self.realm.objects.as_slice()[goid as i64].shape_id
+                        if let Some(prop) = self.realm.shapes.find_prop(gsh, gatom) {
+                            handled_accessor = true
+                            match self.get_prop_fast_or_slow(ScriptValue.from_object(goid as u32), gatom, -1) {
+                                Ok(gv) => { let _ = self.reg_stack.set(ra, gv) },
+                                Err(e) => { pending_err = Some(e) },
+                            }
+                        }
+                    }
+                    if !handled_accessor {
+                        pending_err = Some(ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "'" + self.realm.atoms.resolve(gatom) + "' is not defined"))
+                    }
                 }
             } else if op == OP_TYPEOF_GLOBAL {
                 let gatom = self.realm.remap_atom(mod_idx, ins.imm as u32)
@@ -1669,8 +1700,26 @@ impl RegisterVm {
                         let _ = self.reg_stack.set(ra, ScriptValue.from_atom(ts_atom))
                     }
                 } else {
-                    let uatom = self.realm.atoms.intern("undefined")
-                    let _ = self.reg_stack.set(ra, ScriptValue.from_atom(uatom))
+                    let goid = self.realm.counter(CNT_GLOBAL_OBJ)
+                    let mut handled_accessor = false
+                    if goid >= 0 && self.realm.is_object_alive(goid as u32) {
+                        let gsh = self.realm.objects.as_slice()[goid as i64].shape_id
+                        if let Some(_) = self.realm.shapes.find_prop(gsh, gatom) {
+                            handled_accessor = true
+                            match self.get_prop_fast_or_slow(ScriptValue.from_object(goid as u32), gatom, -1) {
+                                Ok(gv) => {
+                                    let ts = lang.typeof_str(self.realm, gv)
+                                    let ts_atom = self.realm.atoms.intern(ts)
+                                    let _ = self.reg_stack.set(ra, ScriptValue.from_atom(ts_atom))
+                                },
+                                Err(e) => { pending_err = Some(e) },
+                            }
+                        }
+                    }
+                    if !handled_accessor {
+                        let uatom = self.realm.atoms.intern("undefined")
+                        let _ = self.reg_stack.set(ra, ScriptValue.from_atom(uatom))
+                    }
                 }
             } else if op == OP_DEF_GLOBAL {
                 let gatom = self.realm.remap_atom(mod_idx, ins.imm as u32)
@@ -1681,9 +1730,22 @@ impl RegisterVm {
                         let _ = self.realm.modules.as_mut_slice()[mi].const_bindings.insert(gatom as i64, 1)
                     }
                 } else {
-                    let _ = self.realm.globals.insert(gatom as i64, val)
-                    if ins.b != 0 {
-                        let _ = self.realm.const_globals.insert(gatom as i64, 1)
+                    let goid = self.realm.counter(CNT_GLOBAL_OBJ)
+                    if goid >= 0 && self.realm.is_object_alive(goid as u32) {
+                        let attrs: u8 = if ins.b != 0 { 0 } else { PROP_DEFAULT }
+                        if let Err(e) = self.realm.define_own_prop(goid as u32, gatom, val, attrs) {
+                            pending_err = Some(e)
+                        } else {
+                            let _ = self.realm.globals.insert(gatom as i64, val)
+                            if ins.b != 0 {
+                                let _ = self.realm.const_globals.insert(gatom as i64, 1)
+                            }
+                        }
+                    } else {
+                        let _ = self.realm.globals.insert(gatom as i64, val)
+                        if ins.b != 0 {
+                            let _ = self.realm.const_globals.insert(gatom as i64, 1)
+                        }
                     }
                 }
             } else if op == OP_SET_GLOBAL {
@@ -1698,11 +1760,50 @@ impl RegisterVm {
                         let _ = self.realm.modules.as_mut_slice()[mi].bindings.insert(gatom as i64, self.reg_stack.iter_get(ra))
                     }
                 } else if !self.realm.globals.contains(gatom as i64) {
-                    pending_err = Some(ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "'" + self.realm.atoms.resolve(gatom) + "' is not defined"))
+                    let goid = self.realm.counter(CNT_GLOBAL_OBJ)
+                    let mut handled_prop = false
+                    if goid >= 0 && self.realm.is_object_alive(goid as u32) {
+                        let gsh = self.realm.objects.as_slice()[goid as i64].shape_id
+                        if let Some(_) = self.realm.shapes.find_prop(gsh, gatom) {
+                            handled_prop = true
+                            let val = self.reg_stack.iter_get(ra)
+                            if let Err(e) = self.set_prop_fast_or_slow(ScriptValue.from_object(goid as u32), gatom, val, -1) {
+                                pending_err = Some(e)
+                            }
+                        }
+                    }
+                    if !handled_prop {
+                        pending_err = Some(ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "'" + self.realm.atoms.resolve(gatom) + "' is not defined"))
+                    }
                 } else if (self.realm.const_globals.get_copy(gatom as i64) ?? 0) != 0 {
                     pending_err = Some(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Assignment to constant variable"))
                 } else {
-                    let _ = self.realm.globals.insert(gatom as i64, self.reg_stack.iter_get(ra))
+                    let val = self.reg_stack.iter_get(ra)
+                    let goid = self.realm.counter(CNT_GLOBAL_OBJ)
+                    if goid >= 0 && self.realm.is_object_alive(goid as u32) {
+                        let gidx = goid as i64
+                        let gflags = self.realm.objects.as_slice()[gidx].flags
+                        let gsh = self.realm.objects.as_slice()[gidx].shape_id
+                        if let Some(prop) = self.realm.shapes.find_prop(gsh, gatom) {
+                            if (gflags & OBJ_FROZEN) != 0 || (prop.attrs & PROP_WRITABLE) == 0 {
+                                pending_err = Some(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Assignment to constant variable"))
+                            } else if (prop.attrs & PROP_ACCESSOR) != 0 {
+                                if let Err(e) = self.set_prop_fast_or_slow(ScriptValue.from_object(goid as u32), gatom, val, -1) {
+                                    pending_err = Some(e)
+                                }
+                            } else {
+                                let _ = self.realm.objects.as_mut_slice()[gidx].slots.set(prop.slot as i64, val)
+                                let _ = self.realm.globals.insert(gatom as i64, val)
+                            }
+                        } else if (gflags & OBJ_EXTENSIBLE) == 0 {
+                            pending_err = Some(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot add property to non-extensible global object"))
+                        } else {
+                            let _ = self.realm.define_own_prop(goid as u32, gatom, val, PROP_DEFAULT)
+                            let _ = self.realm.globals.insert(gatom as i64, val)
+                        }
+                    } else {
+                        let _ = self.realm.globals.insert(gatom as i64, val)
+                    }
                 }
             } else if op == OP_GET_UPVAL {
                 let uid = self.realm.active_frames.as_slice()[root_idx].upvals.iter_get(ins.b as i64)

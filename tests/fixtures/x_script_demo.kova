@@ -10,7 +10,7 @@ import std.time.{Deadline, monotonic_now_ns}
 import x.script.{
     CNT_GC_RUNS, CNT_IC_HITS, CNT_LIVE_OBJECTS,
     HostCallCtx, IterStepResult, LangSemantics, NativeFnCell, Realm, RegisterVm,
-    FrozenModule, SandboxLimits, ScriptErrKind, ScriptError, ScriptModule, ScriptValue, consume_retained_frozen,
+    FrozenModule, FrozenShare, SandboxLimits, ScriptErrKind, ScriptError, ScriptModule, ScriptValue,
 }
 import x.script.ts.{TsRuntime, compile_frozen_ts, compile_ts_module, eval_ts_sandboxed}
 
@@ -266,11 +266,11 @@ fn frozen_compilation() -> Result[void, ScriptError] {
     return Ok(void)
 }
 
-fn frozen_worker(raw_handle: i64, byte_len: i64) -> Result[i64, ScriptError] {
+fn frozen_worker(move share: FrozenShare) -> Result[i64, ScriptError] {
     let mut rt = TsRuntime.create()?
     defer { rt.destroy() }
     let answer = with (mem: rt.string_arena) {
-        let module = consume_retained_frozen(raw_handle, byte_len)?
+        let module = share.consume()?
         let id = rt.vm.realm.register_module_owned(move module, false)?
         rt.vm.eval_module(id)
     }
@@ -281,7 +281,6 @@ fn frozen_worker(raw_handle: i64, byte_len: i64) -> Result[i64, ScriptError] {
 
 fn concurrent_frozen() -> Result[void, ScriptError] {
     let frozen = compile_frozen_ts("<shared>", "let total = 0; for (let i = 1; i <= 100; i++) { total += i; } total;", 1024 * 1024)?
-    let blen = frozen.len()
     let mut manager = TaskMgr.isolated(2, 8)
     let mut scope = TaskScope.new(manager, Deadline.at_ns(monotonic_now_ns() + 10000000000))
     let mut ready = WaitGroup.create()
@@ -290,11 +289,11 @@ fn concurrent_frozen() -> Result[void, ScriptError] {
     ready.add(4)
     let mut i = 0
     while i < 4 {
-        let worker_h = frozen.retained_handle()
+        let worker_share = frozen.share()
         match scope.spawn(move || {
             ready.done()
             ready.wait() catch { assert_msg(false, "frozen worker rendezvous") }
-            let value = frozen_worker(worker_h, blen) catch e { println(e.format()); return }
+            let value = frozen_worker(move worker_share) catch e { println(e.format()); return }
             assert_msg(value == 5050, "each fiber gets the exact frozen script result")
             let _ = completed.update(|n| { return n + 1 })
         }) {

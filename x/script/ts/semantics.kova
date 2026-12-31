@@ -38,7 +38,7 @@ import x.script.{
     UN_BIT_NOT, UN_NEG, UN_NOT, UN_POS, UN_TYPEOF, UN_VOID,
     ClosureCell, IterStepResult, IteratorCell, LangSemantics, MapPair, MicrotaskJob, NativeFnCell, ProxyCell,
     Realm, RegExpCell, RegisterVm, ScriptErrKind, ScriptError, ScriptValue,
-    is_symbol_prop_key, parse_f64_str, push_utf8_codepoint, push_utf16_prefix,
+    is_symbol_prop_key, is_uncatchable, parse_f64_str, push_utf8_codepoint, push_utf16_prefix,
     symbol_to_prop_key, utf16_code_unit_at, utf16_is_well_formed, utf16_len,
     utf16_prefix_byte_len, utf16_slice, utf16_to_well_formed,
 }
@@ -457,15 +457,9 @@ impl LangSemantics for TsSemantics {
         let eidx = vm.realm.objects.as_slice()[oidx].exotic_idx as i64
         let shid = vm.realm.objects.as_slice()[oidx].shape_id
 
-        // globalThis reflects realm.globals live.
+        // globalThis uses its own shape/descriptors as the authoritative store,
+        // falling back to globals only for entries not yet mirrored.
         if ek == EXOTIC_GLOBAL {
-            if !is_symbol_prop_key(key) {
-                if let Some(gv) = vm.realm.globals.get_copy(key as i64) {
-                    if !gv.is_uninitialized() {
-                        return Ok(gv)
-                    }
-                }
-            }
             if let Some(prop) = vm.realm.shapes.find_prop(shid, key) {
                 let slot_v = vm.realm.objects.as_slice()[oidx].slots.iter_get(prop.slot as i64)
                 if (prop.attrs & PROP_ACCESSOR) != 0 {
@@ -476,11 +470,26 @@ impl LangSemantics for TsSemantics {
                 }
                 return Ok(slot_v)
             }
+            if !is_symbol_prop_key(key) {
+                if let Some(gv) = vm.realm.globals.get_copy(key as i64) {
+                    if !gv.is_uninitialized() {
+                        return Ok(gv)
+                    }
+                }
+            }
             let proto = vm.realm.shapes.get_proto(shid)
             if proto >= 0 {
                 return lookup_proto_chain(vm, proto, recv, key)
             }
             return Ok(ScriptValue.undefined())
+        }
+
+        // Native function `.name` property (P1 #10).
+        if ek == EXOTIC_NATIVE_FN && key == ATOM_NAME {
+            if vm.realm.shapes.find_prop(shid, key) == None {
+                let natom = vm.realm.native_fns.as_slice()[eidx].name_atom
+                return Ok(ScriptValue.from_atom(natom))
+            }
         }
 
         // Proxy `get` trap!
@@ -576,14 +585,37 @@ impl LangSemantics for TsSemantics {
         let flags = vm.realm.objects.as_slice()[oidx].flags
 
         if ek == EXOTIC_GLOBAL {
-            if !is_symbol_prop_key(key) {
-                if (vm.realm.const_globals.get_copy(key as i64) ?? 0) != 0 {
+            if let Some(prop) = vm.realm.shapes.find_prop(shid, key) {
+                if (prop.attrs & PROP_ACCESSOR) != 0 {
+                    let slot_v = vm.realm.objects.as_slice()[oidx].slots.iter_get(prop.slot as i64)
+                    let setter = vm.realm.objects.as_slice()[oidx].accessors.iter_get(slot_v.payload).setter
+                    if setter.is_undefined() {
+                        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot set property that has only a getter"))
+                    }
+                    let mut sargs = Vec[ScriptValue].with_capacity(1)
+                    sargs.push(val)
+                    let _ = vm.call_value(setter, recv, sargs)?
+                    return Ok(void)
+                }
+                if (flags & OBJ_FROZEN) != 0 || (prop.attrs & PROP_WRITABLE) == 0 {
                     return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot assign to read-only global property"))
                 }
-                let _ = vm.realm.globals.insert(key as i64, val)
+                let _ = vm.realm.objects.as_mut_slice()[oidx].slots.set(prop.slot as i64, val)
+                if !is_symbol_prop_key(key) {
+                    let _ = vm.realm.globals.insert(key as i64, val)
+                }
                 return Ok(void)
             }
+            if !is_symbol_prop_key(key) && (vm.realm.const_globals.get_copy(key as i64) ?? 0) != 0 {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot assign to read-only global property"))
+            }
+            if (flags & OBJ_EXTENSIBLE) == 0 {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot add property to non-extensible global object"))
+            }
             vm.realm.define_own_prop(oid, key, val, PROP_DEFAULT)?
+            if !is_symbol_prop_key(key) {
+                let _ = vm.realm.globals.insert(key as i64, val)
+            }
             return Ok(void)
         }
 
@@ -754,13 +786,21 @@ impl LangSemantics for TsSemantics {
         let shid = vm.realm.objects.as_slice()[oidx].shape_id
         let flags = vm.realm.objects.as_slice()[oidx].flags
         if ek == EXOTIC_GLOBAL {
-            if !is_symbol_prop_key(key) {
-                if (vm.realm.const_globals.get_copy(key as i64) ?? 0) != 0 {
+            if let Some(prop) = vm.realm.shapes.find_prop(shid, key) {
+                if (flags & OBJ_SEALED) != 0 || (prop.attrs & PROP_CONFIGURABLE) == 0 {
                     return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot delete non-configurable global property"))
                 }
-                let _ = vm.realm.globals.remove(key as i64)
+                let next_shape = vm.realm.shapes.fork_remove_prop(shid, key)
+                vm.realm.objects.as_mut_slice()[oidx].shape_id = next_shape
+                if !is_symbol_prop_key(key) {
+                    let _ = vm.realm.globals.remove(key as i64)
+                }
                 return Ok(true)
             }
+            if !is_symbol_prop_key(key) && (vm.realm.const_globals.get_copy(key as i64) ?? 0) != 0 {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot delete non-configurable global property"))
+            }
+            return Ok(true)
         }
         if ek == EXOTIC_PROXY {
             let px = vm.realm.proxies.iter_get(eidx)
@@ -928,7 +968,10 @@ impl LangSemantics for TsSemantics {
             vm.realm.objects.as_mut_slice()[aid as i64].elements.extend(args)
             return Ok(ScriptValue.from_object(aid))
         }
-        if builtin_id >= BI_ERROR_CTOR && builtin_id <= BI_AGGREGATE_ERROR_CTOR {
+        if builtin_id == BI_AGGREGATE_ERROR_CTOR {
+            return construct_aggregate_error_builtin(self, vm, args)
+        }
+        if builtin_id >= BI_ERROR_CTOR && builtin_id <= BI_EVAL_ERROR_CTOR {
             return construct_error_builtin(vm, builtin_id, args)
         }
         if builtin_id == BI_SUPPRESSED_ERROR_CTOR {
@@ -1293,11 +1336,7 @@ fn has_property_js(mut vm: RegisterVm, oid: u32, key: u32) -> Result[bool, Scrip
         }
         return Ok(false)
     }
-    if ek == EXOTIC_GLOBAL {
-        if !is_symbol_prop_key(key) {
-            if let Some(_) = vm.realm.globals.get_copy(key as i64) { return Ok(true) }
-        }
-    }
+    if ek == EXOTIC_NATIVE_FN && key == ATOM_NAME { return Ok(true) }
     if ek == EXOTIC_ARRAY {
         if key == ATOM_LENGTH { return Ok(true) }
         if !is_symbol_prop_key(key) {
@@ -1430,6 +1469,39 @@ fn construct_error_builtin(mut vm: RegisterVm, builtin_id: i64, args: Vec[Script
     return Ok(ScriptValue.from_object(oid))
 }
 
+fn construct_aggregate_error_builtin(sem: TsSemantics, mut vm: RegisterVm, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let err_arr = vm.realm.alloc_array(4)?
+    let _pin_ae = vm.realm.pinned_roots.len()
+    defer { while vm.realm.pinned_roots.len() > _pin_ae { let _ = vm.realm.pinned_roots.pop() } }
+    vm.realm.pinned_roots.push(ScriptValue.from_object(err_arr))
+    let iter_v = sem.get_iterator(mut vm, arg_at(args, 0), false)?
+    if iter_v.is_object() { vm.realm.pinned_roots.push(iter_v) }
+    while true {
+        vm.realm.consume_fuel(1)?
+        let step = sem.iter_next(mut vm, iter_v)?
+        if step.done { break }
+        vm.realm.objects.as_mut_slice()[err_arr as i64].elements.push(step.value)
+    }
+    let msg = if args.len() >= 2 && !arg_at(args, 1).is_undefined() {
+        sem.to_string_val(mut vm, arg_at(args, 1))?
+    } else {
+        ""
+    }
+    let mut has_cause = false
+    let mut cause = ScriptValue.undefined()
+    if args.len() >= 3 && arg_at(args, 2).is_object() {
+        let opts = arg_at(args, 2)
+        if has_property_js(vm, opts.obj_id(), ATOM_CAUSE)? {
+            has_cause = true
+            cause = vm.get_prop_fast_or_slow(opts, ATOM_CAUSE, -1)?
+        }
+    }
+    let oid = vm.realm.alloc_error("AggregateError", msg, has_cause, cause)?
+    let errors_atom = vm.realm.atoms.intern("errors")
+    vm.realm.define_own_prop(oid, errors_atom, ScriptValue.from_object(err_arr), PROP_WRITABLE | PROP_CONFIGURABLE)?
+    return Ok(ScriptValue.from_object(oid))
+}
+
 fn array_join_helper(mut vm: RegisterVm, arr_oid: u32, sep: String) -> Result[String, ScriptError] {
     let elems = vm.realm.objects.as_slice()[arr_oid as i64].elements.clone()
     let buf = unsafe { keel_buf_new() }
@@ -1466,7 +1538,10 @@ fn has_own_property(mut vm: RegisterVm, value: ScriptValue, key: u32) -> bool {
         }
     }
     if !value.is_object() { return false }
-    let sid = vm.realm.objects.as_slice()[value.obj_id() as i64].shape_id
+    let oid = value.obj_id() as i64
+    let ek = vm.realm.objects.as_slice()[oid].exotic_kind
+    if ek == EXOTIC_NATIVE_FN && key == ATOM_NAME { return true }
+    let sid = vm.realm.objects.as_slice()[oid].shape_id
     return match vm.realm.shapes.find_prop(sid, key) { Some(_) => true, None => false }
 }
 
@@ -1690,6 +1765,21 @@ fn dispatch_object_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this_
         let key = sem.to_prop_key(vm, arg_at(args, 1))?
         let desc = read_property_descriptor(vm, arg_at(args, 2))?
         vm.realm.define_property(a0.obj_id(), key, desc)?
+        if vm.realm.objects.as_slice()[a0.obj_id() as i64].exotic_kind == EXOTIC_GLOBAL && !is_symbol_prop_key(key) {
+            let mut is_accessor = false
+            if let Some(_) = desc.getter { is_accessor = true }
+            if let Some(_) = desc.setter { is_accessor = true }
+            if is_accessor {
+                let _ = vm.realm.globals.remove(key as i64)
+            } else if let Some(v) = desc.value {
+                let _ = vm.realm.globals.insert(key as i64, v)
+            }
+            if (desc.attr_mask & PROP_WRITABLE) != 0 && (desc.attrs & PROP_WRITABLE) == 0 {
+                let _ = vm.realm.const_globals.insert(key as i64, 1)
+            } else if (desc.attr_mask & PROP_WRITABLE) != 0 && (desc.attrs & PROP_WRITABLE) != 0 {
+                let _ = vm.realm.const_globals.remove(key as i64)
+            }
+        }
         return Ok(a0)
     }
     if bid == BI_OBJECT_GROUP_BY {
@@ -2253,7 +2343,7 @@ fn exec_array_from_async(mut vm: RegisterVm, items: ScriptValue, map_fn: ScriptV
 }
 
 fn reject_promise_with_error(mut vm: RegisterVm, promise: u32, err: ScriptError) -> Result[void, ScriptError] {
-    if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+    if is_uncatchable(err) {
         return Err(err)
     }
     let reason = vm.error_to_js_val(err)?
@@ -2806,7 +2896,7 @@ fn make_promise_resolvers(mut vm: RegisterVm, promise: u32) -> Result[PromiseRes
 }
 
 fn reject_from_callback_error(mut vm: RegisterVm, reject: ScriptValue, err: ScriptError) -> Result[void, ScriptError] {
-    if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+    if is_uncatchable(err) {
         return Err(err)
     }
     let mut args = Vec[ScriptValue].with_capacity(1)
@@ -2956,6 +3046,7 @@ fn dispatch_promise_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this
                             items.push(step.value)
                         },
                         Err(e) => {
+                            if is_uncatchable(e) { return Err(e.clone()) }
                             let je = vm.error_to_js_val(e)?
                             vm.settle_promise(pid, false, je)?
                             return Ok(ScriptValue.from_object(pid))
@@ -2964,6 +3055,7 @@ fn dispatch_promise_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this
                 }
             },
             Err(e) => {
+                if is_uncatchable(e) { return Err(e.clone()) }
                 let je = vm.error_to_js_val(e)?
                 vm.settle_promise(pid, false, je)?
                 return Ok(ScriptValue.from_object(pid))
@@ -4218,6 +4310,18 @@ pub fn install_ts_intrinsics(mut realm: Realm) -> Result[void, ScriptError] {
 
     let global_obj = realm.alloc_object_with_proto(obj_proto as i64, EXOTIC_GLOBAL, 0)?
     realm.set_counter(CNT_GLOBAL_OBJ, global_obj as i64)
+    let gn = realm.globals.len()
+    let mut gi = 0
+    while gi < gn {
+        if let Some(entry) = realm.globals.entry_at(gi) {
+            let gk = entry.key[0] as u32
+            let gv = entry.value[0]
+            let is_c = (realm.const_globals.get_copy(entry.key[0]) ?? 0) != 0
+            let attrs: u8 = if is_c { 0 } else { PROP_DEFAULT }
+            realm.define_own_prop(global_obj, gk, gv, attrs)?
+        }
+        gi += 1
+    }
     realm.set_global("globalThis", ScriptValue.from_object(global_obj), false)
 
     return Ok(void)
