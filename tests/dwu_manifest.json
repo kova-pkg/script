@@ -1,0 +1,192 @@
+{
+  "schema": "kova.script.dwu_manifest.v1",
+  "baseCommit": "5572736",
+  "targetCompiler": "kova 0.5.2 (stage1 self-hosted, KOVA_SOURCE_ROOT=/private/tmp/wt-kova-052/052-preview)",
+  "notes": "Records honest execution status of every DWU, v2, v4, fuel, and runner unit suite under Node.js and Kova 0.5.2. Zero suites are silently skipped; legacy Kova 0.4.5 src/ suites are tracked explicitly as blocked_kova_052_port pending incremental M1-M2 port.",
+  "suites": [
+    {
+      "id": "test262_runner_unit",
+      "kind": "node",
+      "command": ["node", "--test", "scripts/test262_runner.test.mjs"],
+      "expectedStatus": "pass",
+      "sourceScope": "scripts/test262_runner.mjs"
+    },
+    {
+      "id": "dwu_017_test262_corpus",
+      "kind": "node",
+      "command": ["node", "--test", "tests/dwu/017/digest_filter.test.mjs", "tests/dwu/017/frontmatter.test.mjs", "tests/dwu/017/manifest.test.mjs"],
+      "expectedStatus": "pass",
+      "sourceScope": "tools/test262_corpus/**"
+    },
+    {
+      "id": "dwu_019_sourcemap_positions",
+      "kind": "node",
+      "command": ["bash", "tests/dwu/019/run-tests.sh"],
+      "expectedStatus": "pass",
+      "sourceScope": "src/sourcemap/positions/**"
+    },
+    {
+      "id": "v2_159_lua_frontend",
+      "kind": "node",
+      "command": ["node", "--test", "tests/v2/159/api.test.mjs", "tests/v2/159/corpus.test.mjs", "tests/v2/159/lexer.test.mjs", "tests/v2/159/parser.test.mjs", "tests/v2/159/resolver.test.mjs"],
+      "expectedStatus": "pass",
+      "sourceScope": "frontends/**"
+    },
+    {
+      "id": "v4_175_eval_model",
+      "kind": "node",
+      "command": ["bash", "tests/v4/175/run_tests.sh"],
+      "expectedStatus": "pass",
+      "sourceScope": "tests/v4/175/**"
+    },
+    {
+      "id": "dwu_034_test262_runner_gate",
+      "kind": "wrapper",
+      "command": ["bash", "tests/dwu/034/run_tests.sh"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "smoke_pin_drift_and_052_port",
+      "reason": "tests/dwu/034/smoke-manifest.json retains pre-4ad7dde harness digest; evaluator.kova awaits Script-M0A x/script/** 0.5.2 port"
+    },
+    {
+      "id": "dwu_018_wire_format",
+      "kind": "kova_run",
+      "files": ["tests/dwu/018/wire_format_test.kova"],
+      "wrapper": "tests/dwu/018/run.sh",
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0201_unresolved_ByteBuffer",
+      "reason": "src/bytecode/wire_format/codec.kova:21:12 unresolved type ByteBuffer under Kova 0.5.2"
+    },
+    {
+      "id": "dwu_060_float16",
+      "kind": "kova_test",
+      "files": ["tests/dwu/060/binary16_test.kova", "tests/dwu/060/float16_builtins_test.kova"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0925_internal_import",
+      "reason": "std.internal.rt and std.mem.__alloc_state access forbidden under Kova 0.5.2"
+    },
+    {
+      "id": "dwu_090_property_escape",
+      "kind": "kova_run",
+      "files": ["tests/dwu/090/property_escape_test.kova"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0925_internal_import",
+      "reason": "src/regexp/property_escape/property_escape.kova:11:1 imports std.internal.rt"
+    },
+    {
+      "id": "dwu_091_v_sets",
+      "kind": "kova_test",
+      "files": ["tests/dwu/091/v_sets_test.kova"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0925_internal_import",
+      "reason": "src/regexp/v_sets/casefold.kova:52:1 imports std.internal.rt"
+    },
+    {
+      "id": "dwu_092_text_codec",
+      "kind": "kova_test",
+      "files": ["tests/dwu/092/text_codec_test.kova"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0925_internal_import",
+      "reason": "tests/dwu/092/text_codec_test.kova:6:1 imports std.internal.rt"
+    },
+    {
+      "id": "dwu_093_url",
+      "kind": "kova_test",
+      "files": ["tests/dwu/093/url_test.kova"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0925_internal_import",
+      "reason": "src/builtins/url/url_encoding.kova:6:1 imports std.internal.rt"
+    },
+    {
+      "id": "dwu_094_date",
+      "kind": "kova_run",
+      "files": ["tests/dwu/094/date_test.kova"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0200_unresolved_floor",
+      "reason": "src/builtins/date/arithmetic.kova:39:21 unresolved identifier floor under Kova 0.5.2"
+    },
+    {
+      "id": "dwu_113_grammar_gate",
+      "kind": "kova_test",
+      "files": ["tests/dwu/113/grammar_gate_test.kova"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0925_internal_import",
+      "reason": "src/regexp/v_sets/codepoints.kova:6:1 imports std.internal.rt"
+    },
+    {
+      "id": "dwu_114_shared_memory",
+      "kind": "kova_run",
+      "files": ["tests/dwu/114/shared_memory_test.kova"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0202_missing_PartialEq",
+      "reason": "SharedMemoryErrorKind comparison requires PartialEq.eq under Kova 0.5.2"
+    },
+    {
+      "id": "dwu_115_weak_liveness",
+      "kind": "kova_test",
+      "files": ["tests/dwu/115/weak_liveness_test.kova"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0201_no_destroy",
+      "reason": "WeakLiveness has no method destroy under Kova 0.5.2"
+    },
+    {
+      "id": "dwu_116_temporal",
+      "kind": "kova_run",
+      "files": ["tests/dwu/116/temporal_test.kova", "tests/dwu/116/zoned_arithmetic_test.kova"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0925_internal_import",
+      "reason": "src/builtins/temporal/date_math.kova:6:1 imports std.internal.rt"
+    },
+    {
+      "id": "dwu_117_structured_clone",
+      "kind": "kova_test",
+      "files": ["tests/dwu/117/structured_clone_test.kova"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0201_no_destroy",
+      "reason": "src/builtins/structured_clone/structured_clone.kova:135:9 Vec[i64].destroy removed under Kova 0.5.2"
+    },
+    {
+      "id": "dwu_118_verifier",
+      "kind": "kova_run",
+      "files": ["tests/dwu/118/verifier_test.kova"],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0201_unresolved_ByteBuffer",
+      "reason": "src/bytecode/verifier/verifier.kova:2658:19 unresolved type ByteBuffer under Kova 0.5.2"
+    },
+    {
+      "id": "dwu_125_atomics",
+      "kind": "kova_test",
+      "files": [
+        "tests/dwu/125/operations_test.kova",
+        "tests/dwu/125/validation_test.kova",
+        "tests/dwu/125/wait_async_test.kova",
+        "tests/dwu/125/wait_test.kova"
+      ],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0925_internal_import",
+      "reason": "src/builtins/atomics/wait_async.kova:6:1 imports std.internal.rt"
+    },
+    {
+      "id": "dwu_126_weak_refs",
+      "kind": "kova_test",
+      "files": [
+        "tests/dwu/126/finalization_registry_test.kova",
+        "tests/dwu/126/weak_ref_test.kova"
+      ],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0203_mut_receiver",
+      "reason": "src/builtins/weak_refs/finalization_registry.kova:65:9 push requires mut receiver under Kova 0.5.2"
+    },
+    {
+      "id": "fuel_sandbox",
+      "kind": "kova_test",
+      "files": [
+        "tests/fuel/budget.kova",
+        "tests/fuel/frame.kova",
+        "tests/fuel/interrupt.kova"
+      ],
+      "expectedStatus": "blocked_kova_052_port",
+      "errorCategory": "E0925_internal_import",
+      "reason": "x/script/diagnostic.kova:8:1 imports std.internal.rt (being ported by Script-M0A)"
+    }
+  ]
+}

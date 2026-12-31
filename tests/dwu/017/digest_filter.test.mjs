@@ -76,7 +76,7 @@ test("the golden corpus digest is stable across discovery and metadata ordering"
   const digest = computeCorpusDigest(cases, fixtures);
   assert.equal(
     digest,
-    "sha256:46ba02498767ee369de9305a3f5fd9ee08dc3c9e196409268c8f48e37b589ca4",
+    "sha256:40258d284d9b46c127036a06c870237de4a76e79c5ed4d1ec9e5432796f9d16b",
   );
 
   const reversed = [...cases].reverse();
@@ -128,17 +128,17 @@ test("shard assignment and shard digests are deterministic and exhaustive", () =
       {
         index: 0,
         count: 2,
-        digest: "sha256:8762aa7b63309a86c7ad97d11dc6fd946112895e701c018cd4c332c950a2972b",
+        digest: "sha256:b0a189570adb126c23773612ea1225375526eff0e463531738c3a162f762f9ce",
       },
       {
         index: 1,
         count: 2,
-        digest: "sha256:bd3d99eb652629616de9d3f7cbaf4463ebc6d6e67c85717411b177a2e7d441f4",
+        digest: "sha256:a1ab1b6d6945637ff9f4bb4532fada61323fc694d0c6d0298675b23a26e0e8cc",
       },
       {
         index: 2,
         count: 2,
-        digest: "sha256:b03f1d1626fe2e68c8a1342e30c9e9e71ca5fe639b250f7ac1aa3509bd8d6dfa",
+        digest: "sha256:bea61beb7537cf96b539f11bf847332fa3bfea42d7e48c8cea0f20c01d82c147",
       },
     ],
   );

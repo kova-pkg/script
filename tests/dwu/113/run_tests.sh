@@ -93,7 +93,6 @@ pub const mod_info = Mod {
     capabilities: [],
 }
 EOF
-while IFS= read -r -d '' s; do cp "$s" "${s%.kova}.kova"; done < <(find "$project" -type f -name '*.kova' ! -name 'mod.kova' -print0)
 
 run_gate_suite() {
     local label="$1"

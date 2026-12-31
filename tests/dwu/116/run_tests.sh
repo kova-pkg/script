@@ -53,7 +53,6 @@ pub const mod_info = Mod {
     capabilities: [],
 }
 EOF
-while IFS= read -r -d '' s; do cp "$s" "${s%.kova}.kova"; done < <(find "$project" -type f -name '*.kova' ! -name 'mod.kova' -print0)
 
 cd "$root"
 before="$(git status --porcelain --untracked-files=all -- src/builtins/temporal tests/dwu/116)"

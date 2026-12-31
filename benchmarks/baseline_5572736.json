@@ -1,0 +1,126 @@
+{
+  "schema": "kova.script.bench_m0.v1",
+  "generatedAt": "2026-12-31T01:59:54.847Z",
+  "gitCommit": "5572736",
+  "compiler": {
+    "bin": "/private/tmp/kova-045/kova-v0.4.5-macos-arm64/bin/kova",
+    "version": "kova 0.4.5 (stage1 self-hosted)"
+  },
+  "environment": {
+    "platform": "Darwin 27.0.0",
+    "arch": "arm64",
+    "cpu": "Apple M2 Max",
+    "cores": 12,
+    "memoryGiB": 64
+  },
+  "build": {
+    "source": "benchmarks/kova_script_bench.kova",
+    "optFlag": "--release",
+    "durationMs": 27213,
+    "binaryBytes": 2788384
+  },
+  "runs": 3,
+  "process": {
+    "wallMsMedian": 409.7,
+    "wallMsMax": 765.3,
+    "peakRssMedianBytes": 41975808,
+    "peakRssMaxBytes": 41992192,
+    "peakRssSamplesBytes": [
+      41975808,
+      41975808,
+      41992192
+    ]
+  },
+  "workloads": [
+    {
+      "name": "sandbox_cold_eval",
+      "unit": "us",
+      "runs": 3,
+      "iterations_per_run": 50,
+      "median_us": 154,
+      "p95_us": 402,
+      "run_min_us": 154,
+      "run_max_us": 182,
+      "run_medians_us": [
+        154,
+        154,
+        182
+      ]
+    },
+    {
+      "name": "arith_loop",
+      "unit": "us",
+      "runs": 3,
+      "iterations_per_run": 20,
+      "median_us": 6020,
+      "p95_us": 12381,
+      "run_min_us": 5525,
+      "run_max_us": 6860,
+      "run_medians_us": [
+        5525,
+        6860,
+        6020
+      ]
+    },
+    {
+      "name": "shape_ic_props",
+      "unit": "us",
+      "runs": 3,
+      "iterations_per_run": 20,
+      "median_us": 7104,
+      "p95_us": 15159,
+      "run_min_us": 7084,
+      "run_max_us": 8860,
+      "run_medians_us": [
+        8860,
+        7084,
+        7104
+      ]
+    },
+    {
+      "name": "json_transform",
+      "unit": "us",
+      "runs": 3,
+      "iterations_per_run": 10,
+      "median_us": 4563,
+      "p95_us": 10173,
+      "run_min_us": 4450,
+      "run_max_us": 5536,
+      "run_medians_us": [
+        5536,
+        4450,
+        4563
+      ]
+    },
+    {
+      "name": "redos_linear",
+      "unit": "us",
+      "runs": 3,
+      "iterations_per_run": 3,
+      "median_us": 31,
+      "p95_us": 354,
+      "run_min_us": 29,
+      "run_max_us": 256,
+      "run_medians_us": [
+        256,
+        31,
+        29
+      ]
+    },
+    {
+      "name": "ts_type_strip_eval",
+      "unit": "us",
+      "runs": 3,
+      "iterations_per_run": 10,
+      "median_us": 79,
+      "p95_us": 392,
+      "run_min_us": 78,
+      "run_max_us": 185,
+      "run_medians_us": [
+        185,
+        79,
+        78
+      ]
+    }
+  ]
+}

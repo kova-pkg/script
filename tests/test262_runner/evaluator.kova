@@ -1,19 +1,18 @@
 //! Test262 transport: harnesses are separate global scripts in one realm.
-//! Based on tools/keel_script_eval.keel; kept here within the runner ownership boundary.
+//! Ported to Kova 0.5.2 std APIs (no std.internal.rt, extern "C", RAII Vec, Buf).
 
 import std.collections.{Vec}
-import std.fmt.{StringWriter, fmt_i64}
-import std.fs.{FsErr, OsFs, path_basename, path_dirname, path_join}
-import std.internal.rt.{keel_path_realpath, keel_str_byte_at, keel_str_byte_len}
+import std.fmt.{Buf, fmt_i64}
+import std.fs.{FsErr, OsFs, canonicalize, path_basename, path_dirname, path_join}
 import std.os.{args}
-import std.text.{byte_slice, ends_with, parse_i64, replace_all, split_vec, starts_with}
+import std.text.{byte_at, byte_len, byte_slice, ends_with, parse_i64, replace_all, split_vec, starts_with}
 import x.script.{
     HostCallCtx, SandboxLimits, ScriptErrKind, ScriptErrPhase, ScriptError, ScriptValue,
 }
 import x.script.ts.{TsRuntime, compile_frozen_ts}
 
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
 
 const DEFAULT_FUEL: i64 = 2000000
 const DEFAULT_MAX_OBJECTS: i64 = 65536
@@ -73,9 +72,8 @@ fn fs_error_name(error: FsErr) -> String {
 }
 
 fn read_file(path: String) -> Result[String, String] {
-    let canonical = unsafe { keel_path_realpath(path) }
-    if canonical == "" {
-        return Err("cannot resolve '" + path + "'")
+    let canonical = canonicalize(path) catch error {
+        return Err("cannot resolve '" + path + "': " + fs_error_name(error))
     }
     let fs = OsFs.open(path_dirname(canonical)) catch error {
         return Err("cannot open directory for '" + path + "': " + fs_error_name(error))
@@ -150,14 +148,13 @@ fn precheck_source(file: String, source: String) -> i64 {
 }
 
 fn usage() -> void {
-    println("usage: keel-script-eval [--file] <path> [--harness <path>]... [--fuel <n>]")
+    println("usage: kova-script-eval [--file] <path> [--harness <path>]... [--fuel <n>]")
     println("       [--max-objects <n>] [--max-call-depth <n>] [--module] [--strict] [--print-composed]")
     println("       [--check-leaks] [--async]")
 }
 
 fn parse_args(argv: Vec[String]) -> Result[Options, String] {
-    let harnesses = Vec[String].new()
-    errdefer harnesses.destroy()
+    let mut harnesses = Vec[String].new()
     let mut file = ""
     let mut fuel = DEFAULT_FUEL
     let mut max_objects = DEFAULT_MAX_OBJECTS
@@ -264,7 +261,7 @@ fn host_done(ctx: HostCallCtx, callback_args: Vec[ScriptValue]) -> Result[Script
     return Ok(ScriptValue.undefined())
 }
 
-fn append_source(mut writer: StringWriter, source: String) -> void {
+fn append_source(mut writer: Buf, source: String) -> void {
     writer.write_str(source) catch {}
     writer.write_str("\n") catch {}
 }
@@ -283,9 +280,7 @@ fn string_list_has(items: Vec[String], needle: String) -> bool {
 fn normalize_path(path: String) -> String {
     let absolute = starts_with(path, "/")
     let segments = split_vec(path, "/")
-    defer segments.destroy()
-    let parts = Vec[String].new()
-    defer parts.destroy()
+    let mut parts = Vec[String].new()
     let mut index = 0
     while index < segments.len() {
         let part = segments.iter_get(index)
@@ -302,8 +297,7 @@ fn normalize_path(path: String) -> String {
         }
         index += 1
     }
-    let mut writer = StringWriter.create()
-    defer writer.close()
+    let mut writer = Buf.new()
     index = 0
     while index < parts.len() {
         if absolute || index > 0 {
@@ -319,25 +313,25 @@ fn normalize_path(path: String) -> String {
 }
 
 fn relative_import_specifiers(source: String) -> Vec[String] {
-    let result = Vec[String].new()
-    let size = unsafe { keel_str_byte_len(source) }
+    let mut result = Vec[String].new()
+    let size = byte_len(source)
     let mut index = 0
     while index < size {
-        let byte = unsafe { keel_str_byte_at(source, index) }
+        let byte = byte_at(source, index)
         if byte == 47 && index + 1 < size &&
-           unsafe { keel_str_byte_at(source, index + 1) } == 47 {
+           byte_at(source, index + 1) == 47 {
             index += 2
-            while index < size && unsafe { keel_str_byte_at(source, index) } != 10 {
+            while index < size && byte_at(source, index) != 10 {
                 index += 1
             }
             continue
         }
         if byte == 47 && index + 1 < size &&
-           unsafe { keel_str_byte_at(source, index + 1) } == 42 {
+           byte_at(source, index + 1) == 42 {
             index += 2
             while index + 1 < size {
-                if unsafe { keel_str_byte_at(source, index) } == 42 &&
-                   unsafe { keel_str_byte_at(source, index + 1) } == 47 {
+                if byte_at(source, index) == 42 &&
+                   byte_at(source, index + 1) == 47 {
                     index += 2
                     break
                 }
@@ -352,7 +346,7 @@ fn relative_import_specifiers(source: String) -> Vec[String] {
         let start = index + 1
         let mut end = start
         while end < size {
-            let current = unsafe { keel_str_byte_at(source, end) }
+            let current = byte_at(source, end)
             if current == 92 {
                 end += 2
             } else if current == byte {
@@ -377,12 +371,11 @@ fn relative_import_specifiers(source: String) -> Vec[String] {
 }
 
 fn preload_imports(rt: TsRuntime, parent_path: String, source: String,
-                   loaded: Vec[String], depth: i64) -> void {
+                   mut loaded: Vec[String], depth: i64) -> void {
     if depth > 16 {
         return
     }
     let specifiers = relative_import_specifiers(source)
-    defer specifiers.destroy()
     let mut index = 0
     while index < specifiers.len() {
         let specifier = specifiers.iter_get(index)
@@ -406,8 +399,7 @@ fn preload_imports(rt: TsRuntime, parent_path: String, source: String,
 }
 
 fn compose_source(body: String, strict_mode: bool) -> Result[String, String] {
-    let mut writer = StringWriter.create()
-    defer writer.close()
+    let mut writer = Buf.new()
     if strict_mode {
         writer.write_str("\"use strict\";\n") catch {}
     }
@@ -459,8 +451,7 @@ fn run_eval(options: Options, source: String) -> i64 {
     }
     let module_name = normalize_path(options.file)
     if options.is_module {
-        let loaded = Vec[String].new()
-        defer loaded.destroy()
+        let mut loaded = Vec[String].new()
         preload_imports(rt, module_name, source, loaded, 0)
     }
     let evaluation = rt.eval_named(module_name, source)
@@ -502,7 +493,6 @@ fn run_eval(options: Options, source: String) -> i64 {
 
 fn main() -> i64 {
     let argv = args()
-    defer argv.destroy()
     let parsed = parse_args(argv)
     let options = match parsed {
         Ok(value) => value,
@@ -515,7 +505,6 @@ fn main() -> i64 {
             return 0
         },
     }
-    defer options.harnesses.destroy()
     let source = read_file(options.file) catch message {
         print_error("IOError", "HostError", message)
         return 4
