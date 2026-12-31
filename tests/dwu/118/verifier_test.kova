@@ -2,7 +2,7 @@
 
 package dwu.verifier_test
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 
 import bytecode.verifier.verifier.{
@@ -63,7 +63,7 @@ const O_END_FINALLY: u8 = 72
 const O_PUSH_ITER_CLOSE: u8 = 73
 
 fn one_instr(op: u8, a: u16, b: u16, c: u16, imm: i64) -> Vec[Instr] {
-    let code = Vec[Instr].with_capacity(1)
+    let mut code = Vec[Instr].with_capacity(1)
     code.push(Instr.make(op, a, b, c, imm))
     return code
 }
@@ -80,7 +80,7 @@ fn two_instr(
     c1: u16,
     imm1: i64,
 ) -> Vec[Instr] {
-    let code = Vec[Instr].with_capacity(2)
+    let mut code = Vec[Instr].with_capacity(2)
     code.push(Instr.make(op0, a0, b0, c0, imm0))
     code.push(Instr.make(op1, a1, b1, c1, imm1))
     return code
@@ -95,20 +95,18 @@ fn reject_wire_instruction(
     expected: String,
     label: String,
 ) -> void {
-    let code = Vec[Instruction].with_capacity(1)
+    let mut code = Vec[Instruction].with_capacity(1)
     code.push(Instruction.make(op, a, b, c, imm))
     let module = make_wire_module(code)
-    defer module.destroy()
     expect_wire_error(module, expected, label)
 }
 
 fn reject_wire_cfg(
-    code: Vec[Instruction],
+    move code: Vec[Instruction],
     expected: String,
     label: String,
 ) -> void {
     let module = make_wire_module(code)
-    defer module.destroy()
     expect_wire_error(module, expected, label)
 }
 
@@ -122,14 +120,12 @@ fn reject_runtime_instruction(
     expected: String,
     label: String,
 ) -> void {
-    let module = one_function_module(one_instr(op, a, b, c, imm), reg_count)
-    defer module.destroy()
+    let mut module = one_function_module(one_instr(op, a, b, c, imm), reg_count)
     expect_runtime_error(module, expected, label)
 }
 
 fn test_valid_wire_module() -> void {
     let module = make_wire_module(simple_wire_code())
-    defer module.destroy()
     let report = expect_wire_ok(module, "valid wire")
     assert_msg(report.functions == 1, "valid wire function count")
     assert_msg(report.instructions == 2, "valid wire instruction count")
@@ -140,7 +136,6 @@ fn test_valid_wire_module() -> void {
         assert_msg(false, "valid wire encode")
         return
     }
-    defer encoded.destroy()
     let bytes_report = verify_bytes(encoded) catch error {
         println("valid wire bytes: " + error.format())
         assert_msg(false, "valid wire bytes")
@@ -157,25 +152,22 @@ fn test_source_identity_check() -> void {
         assert_msg(false, "build source identity")
         return
     }
-    let code = Vec[Instruction].with_capacity(2)
+    let mut code = Vec[Instruction].with_capacity(2)
     code.push(Instruction.make(O_LOAD_CONST, 0, 0, 0, 0))
     code.push(Instruction.make(O_RETURN, 0, 0, 0, 0))
-    let constants = Vec[Constant].with_capacity(1)
+    let mut constants = Vec[Constant].with_capacity(1)
     constants.push(Constant.Int(42))
-    let functions = Vec[WireFunction].with_capacity(1)
+    let mut functions = Vec[WireFunction].with_capacity(1)
     functions.push(WireFunction.create("main", 0, 8, 8, code))
     let module = BytecodeModule.create(identity, wire_limits(), constants, functions)
-    defer module.destroy()
     let encoded = encode_bytecode(module) catch {
         assert_msg(false, "encode source fixture")
         return
     }
-    defer encoded.destroy()
-    let source = ByteBuffer.from_str(text) catch {
+    let mut source = Bytes.from_str(text) catch {
         assert_msg(false, "allocate source")
         return
     }
-    defer source.destroy()
     let report = verify_bytes_with_source(encoded, source) catch error {
         println("source checksum: " + error.format())
         assert_msg(false, "source checksum accepts matching source")
@@ -183,11 +175,10 @@ fn test_source_identity_check() -> void {
     }
     assert_msg(report.instructions == 2, "source checksum report")
 
-    let wrong = ByteBuffer.from_str("different\n") catch {
+    let mut wrong = Bytes.from_str("different\n") catch {
         assert_msg(false, "allocate wrong source")
         return
     }
-    defer wrong.destroy()
     match verify_bytes_with_source(encoded, wrong) {
         Ok(_) => assert_msg(false, "source checksum rejects mismatched source"),
         Err(error) => assert_msg(
@@ -200,64 +191,49 @@ fn test_source_identity_check() -> void {
 
 fn test_wire_header_rejections() -> void {
     let module = make_wire_module(simple_wire_code())
-    defer module.destroy()
     let encoded = encode_bytecode(module) catch {
         assert_msg(false, "encode header fixture")
         return
     }
-    defer encoded.destroy()
 
     let bad_magic = with_u8(encoded, 0, 0)
     expect_bytes_error(bad_magic, "bad_magic", "wire magic")
-    bad_magic.destroy()
 
     let bad_major = with_u16(encoded, 4, 2)
     expect_bytes_error(bad_major, "unsupported_version", "wire major version")
-    bad_major.destroy()
 
     let bad_minor = with_u16(encoded, 6, 1)
     expect_bytes_error(bad_minor, "unsupported_version", "wire minor version")
-    bad_minor.destroy()
 
     let bad_flags = with_u32(encoded, 8, 1)
     expect_bytes_error(bad_flags, "invalid_header", "wire header flags")
-    bad_flags.destroy()
 
     let bad_sections = with_u16(encoded, 12, 4)
     expect_bytes_error(bad_sections, "invalid_header", "wire section count")
-    bad_sections.destroy()
 
     let too_many_sections = with_u16(encoded, 12, 6)
     expect_bytes_error(too_many_sections, "limit_exceeded", "wire section limit")
-    too_many_sections.destroy()
 
     let bad_entry_size = with_u16(encoded, 14, 25)
     expect_bytes_error(bad_entry_size, "invalid_header", "wire directory entry size")
-    bad_entry_size.destroy()
 
     let declared_short = with_u32(encoded, 16, (encoded.len() - 1) as u32)
     expect_bytes_error(declared_short, "trailing_garbage", "wire declared short size")
-    declared_short.destroy()
 
     let declared_long = with_u32(encoded, 16, (encoded.len() + 1) as u32)
     expect_bytes_error(declared_long, "truncated", "wire declared long size")
-    declared_long.destroy()
 
     let bad_directory = with_u32(encoded, 20, 40)
     expect_bytes_error(bad_directory, "invalid_header", "wire directory offset")
-    bad_directory.destroy()
 
     let bad_payload = with_u32(encoded, 24, 160)
     expect_bytes_error(bad_payload, "invalid_header", "wire payload offset")
-    bad_payload.destroy()
 
     let bad_reserved = with_u32(encoded, 28, 1)
     expect_bytes_error(bad_reserved, "invalid_header", "wire reserved header")
-    bad_reserved.destroy()
 
     let appended = with_appended_byte(encoded, 0)
     expect_bytes_error(appended, "trailing_garbage", "wire trailing byte")
-    appended.destroy()
 
     let mut limits = VerifierLimits.canonical()
     limits.max_file_bytes = (encoded.len() - 1) as i64
@@ -273,18 +249,15 @@ fn test_wire_header_rejections() -> void {
 
 fn test_wire_truncation_and_section_shape() -> void {
     let module = make_wire_module(simple_wire_code())
-    defer module.destroy()
     let encoded = encode_bytecode(module) catch {
         assert_msg(false, "encode truncation fixture")
         return
     }
-    defer encoded.destroy()
 
     let mut length = 0
     while length < encoded.len() {
         let short = truncated(encoded, length)
         expect_bytes_rejected(short, "wire truncation")
-        short.destroy()
         length += 1
     }
 
@@ -295,20 +268,18 @@ fn test_wire_truncation_and_section_shape() -> void {
         read_u32_at(encoded, code_size_offset) - 1,
     )
     expect_bytes_rejected(bad_code_size, "wire code section alignment")
-    bad_code_size.destroy()
 
     let constants_count_offset = 32 + 2 * 24 + 4
     let constants_offset = read_u32_at(encoded, constants_count_offset) as i64
     let oversized_pool = with_u32(encoded, constants_offset, 1000000)
     expect_bytes_rejected(oversized_pool, "wire constant pool bound")
-    oversized_pool.destroy()
     println("wire truncation and shape ok")
 }
 
 fn test_wire_instruction_rejections() -> void {
     reject_wire_instruction(250, 0, 0, 0, 0, "invalid_opcode", "wire unknown opcode")
     reject_wire_instruction(66, 0, 0, 0, 0, "reserved_opcode", "wire reserved gap")
-    reject_wire_instruction(67, 0, 0, 0, 0, "reserved_opcode", "wire reserved import")
+    reject_wire_instruction(67, 0, 0, 0, 0, "missing_reference_table", "wire import binding")
     reject_wire_instruction(O_LOAD_UNDEF, 16, 0, 0, 0, "invalid_operand", "wire register")
     reject_wire_instruction(O_LOAD_CONST, 0, 0, 0, 1, "invalid_reference", "wire constant")
     reject_wire_instruction(O_GET_GLOBAL, 0, 0, 0, 0, "missing_reference_table", "wire atom table")
@@ -331,7 +302,7 @@ fn test_wire_instruction_rejections() -> void {
     reject_wire_instruction(O_PUSH_TRY, 0, 99, 65535, 0, "invalid_handler", "wire handler")
     reject_wire_instruction(O_JUMP_UNWIND, 0, 0, 16, 0, "invalid_operand", "wire close register")
 
-    let bad_flags = Vec[Instruction].with_capacity(1)
+    let mut bad_flags = Vec[Instruction].with_capacity(1)
     bad_flags.push(Instruction {
         opcode: O_LOAD_UNDEF,
         flags: 1,
@@ -341,56 +312,54 @@ fn test_wire_instruction_rejections() -> void {
         imm: 0,
     })
     let module = make_wire_module(bad_flags)
-    defer module.destroy()
     expect_wire_error(module, "invalid_flags", "wire instruction flags")
 
-    let empty = Vec[Instruction].with_capacity(0)
+    let mut empty = Vec[Instruction].with_capacity(0)
     let empty_module = make_wire_module(empty)
-    defer empty_module.destroy()
     expect_wire_error(empty_module, "invalid_fallthrough", "wire empty code")
     println("wire instruction rejections ok")
 }
 
 fn test_wire_cfg_and_control_stack() -> void {
-    let jump_oob = Vec[Instruction].with_capacity(2)
+    let mut jump_oob = Vec[Instruction].with_capacity(2)
     jump_oob.push(Instruction.make(O_JUMP, 0, 0, 0, 2))
     jump_oob.push(Instruction.make(O_RETURN, 0, 0, 0, 0))
     reject_wire_cfg(jump_oob, "invalid_jump_target", "wire jump out of bounds")
 
-    let jump_negative = Vec[Instruction].with_capacity(2)
+    let mut jump_negative = Vec[Instruction].with_capacity(2)
     jump_negative.push(Instruction.make(O_JUMP, 0, 0, 0, -1))
     jump_negative.push(Instruction.make(O_RETURN, 0, 0, 0, 0))
     reject_wire_cfg(jump_negative, "invalid_jump_target", "wire negative jump")
 
-    let conditional_last = Vec[Instruction].with_capacity(1)
+    let mut conditional_last = Vec[Instruction].with_capacity(1)
     conditional_last.push(Instruction.make(O_JUMP_IF_FALSE, 0, 0, 0, 0))
     reject_wire_cfg(conditional_last, "invalid_fallthrough", "wire conditional falloff")
 
-    let forward_backedge = Vec[Instruction].with_capacity(2)
+    let mut forward_backedge = Vec[Instruction].with_capacity(2)
     forward_backedge.push(Instruction.make(O_LOOP_BACKEDGE, 0, 0, 0, 1))
     forward_backedge.push(Instruction.make(O_RETURN, 0, 0, 0, 0))
     reject_wire_cfg(forward_backedge, "invalid_jump_target", "wire forward backedge")
 
-    let try_falloff = Vec[Instruction].with_capacity(1)
+    let mut try_falloff = Vec[Instruction].with_capacity(1)
     try_falloff.push(Instruction.make(O_PUSH_TRY, 0, 65535, 65535, 0))
     reject_wire_cfg(try_falloff, "invalid_fallthrough", "wire try falloff")
 
-    let pop_underflow = Vec[Instruction].with_capacity(2)
+    let mut pop_underflow = Vec[Instruction].with_capacity(2)
     pop_underflow.push(Instruction.make(O_POP_TRY, 0, 0, 0, 0))
     pop_underflow.push(Instruction.make(O_RETURN, 0, 0, 0, 0))
     reject_wire_cfg(pop_underflow, "invalid_stack_depth", "wire try underflow")
 
-    let unwind_deepens = Vec[Instruction].with_capacity(2)
+    let mut unwind_deepens = Vec[Instruction].with_capacity(2)
     unwind_deepens.push(Instruction.make(O_JUMP_UNWIND, 1, 0, 65535, 0))
     unwind_deepens.push(Instruction.make(O_RETURN, 0, 0, 0, 0))
     reject_wire_cfg(unwind_deepens, "invalid_stack_depth", "wire unwind underflow")
 
-    let dispose_deepens = Vec[Instruction].with_capacity(2)
+    let mut dispose_deepens = Vec[Instruction].with_capacity(2)
     dispose_deepens.push(Instruction.make(O_RUN_DISPOSE, 0, 0, 0, 1))
     dispose_deepens.push(Instruction.make(O_RETURN, 0, 0, 0, 0))
     reject_wire_cfg(dispose_deepens, "invalid_stack_depth", "wire dispose underflow")
 
-    let join_mismatch = Vec[Instruction].with_capacity(5)
+    let mut join_mismatch = Vec[Instruction].with_capacity(5)
     join_mismatch.push(Instruction.make(O_LOAD_BOOL, 0, 1, 0, 0))
     join_mismatch.push(Instruction.make(O_JUMP_IF_FALSE, 0, 0, 0, 3))
     join_mismatch.push(Instruction.make(O_PUSH_TRY, 0, 65535, 65535, 0))
@@ -401,22 +370,22 @@ fn test_wire_cfg_and_control_stack() -> void {
 }
 
 fn test_valid_runtime_module() -> void {
-    let names = Vec[String].with_capacity(6)
+    let mut names = Vec[String].with_capacity(6)
     names.push("")
     names.push("helper")
     names.push("main")
     names.push("spec")
     names.push("imported")
     names.push("public")
-    let atoms = runtime_atoms(names)
+    let mut atoms = runtime_atoms(names)
     let _ = atoms.new_symbol("dwu118")
 
-    let constants = Vec[ScriptValue].with_capacity(3)
+    let mut constants = Vec[ScriptValue].with_capacity(3)
     constants.push(ScriptValue.from_int(42))
     constants.push(ScriptValue.from_atom(2))
     constants.push(ScriptValue.from_symbol(0))
 
-    let imports = Vec[ImportBinding].with_capacity(1)
+    let mut imports = Vec[ImportBinding].with_capacity(1)
     imports.push(ImportBinding {
         spec_atom: 3,
         imported_atom: 4,
@@ -424,17 +393,17 @@ fn test_valid_runtime_module() -> void {
         is_json: false,
         is_namespace: false,
     })
-    let exports = Vec[ExportBinding].with_capacity(1)
+    let mut exports = Vec[ExportBinding].with_capacity(1)
     exports.push(ExportBinding { exported_atom: 5, local_atom: 2 })
 
-    let funcs = Vec[CompiledFunc].with_capacity(3)
+    let mut funcs = Vec[CompiledFunc].with_capacity(3)
     let instantiate_code = two_instr(
         O_CLOSURE, 0, 0, 0, 1,
         O_RETURN, 0, 0, 0, 0,
     )
     funcs.push(compiled_func(2, 0, 2, instantiate_code))
 
-    let helper_upvals = Vec[UpvalDesc].with_capacity(1)
+    let mut helper_upvals = Vec[UpvalDesc].with_capacity(1)
     helper_upvals.push(UpvalDesc { is_local: true, index: 1 })
     let helper_code = two_instr(
         O_LOAD_UNDEF, 0, 0, 0, 0,
@@ -442,14 +411,13 @@ fn test_valid_runtime_module() -> void {
     )
     funcs.push(compiled_func_with_upvalues(1, 0, 1, helper_code, helper_upvals))
 
-    let main_code = Vec[Instr].with_capacity(3)
+    let mut main_code = Vec[Instr].with_capacity(3)
     main_code.push(Instr.make(O_LOAD_CONST, 0, 0, 0, 0))
     main_code.push(Instr.make(O_GET_PROP_IC, 1, 0, 0, 3))
     main_code.push(Instr.make(O_RETURN, 1, 0, 0, 0))
     funcs.push(compiled_func(2, 0, 2, main_code))
 
     let module = runtime_module(atoms, constants, funcs, imports, exports, Some(0), 2, 1)
-    defer module.destroy()
     let report = expect_runtime_ok(module, "valid runtime")
     assert_msg(report.functions == 3, "runtime function count")
     assert_msg(report.instructions == 7, "runtime instruction count")
@@ -460,16 +428,15 @@ fn test_valid_runtime_module() -> void {
 }
 
 fn test_runtime_reference_rejections() -> void {
-    let bad_constant_module = one_function_module(one_instr(O_RETURN, 0, 0, 0, 0), 1)
+    let mut bad_constant_module = one_function_module(one_instr(O_RETURN, 0, 0, 0, 0), 1)
     bad_constant_module.constants.push(ScriptValue.from_atom(9))
-    defer bad_constant_module.destroy()
     expect_runtime_error(
         bad_constant_module,
         "invalid_reference",
         "runtime constant atom",
     )
 
-    let object_constant_module = one_function_module(one_instr(O_RETURN, 0, 0, 0, 0), 1)
+    let mut object_constant_module = one_function_module(one_instr(O_RETURN, 0, 0, 0, 0), 1)
     object_constant_module.constants.push(ScriptValue {
         tag: 8,
         flags: 0,
@@ -477,17 +444,16 @@ fn test_runtime_reference_rejections() -> void {
         aux: 0,
         payload: 0,
     })
-    defer object_constant_module.destroy()
     expect_runtime_error(
         object_constant_module,
         "invalid_constant",
         "runtime object constant",
     )
 
-    let names = Vec[String].with_capacity(1)
+    let mut names = Vec[String].with_capacity(1)
     names.push("main")
     let atoms = runtime_atoms(names)
-    let funcs = Vec[CompiledFunc].with_capacity(1)
+    let mut funcs = Vec[CompiledFunc].with_capacity(1)
     funcs.push(compiled_func(9, 0, 1, one_instr(O_RETURN, 0, 0, 0, 0)))
     let bad_name = runtime_module(
         atoms,
@@ -499,7 +465,6 @@ fn test_runtime_reference_rejections() -> void {
         0,
         0,
     )
-    defer bad_name.destroy()
     expect_runtime_error(bad_name, "invalid_reference", "runtime function name atom")
 
     reject_runtime_instruction(
@@ -534,19 +499,18 @@ fn test_runtime_reference_rejections() -> void {
     )
 
     let ic_module = one_function_module(one_instr(O_GET_PROP_IC, 0, 0, 1, 0), 1)
-    defer ic_module.destroy()
     expect_runtime_error(ic_module, "invalid_inline_cache", "runtime IC slot")
     println("runtime reference rejections ok")
 }
 
 fn test_runtime_module_table_rejections() -> void {
-    let names = Vec[String].with_capacity(2)
+    let mut names = Vec[String].with_capacity(2)
     names.push("main")
     names.push("public")
     let atoms = runtime_atoms(names)
-    let funcs = Vec[CompiledFunc].with_capacity(1)
+    let mut funcs = Vec[CompiledFunc].with_capacity(1)
     funcs.push(compiled_func(0, 0, 1, one_instr(O_RETURN, 0, 0, 0, 0)))
-    let imports = Vec[ImportBinding].with_capacity(1)
+    let mut imports = Vec[ImportBinding].with_capacity(1)
     imports.push(ImportBinding {
         spec_atom: 9,
         imported_atom: 0,
@@ -564,16 +528,15 @@ fn test_runtime_module_table_rejections() -> void {
         0,
         0,
     )
-    defer bad_import.destroy()
     expect_runtime_error(bad_import, "invalid_reference", "runtime import atom")
 
-    let names2 = Vec[String].with_capacity(2)
+    let mut names2 = Vec[String].with_capacity(2)
     names2.push("main")
     names2.push("public")
     let atoms2 = runtime_atoms(names2)
-    let funcs2 = Vec[CompiledFunc].with_capacity(1)
+    let mut funcs2 = Vec[CompiledFunc].with_capacity(1)
     funcs2.push(compiled_func(0, 0, 1, one_instr(O_RETURN, 0, 0, 0, 0)))
-    let exports = Vec[ExportBinding].with_capacity(2)
+    let mut exports = Vec[ExportBinding].with_capacity(2)
     exports.push(ExportBinding { exported_atom: 1, local_atom: 0 })
     exports.push(ExportBinding { exported_atom: 1, local_atom: 0 })
     let duplicate_export = runtime_module(
@@ -586,19 +549,18 @@ fn test_runtime_module_table_rejections() -> void {
         0,
         0,
     )
-    defer duplicate_export.destroy()
     expect_runtime_error(
         duplicate_export,
         "invalid_export",
         "runtime duplicate export",
     )
 
-    let names3 = Vec[String].with_capacity(1)
+    let mut names3 = Vec[String].with_capacity(1)
     names3.push("main")
     let atoms3 = runtime_atoms(names3)
-    let funcs3 = Vec[CompiledFunc].with_capacity(1)
+    let mut funcs3 = Vec[CompiledFunc].with_capacity(1)
     funcs3.push(compiled_func(0, 0, 1, one_instr(O_RETURN, 0, 0, 0, 0)))
-    let empty_exports = Vec[ExportBinding].with_capacity(1)
+    let mut empty_exports = Vec[ExportBinding].with_capacity(1)
     empty_exports.push(ExportBinding { exported_atom: 0, local_atom: 0 })
     let empty_export = runtime_module(
         atoms3,
@@ -610,23 +572,22 @@ fn test_runtime_module_table_rejections() -> void {
         0,
         0,
     )
-    defer empty_export.destroy()
     expect_runtime_error(empty_export, "invalid_export", "runtime empty export")
     println("runtime module table rejections ok")
 }
 
 fn test_runtime_closure_and_entry_checks() -> void {
-    let names = Vec[String].with_capacity(2)
+    let mut names = Vec[String].with_capacity(2)
     names.push("root")
     names.push("child")
     let atoms = runtime_atoms(names)
-    let funcs = Vec[CompiledFunc].with_capacity(2)
+    let mut funcs = Vec[CompiledFunc].with_capacity(2)
     funcs.push(compiled_func(0, 0, 1, two_instr(
         O_CLOSURE, 0, 0, 0, 1,
         O_RETURN, 0, 0, 0, 0,
     ),
     ))
-    let bad_local = Vec[UpvalDesc].with_capacity(1)
+    let mut bad_local = Vec[UpvalDesc].with_capacity(1)
     bad_local.push(UpvalDesc { is_local: true, index: 5 })
     funcs.push(compiled_func_with_upvalues(
         1,
@@ -645,20 +606,19 @@ fn test_runtime_closure_and_entry_checks() -> void {
         0,
         0,
     )
-    defer bad_capture.destroy()
     expect_runtime_error(bad_capture, "invalid_operand", "runtime local capture")
 
-    let names2 = Vec[String].with_capacity(2)
+    let mut names2 = Vec[String].with_capacity(2)
     names2.push("root")
     names2.push("child")
     let atoms2 = runtime_atoms(names2)
-    let funcs2 = Vec[CompiledFunc].with_capacity(2)
+    let mut funcs2 = Vec[CompiledFunc].with_capacity(2)
     funcs2.push(compiled_func(0, 0, 1, two_instr(
         O_CLOSURE, 0, 0, 0, 1,
         O_RETURN, 0, 0, 0, 0,
     ),
     ))
-    let bad_parent = Vec[UpvalDesc].with_capacity(1)
+    let mut bad_parent = Vec[UpvalDesc].with_capacity(1)
     bad_parent.push(UpvalDesc { is_local: false, index: 0 })
     funcs2.push(compiled_func_with_upvalues(
         1,
@@ -677,19 +637,18 @@ fn test_runtime_closure_and_entry_checks() -> void {
         0,
         0,
     )
-    defer bad_parent_capture.destroy()
     expect_runtime_error(
         bad_parent_capture,
         "invalid_upvalue",
         "runtime parent upvalue capture",
     )
 
-    let names3 = Vec[String].with_capacity(3)
+    let mut names3 = Vec[String].with_capacity(3)
     names3.push("root")
     names3.push("a")
     names3.push("b")
     let atoms3 = runtime_atoms(names3)
-    let funcs3 = Vec[CompiledFunc].with_capacity(3)
+    let mut funcs3 = Vec[CompiledFunc].with_capacity(3)
     funcs3.push(compiled_func(0, 0, 1, two_instr(
         O_CLOSURE, 0, 0, 0, 1,
         O_RETURN, 0, 0, 0, 0,
@@ -715,13 +674,11 @@ fn test_runtime_closure_and_entry_checks() -> void {
         0,
         0,
     )
-    defer cycle.destroy()
     expect_runtime_error(cycle, "reference_cycle", "runtime closure cycle")
 
-    let orphan_module = one_function_module(one_instr(O_RETURN, 0, 0, 0, 0), 1)
+    let mut orphan_module = one_function_module(one_instr(O_RETURN, 0, 0, 0, 0), 1)
     let orphan_code = one_instr(O_RETURN, 0, 0, 0, 0)
     orphan_module.funcs.push(compiled_func(0, 0, 1, orphan_code))
-    defer orphan_module.destroy()
     expect_runtime_error(
         orphan_module,
         "invalid_reference",
@@ -730,7 +687,6 @@ fn test_runtime_closure_and_entry_checks() -> void {
 
     let mut bad_entry = one_function_module(one_instr(O_RETURN, 0, 0, 0, 0), 1)
     bad_entry.entry_func = 5
-    defer bad_entry.destroy()
     expect_runtime_error(bad_entry, "invalid_entry_point", "runtime entry index")
     println("runtime closure and entry checks ok")
 }
@@ -808,24 +764,21 @@ fn test_runtime_cfg_and_register_checks() -> void {
     )
 
     let empty_module = one_function_module(Vec[Instr].new(), 1)
-    defer empty_module.destroy()
     expect_runtime_error(empty_module, "invalid_fallthrough", "runtime empty code")
 
-    let join_mismatch = Vec[Instr].with_capacity(5)
+    let mut join_mismatch = Vec[Instr].with_capacity(5)
     join_mismatch.push(Instr.make(O_LOAD_BOOL, 0, 1, 0, 0))
     join_mismatch.push(Instr.make(O_JUMP_IF_FALSE, 0, 0, 0, 3))
     join_mismatch.push(Instr.make(O_PUSH_TRY, 0, 65535, 65535, 0))
     join_mismatch.push(Instr.make(0, 0, 0, 0, 0))
     join_mismatch.push(Instr.make(O_RETURN, 0, 0, 0, 0))
     let join_module = one_function_module(join_mismatch, 1)
-    defer join_module.destroy()
     expect_runtime_error(join_module, "stack_mismatch", "runtime stack join")
     println("runtime CFG and register checks ok")
 }
 
 fn test_limits_and_hard_bounds() -> void {
     let module = make_wire_module(simple_wire_code())
-    defer module.destroy()
 
     let mut instruction_limits = VerifierLimits.canonical()
     instruction_limits.max_instructions = 1
@@ -889,7 +842,6 @@ fn test_limits_and_hard_bounds() -> void {
     }
 
     let runtime = one_function_module(one_instr(O_RETURN, 0, 0, 0, 0), 1)
-    defer runtime.destroy()
     let mut function_limits = VerifierLimits.canonical()
     function_limits.max_functions = 0
     match verify_script_module_with_limits(runtime, function_limits) {
@@ -925,7 +877,6 @@ fn test_limits_and_hard_bounds() -> void {
         O_RETURN, 0, 0, 0, 0,
     )
     let handler_module = one_function_module(handler_code, 1)
-    defer handler_module.destroy()
     let mut handler_limits = VerifierLimits.canonical()
     handler_limits.max_exception_handlers = 0
     match verify_script_module_with_limits(handler_module, handler_limits) {
@@ -936,17 +887,17 @@ fn test_limits_and_hard_bounds() -> void {
         ),
     }
 
-    let names = Vec[String].with_capacity(2)
+    let mut names = Vec[String].with_capacity(2)
     names.push("root")
     names.push("child")
     let atoms = runtime_atoms(names)
-    let funcs = Vec[CompiledFunc].with_capacity(2)
+    let mut funcs = Vec[CompiledFunc].with_capacity(2)
     funcs.push(compiled_func(0, 0, 1, two_instr(
         O_CLOSURE, 0, 0, 0, 1,
         O_RETURN, 0, 0, 0, 0,
     ),
     ))
-    let capture = Vec[UpvalDesc].with_capacity(1)
+    let mut capture = Vec[UpvalDesc].with_capacity(1)
     capture.push(UpvalDesc { is_local: true, index: 0 })
     funcs.push(compiled_func_with_upvalues(
         1,
@@ -965,7 +916,6 @@ fn test_limits_and_hard_bounds() -> void {
         0,
         0,
     )
-    defer closure_module.destroy()
 
     let mut upvalue_limits = VerifierLimits.canonical()
     upvalue_limits.max_upvalues = 0
@@ -992,7 +942,6 @@ fn test_limits_and_hard_bounds() -> void {
         1,
     )
     ic_module.total_ic_slots = 1
-    defer ic_module.destroy()
     let mut ic_limits = VerifierLimits.canonical()
     ic_limits.max_ic_slots = 0
     match verify_script_module_with_limits(ic_module, ic_limits) {
@@ -1014,7 +963,6 @@ fn test_limits_and_hard_bounds() -> void {
         is_json: false,
         is_namespace: false,
     })
-    defer import_module.destroy()
     let mut import_limits = VerifierLimits.canonical()
     import_limits.max_imports = 0
     match verify_script_module_with_limits(import_module, import_limits) {
@@ -1033,7 +981,6 @@ fn test_limits_and_hard_bounds() -> void {
         exported_atom: 0,
         local_atom: 0,
     })
-    defer export_module.destroy()
     let mut export_limits = VerifierLimits.canonical()
     export_limits.max_exports = 0
     match verify_script_module_with_limits(export_module, export_limits) {
@@ -1051,32 +998,30 @@ fn test_property_operands() -> void {
         O_DEFINE_PROP, 0, 0, 0, 7,
         O_RETURN, 0, 0, 0, 0,
     )
-    let module = one_function_module(code, 1)
-    defer module.destroy()
+    let mut module = one_function_module(code, 1)
     expect_runtime_ok(module, "data-property attributes")
-    let _ = code.set(0, Instr.make(O_DEFINE_PROP, 0, 0, 0, 15))
+    let _ = module.funcs.as_mut_slice()[0].code.set(0, Instr.make(O_DEFINE_PROP, 0, 0, 0, 15))
     expect_runtime_error(module, "invalid_operand", "data property cannot use accessor bit")
-    let _ = code.set(0, Instr.make(O_DEFINE_PROP, 0, 0, 0, 32))
+    let _ = module.funcs.as_mut_slice()[0].code.set(0, Instr.make(O_DEFINE_PROP, 0, 0, 0, 32))
     expect_runtime_error(module, "invalid_operand", "data property cannot use an unknown bit")
-    let _ = code.set(0, Instr.make(O_DEFINE_ACCESSOR, 0, 0, 0, 1))
+    let _ = module.funcs.as_mut_slice()[0].code.set(0, Instr.make(O_DEFINE_ACCESSOR, 0, 0, 0, 1))
     expect_runtime_ok(module, "accessors use their dedicated opcode")
 
-    let ic_code = Vec[Instr].with_capacity(3)
+    let mut ic_code = Vec[Instr].with_capacity(3)
     ic_code.push(Instr.make(O_GET_PROP_IC, 0, 0, 0, 0))
     ic_code.push(Instr.make(O_SET_PROP_IC, 0, 0, 1, 1))
     ic_code.push(Instr.make(O_RETURN, 0, 0, 0, 0))
     let mut ic_module = one_function_module(ic_code, 1)
     ic_module.total_ic_slots = 2
     let _ = ic_module.atoms.intern("other")
-    defer ic_module.destroy()
     expect_runtime_ok(ic_module, "separate cache slots for reads and writes")
-    let _ = ic_code.set(1, Instr.make(O_SET_PROP_IC, 0, 0, 0, 1))
+    let _ = ic_module.funcs.as_mut_slice()[0].code.set(1, Instr.make(O_SET_PROP_IC, 0, 0, 0, 1))
     expect_runtime_error(ic_module, "invalid_inline_cache", "cache slot shared by read and write")
-    let _ = ic_code.set(0, Instr.make(O_GET_PROP_IC, 0, 0, 65535, 0))
-    let _ = ic_code.set(1, Instr.make(O_SET_PROP_IC, 0, 0, 65535, 1))
+    let _ = ic_module.funcs.as_mut_slice()[0].code.set(0, Instr.make(O_GET_PROP_IC, 0, 0, 65535, 0))
+    let _ = ic_module.funcs.as_mut_slice()[0].code.set(1, Instr.make(O_SET_PROP_IC, 0, 0, 65535, 1))
     expect_runtime_ok(ic_module, "disabled cache sentinel can be reused")
 
-    let _ = ic_code.set(0, Instr.make(O_GET_PROP_IC, 0, 0, 0, 0))
+    let _ = ic_module.funcs.as_mut_slice()[0].code.set(0, Instr.make(O_GET_PROP_IC, 0, 0, 0, 0))
     let other_code = two_instr(
         O_GET_PROP_IC, 0, 0, 0, 0,
         O_RETURN, 0, 0, 0, 0,
@@ -1093,15 +1038,11 @@ fn test_execution_modes_and_empty_initializer() -> void {
         O_RETURN, 0, 0, 0, 0,
     )
     let mut module = one_function_module(code, 1)
-    defer module.destroy()
     expect_runtime_error(module, "invalid_operand", "sync entry cannot use async disposal")
-    let mut function = module.funcs.iter_get(0)
-    function.is_generator = true
-    let _ = module.funcs.set(0, function)
+    module.funcs.as_mut_slice()[0].is_generator = true
     expect_runtime_error(module, "invalid_operand", "generator flag cannot enable async entry")
-    function.is_generator = false
-    function.is_async = true
-    let _ = module.funcs.set(0, function)
+    module.funcs.as_mut_slice()[0].is_generator = false
+    module.funcs.as_mut_slice()[0].is_async = true
     expect_runtime_ok(module, "async entry supports async disposal")
 
     module.funcs.push(compiled_func(0, 0, 1, Vec[Instr].new()))
@@ -1116,19 +1057,15 @@ fn test_execution_modes_and_empty_initializer() -> void {
     let mut initializer = compiled_func(0, 0, 1, init_code)
     initializer.is_async = true
     initializer.is_generator = true
-    let old_code = module.funcs.iter_get(1).code
-    let old_upvals = module.funcs.iter_get(1).upvals
     let _ = module.funcs.set(1, initializer)
-    old_code.destroy()
-    old_upvals.destroy()
     expect_runtime_error(module, "invalid_operand", "initializer always runs synchronously")
-    let _ = init_code.set(0, Instr.make(O_PUSH_ITER_CLOSE, 0, 0, 0, 0))
+    let _ = module.funcs.as_mut_slice()[1].code.set(0, Instr.make(O_PUSH_ITER_CLOSE, 0, 0, 0, 0))
     expect_runtime_error(
         module,
         "invalid_operand",
         "initializer cannot suspend in iterator cleanup",
     )
-    let _ = init_code.set(0, Instr.make(O_PUSH_DISPOSE, 0, 0, 0, 0))
+    let _ = module.funcs.as_mut_slice()[1].code.set(0, Instr.make(O_PUSH_DISPOSE, 0, 0, 0, 0))
     expect_runtime_ok(module, "sync disposal works in the initializer")
     println("execution modes and initializer ok")
 }
@@ -1136,7 +1073,7 @@ fn test_execution_modes_and_empty_initializer() -> void {
 fn test_closure_cleanup_modes() -> void {
     // Instructions emitted for:
     // (async function cleanup() { await using resource = null; })();
-    let entry_code = Vec[Instr].with_capacity(9)
+    let mut entry_code = Vec[Instr].with_capacity(9)
     entry_code.push(Instr.make(O_LOAD_UNDEF, 0, 0, 0, 0))
     entry_code.push(Instr.make(O_LOAD_UNDEF, 1, 0, 0, 0))
     entry_code.push(Instr.make(O_CLOSURE, 2, 0, 0, 1))
@@ -1147,9 +1084,8 @@ fn test_closure_cleanup_modes() -> void {
     entry_code.push(Instr.make(O_MOVE, 0, 3, 0, 0))
     entry_code.push(Instr.make(O_RETURN, 0, 0, 0, 0))
     let mut module = one_function_module(entry_code, 5)
-    defer module.destroy()
 
-    let code = Vec[Instr].with_capacity(7)
+    let mut code = Vec[Instr].with_capacity(7)
     code.push(Instr.make(O_LOAD_UNINIT, 0, 0, 0, 0))
     code.push(Instr.make(O_LOAD_NULL, 1, 0, 0, 0))
     code.push(Instr.make(O_MOVE, 0, 1, 0, 0))
@@ -1164,24 +1100,22 @@ fn test_closure_cleanup_modes() -> void {
     module.instantiate_func = Some(2)
 
     expect_runtime_ok(module, "await using in an ordinary async function")
-    cleanup.is_async = false
-    let _ = module.funcs.set(1, cleanup)
+    module.funcs.as_mut_slice()[1].is_async = false
     expect_runtime_error(module, "invalid_operand", "sync closure cannot use async disposal")
 
-    let _ = code.set(3, Instr.make(O_PUSH_ITER_CLOSE, 1, 0, 0, 0))
+    let _ = module.funcs.as_mut_slice()[1].code.set(3, Instr.make(O_PUSH_ITER_CLOSE, 1, 0, 0, 0))
     expect_runtime_error(
         module,
         "invalid_operand",
         "sync closure cannot use async iterator cleanup",
     )
-    cleanup.is_async = true
-    let _ = module.funcs.set(1, cleanup)
+    module.funcs.as_mut_slice()[1].is_async = true
     expect_runtime_ok(module, "async iterator cleanup in an async closure")
     println("closure cleanup modes ok")
 }
 
 fn test_unwind_saved_dispose_depth() -> void {
-    let code = Vec[Instr].with_capacity(7)
+    let mut code = Vec[Instr].with_capacity(7)
     code.push(Instr.make(O_PUSH_TRY, 0, 65535, 65535, 0))
     code.push(Instr.make(O_PUSH_DISPOSE, 0, 0, 0, 0))
     code.push(Instr.make(O_PUSH_TRY, 0, 65535, 65535, 0))
@@ -1189,18 +1123,17 @@ fn test_unwind_saved_dispose_depth() -> void {
     code.push(Instr.make(O_RUN_DISPOSE, 0, 0, 0, 0))
     code.push(Instr.make(O_POP_TRY, 0, 0, 0, 0))
     code.push(Instr.make(O_RETURN, 0, 0, 0, 0))
-    let module = one_function_module(code, 1)
-    defer module.destroy()
+    let mut module = one_function_module(code, 1)
     expect_runtime_ok(module, "unwind can retain disposals below a crossed handler")
-    let _ = code.set(3, Instr.make(O_JUMP_UNWIND, 0, 1, 65535, 6))
+    let _ = module.funcs.as_mut_slice()[0].code.set(3, Instr.make(O_JUMP_UNWIND, 0, 1, 65535, 6))
     expect_runtime_error(module, "invalid_stack_depth", "outer handler drains the requested depth")
-    let _ = code.set(3, Instr.make(O_JUMP_UNWIND, 0, 0, 65535, 6))
+    let _ = module.funcs.as_mut_slice()[0].code.set(3, Instr.make(O_JUMP_UNWIND, 0, 0, 65535, 6))
     expect_runtime_ok(module, "unwind reaches destination at post-drain depth")
     println("unwind saved dispose depth ok")
 }
 
 fn test_handler_joins() -> void {
-    let code = Vec[Instr].with_capacity(15)
+    let mut code = Vec[Instr].with_capacity(15)
     code.push(Instr.make(O_JUMP_IF_FALSE, 0, 0, 0, 4))
     code.push(Instr.make(O_PUSH_DISPOSE, 0, 0, 0, 0))
     code.push(Instr.make(O_PUSH_TRY, 0, 9, 11, 0))
@@ -1216,44 +1149,42 @@ fn test_handler_joins() -> void {
     code.push(Instr.make(O_END_FINALLY, 0, 0, 0, 0))
     code.push(Instr.make(O_POP_TRY, 0, 0, 0, 0))
     code.push(Instr.make(O_RETURN, 0, 0, 0, 0))
-    let module = one_function_module(code, 2)
-    defer module.destroy()
+    let mut module = one_function_module(code, 2)
     expect_runtime_ok(module, "equivalent handlers reach a shared pop")
 
-    let _ = code.set(5, Instr.make(O_PUSH_TRY, 0, 13, 11, 0))
+    let _ = module.funcs.as_mut_slice()[0].code.set(5, Instr.make(O_PUSH_TRY, 0, 13, 11, 0))
     expect_runtime_error(module, "stack_mismatch", "different catch targets at join")
-    let _ = code.set(5, Instr.make(O_PUSH_TRY, 0, 9, 12, 0))
+    let _ = module.funcs.as_mut_slice()[0].code.set(5, Instr.make(O_PUSH_TRY, 0, 9, 12, 0))
     expect_runtime_error(module, "stack_mismatch", "different finally targets at join")
-    let _ = code.set(5, Instr.make(O_PUSH_TRY, 1, 9, 11, 0))
+    let _ = module.funcs.as_mut_slice()[0].code.set(5, Instr.make(O_PUSH_TRY, 1, 9, 11, 0))
     expect_runtime_error(module, "stack_mismatch", "different catch registers at join")
 
-    let _ = code.set(2, Instr.make(O_PUSH_ITER_CLOSE, 0, 65535, 0, 0))
-    let _ = code.set(5, Instr.make(O_PUSH_ITER_CLOSE, 0, 65535, 0, 0))
+    let _ = module.funcs.as_mut_slice()[0].code.set(2, Instr.make(O_PUSH_ITER_CLOSE, 0, 65535, 0, 0))
+    let _ = module.funcs.as_mut_slice()[0].code.set(5, Instr.make(O_PUSH_ITER_CLOSE, 0, 65535, 0, 0))
     expect_runtime_ok(module, "equivalent iterator handlers reach a shared pop")
-    let _ = code.set(5, Instr.make(O_PUSH_ITER_CLOSE, 1, 65535, 0, 0))
+    let _ = module.funcs.as_mut_slice()[0].code.set(5, Instr.make(O_PUSH_ITER_CLOSE, 1, 65535, 0, 0))
     expect_runtime_error(module, "stack_mismatch", "different iterator registers at join")
-    let _ = code.set(5, Instr.make(O_PUSH_TRY, 0, 65535, 65535, 0))
+    let _ = module.funcs.as_mut_slice()[0].code.set(5, Instr.make(O_PUSH_TRY, 0, 65535, 65535, 0))
     expect_runtime_error(module, "stack_mismatch", "different handler types at join")
 
-    let _ = code.set(2, Instr.make(O_PUSH_TRY, 0, 65535, 65535, 0))
-    let _ = code.set(4, Instr.make(O_PUSH_TRY, 0, 65535, 65535, 0))
-    let _ = code.set(5, Instr.make(O_PUSH_DISPOSE, 0, 0, 0, 0))
+    let _ = module.funcs.as_mut_slice()[0].code.set(2, Instr.make(O_PUSH_TRY, 0, 65535, 65535, 0))
+    let _ = module.funcs.as_mut_slice()[0].code.set(4, Instr.make(O_PUSH_TRY, 0, 65535, 65535, 0))
+    let _ = module.funcs.as_mut_slice()[0].code.set(5, Instr.make(O_PUSH_DISPOSE, 0, 0, 0, 0))
     expect_runtime_error(module, "stack_mismatch", "different saved dispose depths at join")
     println("handler joins ok")
 }
 
 fn test_finally_completions() -> void {
-    let code = Vec[Instr].with_capacity(3)
+    let mut code = Vec[Instr].with_capacity(3)
     code.push(Instr.make(O_PUSH_TRY, 0, 65535, 2, 0))
     code.push(Instr.make(O_RETURN, 0, 0, 0, 0))
     code.push(Instr.make(O_END_FINALLY, 0, 0, 0, 0))
-    let module = one_function_module(code, 1)
-    defer module.destroy()
+    let mut module = one_function_module(code, 1)
     expect_runtime_ok(module, "terminal finally resumes return")
-    let _ = code.set(1, Instr.make(O_THROW, 0, 0, 0, 0))
+    let _ = module.funcs.as_mut_slice()[0].code.set(1, Instr.make(O_THROW, 0, 0, 0, 0))
     expect_runtime_ok(module, "terminal finally resumes throw")
 
-    let shared = Vec[Instr].with_capacity(7)
+    let mut shared = Vec[Instr].with_capacity(7)
     shared.push(Instr.make(O_JUMP_IF_FALSE, 0, 0, 0, 3))
     shared.push(Instr.make(O_PUSH_TRY, 0, 65535, 5, 0))
     shared.push(Instr.make(O_RETURN, 0, 0, 0, 0))
@@ -1261,10 +1192,9 @@ fn test_finally_completions() -> void {
     shared.push(Instr.make(O_JUMP_UNWIND, 0, 0, 65535, 6))
     shared.push(Instr.make(O_END_FINALLY, 0, 0, 0, 0))
     shared.push(Instr.make(O_RETURN, 0, 0, 0, 0))
-    let shared_module = one_function_module(shared, 1)
-    defer shared_module.destroy()
+    let mut shared_module = one_function_module(shared, 1)
     expect_runtime_ok(shared_module, "shared finally resumes return and jump from separate pushes")
-    let _ = shared.set(6, Instr.make(O_POP_TRY, 0, 0, 0, 0))
+    let _ = shared_module.funcs.as_mut_slice()[0].code.set(6, Instr.make(O_POP_TRY, 0, 0, 0, 0))
     expect_runtime_error(
         shared_module,
         "invalid_stack_depth",
@@ -1273,7 +1203,7 @@ fn test_finally_completions() -> void {
 
     // The nested finally must resume a jump through the outer finally. Its
     // target has a different control stack and appears before the outer END.
-    let nested = Vec[Instr].with_capacity(9)
+    let mut nested = Vec[Instr].with_capacity(9)
     nested.push(Instr.make(O_PUSH_TRY, 0, 65535, 8, 0))
     nested.push(Instr.make(O_PUSH_TRY, 0, 65535, 5, 0))
     nested.push(Instr.make(O_JUMP_IF_FALSE, 0, 0, 0, 4))
@@ -1283,24 +1213,22 @@ fn test_finally_completions() -> void {
     nested.push(Instr.make(O_NOP, 0, 0, 0, 0))
     nested.push(Instr.make(O_RETURN, 0, 0, 0, 0))
     nested.push(Instr.make(O_END_FINALLY, 0, 0, 0, 0))
-    let nested_module = one_function_module(nested, 1)
-    defer nested_module.destroy()
+    let mut nested_module = one_function_module(nested, 1)
     expect_runtime_ok(nested_module, "nested finally resumes both return and jump")
-    let _ = nested.set(7, Instr.make(O_POP_TRY, 0, 0, 0, 0))
+    let _ = nested_module.funcs.as_mut_slice()[0].code.set(7, Instr.make(O_POP_TRY, 0, 0, 0, 0))
     expect_runtime_error(
         nested_module,
         "invalid_stack_depth",
         "resumed jump reaches its destination",
     )
-    let _ = nested.set(7, Instr.make(O_RETURN, 0, 0, 0, 0))
-    let _ = nested.set(8, Instr.make(O_NOP, 0, 0, 0, 0))
+    let _ = nested_module.funcs.as_mut_slice()[0].code.set(7, Instr.make(O_RETURN, 0, 0, 0, 0))
+    let _ = nested_module.funcs.as_mut_slice()[0].code.set(8, Instr.make(O_NOP, 0, 0, 0, 0))
     expect_runtime_error(nested_module, "invalid_fallthrough", "finally with actual fallthrough")
     println("finally completions ok")
 }
 
 fn test_declared_wire_ceilings() -> void {
     let mut module = make_wire_module(simple_wire_code())
-    defer module.destroy()
     let mut ceilings = module.limits
     ceilings.max_constants = 1
     ceilings.max_instructions = 2
@@ -1313,14 +1241,12 @@ fn test_declared_wire_ceilings() -> void {
         assert_msg(false, "encode resource ceiling fixture")
         return
     }
-    defer encoded.destroy()
     let limits_offset = read_u32_at(encoded, 32 + 24 + 4) as i64
 
     ceilings.max_constants = 0
     module.limits = ceilings
     expect_wire_error(module, "limit_exceeded", "decoded module constant ceiling")
     let bytes = with_u32(encoded, limits_offset + 8, 0)
-    defer bytes.destroy()
     expect_bytes_error(bytes, "limit_exceeded", "encoded module constant ceiling")
 
     ceilings.max_constants = 1
@@ -1328,7 +1254,6 @@ fn test_declared_wire_ceilings() -> void {
     module.limits = ceilings
     expect_wire_error(module, "limit_exceeded", "decoded module instruction ceiling")
     let short_code = with_u32(encoded, limits_offset + 12, 1)
-    defer short_code.destroy()
     expect_bytes_error(short_code, "limit_exceeded", "encoded module instruction ceiling")
 
     ceilings.max_instructions = 2
@@ -1336,7 +1261,6 @@ fn test_declared_wire_ceilings() -> void {
     module.limits = ceilings
     expect_wire_error(module, "limit_exceeded", "decoded module stack ceiling")
     let short_stack = with_u32(encoded, limits_offset, 7)
-    defer short_stack.destroy()
     expect_bytes_error(short_stack, "limit_exceeded", "encoded module stack ceiling")
 
     ceilings.max_stack = 8
@@ -1344,12 +1268,11 @@ fn test_declared_wire_ceilings() -> void {
     module.limits = ceilings
     expect_wire_error(module, "limit_exceeded", "decoded module local ceiling")
     let short_locals = with_u32(encoded, limits_offset + 4, 7)
-    defer short_locals.destroy()
     expect_bytes_error(short_locals, "limit_exceeded", "encoded module local ceiling")
 
     ceilings.max_locals = 8
     module.limits = ceilings
-    let second_code = Vec[Instruction].with_capacity(1)
+    let mut second_code = Vec[Instruction].with_capacity(1)
     second_code.push(Instruction.make(O_RETURN, 0, 0, 0, 0))
     module.functions.push(WireFunction.create("second", 0, 8, 8, second_code))
     expect_wire_error(
@@ -1362,12 +1285,10 @@ fn test_declared_wire_ceilings() -> void {
 
 fn test_fuzz_robustness() -> void {
     let module = make_wire_module(simple_wire_code())
-    defer module.destroy()
     let encoded = encode_bytecode(module) catch {
         assert_msg(false, "encode fuzz fixture")
         return
     }
-    defer encoded.destroy()
 
     let mut index = 0
     while index < encoded.len() {
@@ -1378,13 +1299,12 @@ fn test_fuzz_robustness() -> void {
             Ok(_) => {},
             Err(_) => {},
         }
-        mutated.destroy()
         index += 1
     }
 
     let mut opcode: i64 = 0
     while opcode < 256 {
-        let code = Vec[Instruction].with_capacity(2)
+        let mut code = Vec[Instruction].with_capacity(2)
         code.push(Instruction.make(opcode as u8, 0, 0, 0, 0))
         code.push(Instruction.make(O_RETURN, 0, 0, 0, 0))
         let candidate = make_wire_module(code)
@@ -1392,7 +1312,6 @@ fn test_fuzz_robustness() -> void {
             Ok(_) => {},
             Err(_) => {},
         }
-        candidate.destroy()
         opcode += 1
     }
     println("fuzz robustness ok")

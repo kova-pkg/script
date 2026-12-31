@@ -1,0 +1,1304 @@
+//! Pure Kova 0.5.2 KBC1 v1.0 wire-format codec inside `package x.script`.
+//!
+//! Uses `std.bytes.Bytes` and bit-preserving `builtin.bitcast[u64]` /
+//! `builtin.bitcast[f64]` conversions with zero legacy `ByteBuffer` or C math
+//! (`ilogb`/`scalbn`/`copysign`) dependencies.
+//!
+//! Wire layout (little-endian fixed-width integers):
+//! - Header (32B): magic `KBC1`, version `1.0`, flags `0`, section count `5`,
+//!   directory entry size `24`, total file size, directory offset `32`,
+//!   payload offset `152`, reserved `0`.
+//! - Directory (5 x 24 = 120B): strictly ascending kinds `SOURCE=1`, `LIMITS=2`,
+//!   `CONSTANTS=3`, `FUNCTIONS=4`, `CODE=5`, 8-byte aligned offsets, zero
+//!   padding only, exact EOF.
+
+package x.script
+
+import m1_module_types
+import std.bytes.{Bytes, BytesErr, from_utf8}
+import std.collections.{Vec}
+import std.math.{is_nan}
+import std.text.{byte_at, byte_len}
+
+// Minimal pure-Kova FIPS 180-4 SHA-256 (zero external/experimental deps).
+fn sha256_rotr(x: u32, n: u32) -> u32 {
+    return (x >> n) | (x << (32 - n))
+}
+
+fn sha256_k(i: i64) -> u32 {
+    if i == 0 { return 0x428a2f98 }
+    if i == 1 { return 0x71374491 }
+    if i == 2 { return 0xb5c0fbcf }
+    if i == 3 { return 0xe9b5dba5 }
+    if i == 4 { return 0x3956c25b }
+    if i == 5 { return 0x59f111f1 }
+    if i == 6 { return 0x923f82a4 }
+    if i == 7 { return 0xab1c5ed5 }
+    if i == 8 { return 0xd807aa98 }
+    if i == 9 { return 0x12835b01 }
+    if i == 10 { return 0x243185be }
+    if i == 11 { return 0x550c7dc3 }
+    if i == 12 { return 0x72be5d74 }
+    if i == 13 { return 0x80deb1fe }
+    if i == 14 { return 0x9bdc06a7 }
+    if i == 15 { return 0xc19bf174 }
+    if i == 16 { return 0xe49b69c1 }
+    if i == 17 { return 0xefbe4786 }
+    if i == 18 { return 0x0fc19dc6 }
+    if i == 19 { return 0x240ca1cc }
+    if i == 20 { return 0x2de92c6f }
+    if i == 21 { return 0x4a7484aa }
+    if i == 22 { return 0x5cb0a9dc }
+    if i == 23 { return 0x76f988da }
+    if i == 24 { return 0x983e5152 }
+    if i == 25 { return 0xa831c66d }
+    if i == 26 { return 0xb00327c8 }
+    if i == 27 { return 0xbf597fc7 }
+    if i == 28 { return 0xc6e00bf3 }
+    if i == 29 { return 0xd5a79147 }
+    if i == 30 { return 0x06ca6351 }
+    if i == 31 { return 0x14292967 }
+    if i == 32 { return 0x27b70a85 }
+    if i == 33 { return 0x2e1b2138 }
+    if i == 34 { return 0x4d2c6dfc }
+    if i == 35 { return 0x53380d13 }
+    if i == 36 { return 0x650a7354 }
+    if i == 37 { return 0x766a0abb }
+    if i == 38 { return 0x81c2c92e }
+    if i == 39 { return 0x92722c85 }
+    if i == 40 { return 0xa2bfe8a1 }
+    if i == 41 { return 0xa81a664b }
+    if i == 42 { return 0xc24b8b70 }
+    if i == 43 { return 0xc76c51a3 }
+    if i == 44 { return 0xd192e819 }
+    if i == 45 { return 0xd6990624 }
+    if i == 46 { return 0xf40e3585 }
+    if i == 47 { return 0x106aa070 }
+    if i == 48 { return 0x19a4c116 }
+    if i == 49 { return 0x1e376c08 }
+    if i == 50 { return 0x2748774c }
+    if i == 51 { return 0x34b0bcb5 }
+    if i == 52 { return 0x391c0cb3 }
+    if i == 53 { return 0x4ed8aa4a }
+    if i == 54 { return 0x5b9cca4f }
+    if i == 55 { return 0x682e6ff3 }
+    if i == 56 { return 0x748f82ee }
+    if i == 57 { return 0x78a5636f }
+    if i == 58 { return 0x84c87814 }
+    if i == 59 { return 0x8cc70208 }
+    if i == 60 { return 0x90befffa }
+    if i == 61 { return 0xa4506ceb }
+    if i == 62 { return 0xbef9a3f7 }
+    return 0xc67178f2
+}
+
+pub fn kbc_sha256_hex_slice(input: []u8) -> String {
+    let n = input.len()
+    let mut padded = Vec[u8].with_capacity(((n + 9 + 63) / 64) * 64)
+    let mut i = 0
+    while i < n {
+        padded.push(input[i])
+        i += 1
+    }
+    padded.push(0x80)
+    while (padded.len() % 64) != 56 {
+        padded.push(0)
+    }
+    let bit_len = (n as u64) * 8
+    let mut bi: u64 = 0
+    while bi < 8 {
+        padded.push(((bit_len >> ((7 - bi) * 8)) & 0xff) as u8)
+        bi += 1
+    }
+
+    let mut h0: u32 = 0x6a09e667
+    let mut h1: u32 = 0xbb67ae85
+    let mut h2: u32 = 0x3c6ef372
+    let mut h3: u32 = 0xa54ff53a
+    let mut h4: u32 = 0x510e527f
+    let mut h5: u32 = 0x9b05688c
+    let mut h6: u32 = 0x1f83d9ab
+    let mut h7: u32 = 0x5be0cd19
+
+    let mut w = Vec[u32].with_capacity(64)
+    let mut wi = 0
+    while wi < 64 {
+        w.push(0)
+        wi += 1
+    }
+
+    let p = padded.as_slice()
+    let mut off = 0
+    while off < p.len() {
+        let mut t = 0
+        while t < 16 {
+            let j = off + t * 4
+            let word = ((p[j] as u32) << 24) | ((p[j + 1] as u32) << 16) |
+                ((p[j + 2] as u32) << 8) | (p[j + 3] as u32)
+            let _ = w.set(t, word)
+            t += 1
+        }
+        while t < 64 {
+            let w15 = w.as_slice()[t - 15]
+            let w2 = w.as_slice()[t - 2]
+            let s0 = sha256_rotr(w15, 7) ^ sha256_rotr(w15, 18) ^ (w15 >> 3)
+            let s1 = sha256_rotr(w2, 17) ^ sha256_rotr(w2, 19) ^ (w2 >> 10)
+            let next = w.as_slice()[t - 16].wrapping_add(s0).wrapping_add(w.as_slice()[t - 7]).wrapping_add(s1)
+            let _ = w.set(t, next)
+            t += 1
+        }
+        let mut a = h0
+        let mut b = h1
+        let mut c = h2
+        let mut d = h3
+        let mut e = h4
+        let mut f = h5
+        let mut g = h6
+        let mut hh = h7
+        t = 0
+        while t < 64 {
+            let big_s1 = sha256_rotr(e, 6) ^ sha256_rotr(e, 11) ^ sha256_rotr(e, 25)
+            let ch = (e & f) ^ ((~e) & g)
+            let temp1 = hh.wrapping_add(big_s1).wrapping_add(ch).wrapping_add(sha256_k(t)).wrapping_add(w.as_slice()[t])
+            let big_s0 = sha256_rotr(a, 2) ^ sha256_rotr(a, 13) ^ sha256_rotr(a, 22)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let temp2 = big_s0.wrapping_add(maj)
+            hh = g
+            g = f
+            f = e
+            e = d.wrapping_add(temp1)
+            d = c
+            c = b
+            b = a
+            a = temp1.wrapping_add(temp2)
+            t += 1
+        }
+        h0 = h0.wrapping_add(a)
+        h1 = h1.wrapping_add(b)
+        h2 = h2.wrapping_add(c)
+        h3 = h3.wrapping_add(d)
+        h4 = h4.wrapping_add(e)
+        h5 = h5.wrapping_add(f)
+        h6 = h6.wrapping_add(g)
+        h7 = h7.wrapping_add(hh)
+        off += 64
+    }
+
+    let mut out = Bytes.with_capacity(64)
+    let words = [h0, h1, h2, h3, h4, h5, h6, h7]
+    let mut k = 0
+    while k < 8 {
+        let val = words[k]
+        let mut s: u32 = 28
+        while true {
+            let nib = ((val >> s) & 0x0f) as u8
+            let _ = out.push_byte(if nib < 10 { (48 + nib) as u8 } else { (87 + nib) as u8 })
+            if s == 0 { break }
+            s -= 4
+        }
+        k += 1
+    }
+    return out.to_str() catch { "" }
+}
+
+pub const KBC_MAGIC_0: u8 = 0x4b
+pub const KBC_MAGIC_1: u8 = 0x42
+pub const KBC_MAGIC_2: u8 = 0x43
+pub const KBC_MAGIC_3: u8 = 0x31
+pub const KBC_FORMAT_MAJOR: u16 = 1
+pub const KBC_FORMAT_MINOR: u16 = 0
+
+pub const KBC_HEADER_SIZE: i64 = 32
+pub const KBC_DIRECTORY_OFFSET: i64 = 32
+pub const KBC_DIRECTORY_ENTRY_SIZE: i64 = 24
+pub const KBC_SECTION_COUNT: i64 = 5
+pub const KBC_SECTION_ALIGNMENT: i64 = 8
+pub const KBC_PAYLOAD_OFFSET: i64 = 152
+pub const KBC_INSTRUCTION_WIRE_SIZE: i64 = 16
+pub const KBC_SOURCE_DIGEST_SIZE: i64 = 32
+pub const KBC_LIMITS_WIRE_SIZE: i64 = 32
+
+pub const KBC_SECTION_SOURCE: u16 = 1
+pub const KBC_SECTION_LIMITS: u16 = 2
+pub const KBC_SECTION_CONSTANTS: u16 = 3
+pub const KBC_SECTION_FUNCTIONS: u16 = 4
+pub const KBC_SECTION_CODE: u16 = 5
+
+pub const KBC_CONST_UNDEFINED: u8 = 0
+pub const KBC_CONST_NULL: u8 = 1
+pub const KBC_CONST_FALSE: u8 = 2
+pub const KBC_CONST_TRUE: u8 = 3
+pub const KBC_CONST_INT: u8 = 4
+pub const KBC_CONST_FLOAT: u8 = 5
+pub const KBC_CONST_STRING: u8 = 6
+
+pub const KBC_CANONICAL_NAN_BITS: u64 = 0x7ff8000000000000
+pub const KBC_MAX_URI_BYTES: i64 = 4096
+pub const KBC_MAX_NAME_BYTES: i64 = 4096
+pub const KBC_MAX_CONST_STR_BYTES: i64 = 4 * 1024 * 1024
+pub const KBC_MAX_SOURCE_LENGTH: u64 = 1024 * 1024 * 1024 * 1024
+pub const KBC_MAX_MEMORY_LIMIT_BYTES: u64 = 1024 * 1024 * 1024 * 1024
+pub const KBC_MAX_STACK_LIMIT: u32 = 1000000
+pub const KBC_MAX_LOCALS_LIMIT: u32 = 1000000
+pub const KBC_MAX_RECURSION_LIMIT: u32 = 1000000
+pub const KBC_HARD_MAX_FILE_BYTES: i64 = 64 * 1024 * 1024
+pub const KBC_HARD_MAX_CONSTANTS: i64 = 1000000
+pub const KBC_HARD_MAX_FUNCTIONS: i64 = 65535
+pub const KBC_HARD_MAX_INSTRUCTIONS: i64 = 8000000
+
+const I64_MAX_VAL: i64 = 9223372036854775807
+const U32_MAX_VAL: i64 = 4294967295
+const F64_EXP_MASK: u64 = 0x7ff0000000000000
+const F64_MANT_MASK: u64 = 0x000fffffffffffff
+
+pub struct KbcSourceIdentity {
+    pub uri: String,
+    pub sha256_hex: String,
+    pub source_length: u64,
+}
+
+impl KbcSourceIdentity {
+    pub fn from_bytes(uri: String, source: []u8) -> Result[KbcSourceIdentity, ModuleVerifyError] {
+        if !kbc_valid_uri(uri) {
+            return Err(ModuleVerifyError.make("invalid_uri", "source URI must be printable ASCII (1..=4096 bytes)"))
+        }
+        let len = source.len() as u64
+        if len > KBC_MAX_SOURCE_LENGTH {
+            return Err(ModuleVerifyError.make("limit_exceeded", "source length exceeds maximum"))
+        }
+        return Ok(KbcSourceIdentity {
+            uri: "" + uri,
+            sha256_hex: kbc_sha256_hex_slice(source),
+            source_length: len,
+        })
+    }
+
+    pub fn zero(uri: String) -> KbcSourceIdentity {
+        return KbcSourceIdentity {
+            uri: "" + uri,
+            sha256_hex: "0000000000000000000000000000000000000000000000000000000000000000",
+            source_length: 0,
+        }
+    }
+}
+
+@derive(BitwiseCopy)
+pub struct KbcResourceLimits {
+    pub max_stack: u32,
+    pub max_locals: u32,
+    pub max_constants: u32,
+    pub max_instructions: u32,
+    pub max_recursion: u32,
+    pub max_memory_bytes: u64,
+}
+
+impl KbcResourceLimits {
+    pub fn validate(self) -> Result[void, ModuleVerifyError] {
+        if self.max_stack == 0 || self.max_stack > KBC_MAX_STACK_LIMIT {
+            return Err(ModuleVerifyError.make("invalid_limits", "max_stack must be in 1..=1000000"))
+        }
+        if self.max_locals > KBC_MAX_LOCALS_LIMIT {
+            return Err(ModuleVerifyError.make("invalid_limits", "max_locals exceeds 1000000"))
+        }
+        if (self.max_constants as i64) > KBC_HARD_MAX_CONSTANTS {
+            return Err(ModuleVerifyError.make("invalid_limits", "max_constants exceeds hard limit"))
+        }
+        if (self.max_instructions as i64) > KBC_HARD_MAX_INSTRUCTIONS {
+            return Err(ModuleVerifyError.make("invalid_limits", "max_instructions exceeds hard limit"))
+        }
+        if self.max_recursion == 0 || self.max_recursion > KBC_MAX_RECURSION_LIMIT {
+            return Err(ModuleVerifyError.make("invalid_limits", "max_recursion must be in 1..=1000000"))
+        }
+        if self.max_memory_bytes == 0 || self.max_memory_bytes > KBC_MAX_MEMORY_LIMIT_BYTES {
+            return Err(ModuleVerifyError.make("invalid_limits", "max_memory_bytes is invalid"))
+        }
+        return Ok(void)
+    }
+}
+
+pub enum KbcWireConstant {
+    Undefined,
+    Null,
+    Bool(bool),
+    Int(i64),
+    FloatBits(u64),
+    Text(String),
+}
+
+@derive(BitwiseCopy)
+pub struct KbcWireInstr {
+    pub op: u8,
+    pub flags: u8,
+    pub a: u16,
+    pub b: u16,
+    pub c: u16,
+    pub imm: i64,
+}
+
+pub struct KbcWireFunction {
+    pub name: String,
+    pub flags: u16,
+    pub param_count: u32,
+    pub local_count: u32,
+    pub max_stack: u32,
+    pub code: Vec[KbcWireInstr],
+}
+
+pub struct KbcWireModule {
+    pub source: KbcSourceIdentity,
+    pub limits: KbcResourceLimits,
+    pub constants: Vec[KbcWireConstant],
+    pub functions: Vec[KbcWireFunction],
+}
+
+// Bit-preserving IEEE-754 binary64 conversions (pure Kova 0.5.2, zero C math).
+pub fn kbc_f64_to_canonical_bits(value: f64) -> u64 {
+    if is_nan(value) {
+        return KBC_CANONICAL_NAN_BITS
+    }
+    return builtin.bitcast[u64](value)
+}
+
+pub fn kbc_bits_to_f64(bits: u64) -> f64 {
+    return builtin.bitcast[f64](bits)
+}
+
+pub fn kbc_is_canonical_float_bits(bits: u64) -> bool {
+    let exp = bits & F64_EXP_MASK
+    let mant = bits & F64_MANT_MASK
+    if exp == F64_EXP_MASK && mant != 0 && bits != KBC_CANONICAL_NAN_BITS {
+        return false
+    }
+    return true
+}
+
+pub fn kbc_valid_uri(uri: String) -> bool {
+    let n = byte_len(uri)
+    if n <= 0 || n > KBC_MAX_URI_BYTES {
+        return false
+    }
+    let mut i = 0
+    while i < n {
+        let ch = byte_at(uri, i)
+        if ch <= 32 || ch >= 127 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+pub fn kbc_valid_sha256_hex(text: String) -> bool {
+    if byte_len(text) != KBC_SOURCE_DIGEST_SIZE * 2 {
+        return false
+    }
+    let mut i = 0
+    while i < KBC_SOURCE_DIGEST_SIZE * 2 {
+        let ch = byte_at(text, i)
+        if !((ch >= 48 && ch <= 57) || (ch >= 97 && ch <= 102)) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+pub fn kbc_valid_name(name: String) -> bool {
+    let n = byte_len(name)
+    if n <= 0 || n > KBC_MAX_NAME_BYTES {
+        return false
+    }
+    let mut i = 0
+    while i < n {
+        let ch = byte_at(name, i)
+        if ch == 0 || ch < 32 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+pub fn kbc_valid_const_text(text: String, max_bytes: i64) -> bool {
+    let n = byte_len(text)
+    if n < 0 || n > max_bytes {
+        return false
+    }
+    let mut i = 0
+    while i < n {
+        if byte_at(text, i) == 0 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn kbc_err_at(code: String, message: String, offset: i64) -> ModuleVerifyError {
+    return ModuleVerifyError {
+        code: code,
+        message: message,
+        function: -1,
+        instruction: -1,
+        byte_offset: offset,
+    }
+}
+
+fn kbc_checked_add(a: i64, b: i64) -> Result[i64, ModuleVerifyError] {
+    if a < 0 || b < 0 || a > I64_MAX_VAL - b {
+        return Err(kbc_err_at("integer_overflow", "checked addition overflow", -1))
+    }
+    return Ok(a + b)
+}
+
+fn kbc_align8(value: i64) -> Result[i64, ModuleVerifyError] {
+    if value < 0 {
+        return Err(kbc_err_at("integer_overflow", "negative alignment value", -1))
+    }
+    let rem = value % KBC_SECTION_ALIGNMENT
+    let pad = if rem == 0 { 0 } else { KBC_SECTION_ALIGNMENT - rem }
+    return kbc_checked_add(value, pad)
+}
+
+fn kbc_checked_u32(value: i64) -> Result[u32, ModuleVerifyError] {
+    if value < 0 || value > U32_MAX_VAL {
+        return Err(kbc_err_at("integer_overflow", "value does not fit in u32", -1))
+    }
+    return Ok(value as u32)
+}
+
+fn kbc_validate_decode_limits(limits: DecodeLimits) -> Result[void, ModuleVerifyError] {
+    if limits.max_file_bytes <= 0 || limits.max_file_bytes > KBC_HARD_MAX_FILE_BYTES {
+        return Err(ModuleVerifyError.make("invalid_limits", "host max_file_bytes must be in 1..=67108864"))
+    }
+    if limits.max_constants < 0 || limits.max_constants > KBC_HARD_MAX_CONSTANTS {
+        return Err(ModuleVerifyError.make("invalid_limits", "host max_constants exceeds hard cap"))
+    }
+    if limits.max_functions < 0 || limits.max_functions > KBC_HARD_MAX_FUNCTIONS {
+        return Err(ModuleVerifyError.make("invalid_limits", "host max_functions exceeds hard cap"))
+    }
+    if limits.max_instructions < 0 || limits.max_instructions > KBC_HARD_MAX_INSTRUCTIONS {
+        return Err(ModuleVerifyError.make("invalid_limits", "host max_instructions exceeds hard cap"))
+    }
+    if limits.max_string_bytes < 0 || limits.max_string_bytes > KBC_MAX_CONST_STR_BYTES {
+        return Err(ModuleVerifyError.make("invalid_limits", "host max_string_bytes exceeds hard cap"))
+    }
+    if limits.max_memory_bytes <= 0 || (limits.max_memory_bytes as u64) > KBC_MAX_MEMORY_LIMIT_BYTES {
+        return Err(ModuleVerifyError.make("invalid_limits", "host max_memory_bytes is invalid"))
+    }
+    return Ok(void)
+}
+
+fn kbc_bytes_err() -> ModuleVerifyError {
+    return ModuleVerifyError.make("out_of_memory", "allocation failed in KBC1 codec")
+}
+
+fn kbc_put_u8(mut out: Bytes, v: u8) -> Result[void, ModuleVerifyError] {
+    out.push_byte(v) catch { return Err(kbc_bytes_err()) }
+    return Ok(void)
+}
+
+fn kbc_put_u16(mut out: Bytes, v: u16) -> Result[void, ModuleVerifyError] {
+    kbc_put_u8(mut out, (v & 0xff) as u8)?
+    kbc_put_u8(mut out, ((v >> 8) & 0xff) as u8)?
+    return Ok(void)
+}
+
+fn kbc_put_u32(mut out: Bytes, v: u32) -> Result[void, ModuleVerifyError] {
+    kbc_put_u8(mut out, (v & 0xff) as u8)?
+    kbc_put_u8(mut out, ((v >> 8) & 0xff) as u8)?
+    kbc_put_u8(mut out, ((v >> 16) & 0xff) as u8)?
+    kbc_put_u8(mut out, ((v >> 24) & 0xff) as u8)?
+    return Ok(void)
+}
+
+fn kbc_put_u64(mut out: Bytes, v: u64) -> Result[void, ModuleVerifyError] {
+    let mut i: u64 = 0
+    while i < 8 {
+        kbc_put_u8(mut out, ((v >> (i * 8)) & 0xff) as u8)?
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn kbc_put_i64(mut out: Bytes, v: i64) -> Result[void, ModuleVerifyError] {
+    return kbc_put_u64(mut out, builtin.bitcast[u64](v))
+}
+
+fn kbc_put_str(mut out: Bytes, text: String) -> Result[void, ModuleVerifyError] {
+    out.append_str(text) catch { return Err(kbc_bytes_err()) }
+    return Ok(void)
+}
+
+fn kbc_put_slice(mut out: Bytes, src: []u8) -> Result[void, ModuleVerifyError] {
+    out.append_slice(src) catch { return Err(kbc_bytes_err()) }
+    return Ok(void)
+}
+
+fn kbc_pad_to(mut out: Bytes, target: i64) -> Result[void, ModuleVerifyError] {
+    if target < out.len() {
+        return Err(ModuleVerifyError.make("integer_overflow", "invalid padding target"))
+    }
+    while out.len() < target {
+        kbc_put_u8(mut out, 0)?
+    }
+    return Ok(void)
+}
+
+fn kbc_nibble(ch: i64) -> i64 {
+    if ch >= 48 && ch <= 57 { return ch - 48 }
+    if ch >= 97 && ch <= 102 { return ch - 87 }
+    return -1
+}
+
+fn kbc_hex_char(n: u8) -> u8 {
+    if n < 10 { return (48 + n) as u8 }
+    return (87 + n) as u8
+}
+
+fn kbc_put_digest_hex(mut out: Bytes, digest_hex: String) -> Result[void, ModuleVerifyError] {
+    if !kbc_valid_sha256_hex(digest_hex) {
+        return Err(ModuleVerifyError.make("invalid_header", "source digest must be 64 lowercase hex chars"))
+    }
+    let mut i = 0
+    while i < KBC_SOURCE_DIGEST_SIZE {
+        let hi = kbc_nibble(byte_at(digest_hex, i * 2))
+        let lo = kbc_nibble(byte_at(digest_hex, i * 2 + 1))
+        if hi < 0 || lo < 0 {
+            return Err(ModuleVerifyError.make("invalid_header", "invalid hex char in source digest"))
+        }
+        kbc_put_u8(mut out, ((hi << 4) | lo) as u8)?
+        i += 1
+    }
+    return Ok(void)
+}
+
+struct KbcReader {
+    pos: i64,
+    end: i64,
+}
+
+impl KbcReader {
+    fn open(input_len: i64, start: i64, end: i64) -> Result[KbcReader, ModuleVerifyError] {
+        if start < 0 || end < start || end > input_len {
+            return Err(kbc_err_at("invalid_header", "section slice out of bounds", start))
+        }
+        return Ok(KbcReader { pos: start, end: end })
+    }
+
+    fn remaining(self) -> i64 {
+        return self.end - self.pos
+    }
+
+    fn read_u8(mut self, data: []u8) -> Result[u8, ModuleVerifyError] {
+        if self.pos >= self.end {
+            return Err(kbc_err_at("truncated", "unexpected EOF", self.pos))
+        }
+        let v = data[self.pos]
+        self.pos += 1
+        return Ok(v)
+    }
+
+    fn read_u16(mut self, data: []u8) -> Result[u16, ModuleVerifyError] {
+        let b0 = self.read_u8(data)?
+        let b1 = self.read_u8(data)?
+        return Ok((b0 as u16) | ((b1 as u16) << 8))
+    }
+
+    fn read_u32(mut self, data: []u8) -> Result[u32, ModuleVerifyError] {
+        let b0 = self.read_u8(data)?
+        let b1 = self.read_u8(data)?
+        let b2 = self.read_u8(data)?
+        let b3 = self.read_u8(data)?
+        return Ok((b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | ((b3 as u32) << 24))
+    }
+
+    fn read_u64(mut self, data: []u8) -> Result[u64, ModuleVerifyError] {
+        let lo = self.read_u32(data)?
+        let hi = self.read_u32(data)?
+        return Ok((lo as u64) | ((hi as u64) << 32))
+    }
+
+    fn read_i64(mut self, data: []u8) -> Result[i64, ModuleVerifyError] {
+        let bits = self.read_u64(data)?
+        return Ok(builtin.bitcast[i64](bits))
+    }
+
+    fn read_utf8_no_nul(mut self, data: []u8, len: i64, max_len: i64) -> Result[String, ModuleVerifyError] {
+        if len < 0 {
+            return Err(kbc_err_at("invalid_header", "negative string length", self.pos))
+        }
+        if len > max_len {
+            return Err(kbc_err_at("limit_exceeded", "string exceeds maximum length", self.pos))
+        }
+        if len > self.remaining() {
+            return Err(kbc_err_at("truncated", "string extends past section end", self.pos))
+        }
+        let start = self.pos
+        let end = start + len
+        let mut i = start
+        while i < end {
+            if data[i] == 0 {
+                return Err(kbc_err_at("invalid_constant", "embedded NUL byte in UTF-8 string", i))
+            }
+            i += 1
+        }
+        let text = from_utf8(data[start..end]) catch err {
+            return match err {
+                BytesErr.OutOfMemory => Err(kbc_bytes_err()),
+                _ => Err(kbc_err_at("invalid_constant", "invalid UTF-8 byte sequence", start)),
+            }
+        }
+        self.pos = end
+        return Ok(text)
+    }
+
+    fn read_digest_hex(mut self, data: []u8) -> Result[String, ModuleVerifyError] {
+        if self.remaining() < KBC_SOURCE_DIGEST_SIZE {
+            return Err(kbc_err_at("truncated", "truncated SHA-256 digest", self.pos))
+        }
+        let mut hex_bytes = Bytes.try_with_capacity(KBC_SOURCE_DIGEST_SIZE * 2) catch {
+            return Err(kbc_bytes_err())
+        }
+        let mut i = 0
+        while i < KBC_SOURCE_DIGEST_SIZE {
+            let b = data[self.pos + i]
+            kbc_put_u8(mut hex_bytes, kbc_hex_char((b >> 4) & 0x0f))?
+            kbc_put_u8(mut hex_bytes, kbc_hex_char(b & 0x0f))?
+            i += 1
+        }
+        let text = hex_bytes.to_str() catch {
+            return Err(kbc_bytes_err())
+        }
+        self.pos += KBC_SOURCE_DIGEST_SIZE
+        return Ok(text)
+    }
+}
+
+@derive(BitwiseCopy)
+struct KbcSectionEntry {
+    kind: u16,
+    offset: i64,
+    size: i64,
+}
+
+fn kbc_ensure_zero(data: []u8, start: i64, end: i64) -> Result[void, ModuleVerifyError] {
+    if start < 0 || end < start || end > data.len() {
+        return Err(kbc_err_at("invalid_header", "padding range out of bounds", start))
+    }
+    let mut i = start
+    while i < end {
+        if data[i] != 0 {
+            return Err(kbc_err_at("invalid_header", "non-zero section padding byte", i))
+        }
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn kbc_decode_layout(data: []u8, limits: DecodeLimits) -> Result[Vec[KbcSectionEntry], ModuleVerifyError] {
+    let actual_size = data.len()
+    if actual_size < KBC_HEADER_SIZE {
+        return Err(kbc_err_at("truncated", "input is shorter than 32-byte KBC1 header", 0))
+    }
+    if actual_size > limits.max_file_bytes {
+        return Err(kbc_err_at("limit_exceeded", "input exceeds host max_file_bytes", 0))
+    }
+    let mut r = KbcReader.open(actual_size, 0, actual_size)?
+    let m0 = r.read_u8(data)?
+    let m1 = r.read_u8(data)?
+    let m2 = r.read_u8(data)?
+    let m3 = r.read_u8(data)?
+    if m0 != KBC_MAGIC_0 || m1 != KBC_MAGIC_1 || m2 != KBC_MAGIC_2 || m3 != KBC_MAGIC_3 {
+        return Err(kbc_err_at("bad_magic", "bad KBC1 magic bytes", 0))
+    }
+    let major = r.read_u16(data)?
+    let minor = r.read_u16(data)?
+    if major != KBC_FORMAT_MAJOR || minor != KBC_FORMAT_MINOR {
+        return Err(kbc_err_at("unsupported_version", "expected KBC1 version 1.0", 4))
+    }
+    if r.read_u32(data)? != 0 {
+        return Err(kbc_err_at("invalid_header", "header flags must be zero", 8))
+    }
+    let sec_count = r.read_u16(data)? as i64
+    if sec_count != KBC_SECTION_COUNT {
+        return Err(kbc_err_at("invalid_header", "KBC1 v1.0 requires exactly 5 sections", 12))
+    }
+    if (r.read_u16(data)? as i64) != KBC_DIRECTORY_ENTRY_SIZE {
+        return Err(kbc_err_at("invalid_header", "directory entry size must be 24", 14))
+    }
+    let file_size = r.read_u32(data)? as i64
+    if file_size > limits.max_file_bytes {
+        return Err(kbc_err_at("limit_exceeded", "declared file size exceeds host max_file_bytes", 16))
+    }
+    if file_size < actual_size {
+        return Err(kbc_err_at("trailing_garbage", "trailing bytes beyond declared file size", file_size))
+    }
+    if file_size > actual_size {
+        return Err(kbc_err_at("truncated", "declared file size exceeds actual length", 16))
+    }
+    if (r.read_u32(data)? as i64) != KBC_DIRECTORY_OFFSET {
+        return Err(kbc_err_at("invalid_header", "directory offset must be 32", 20))
+    }
+    if (r.read_u32(data)? as i64) != KBC_PAYLOAD_OFFSET {
+        return Err(kbc_err_at("invalid_header", "payload offset must be 152", 24))
+    }
+    if r.read_u32(data)? != 0 {
+        return Err(kbc_err_at("invalid_header", "reserved header field must be zero", 28))
+    }
+
+    let mut sections = Vec[KbcSectionEntry].try_with_capacity(KBC_SECTION_COUNT) catch {
+        return Err(kbc_bytes_err())
+    }
+    let mut prev_end = KBC_PAYLOAD_OFFSET
+    let mut i = 0
+    while i < KBC_SECTION_COUNT {
+        let entry_off = r.pos
+        let kind = r.read_u16(data)?
+        let flags = r.read_u16(data)?
+        let offset = r.read_u32(data)? as i64
+        let size = r.read_u32(data)? as i64
+        let reserved32 = r.read_u32(data)?
+        let reserved64 = r.read_u64(data)?
+        if kind != ((i + 1) as u16) || flags != 0 || reserved32 != 0 || reserved64 != 0 {
+            return Err(kbc_err_at("invalid_header", "invalid directory entry kind/flags/reserved", entry_off))
+        }
+        if offset % KBC_SECTION_ALIGNMENT != 0 {
+            return Err(kbc_err_at("invalid_header", "section offset is not 8-byte aligned", entry_off + 4))
+        }
+        if offset < KBC_PAYLOAD_OFFSET || offset > file_size || size > file_size - offset {
+            return Err(kbc_err_at("invalid_header", "section extends outside file bounds", entry_off + 4))
+        }
+        if offset < prev_end {
+            return Err(kbc_err_at("invalid_header", "overlapping section ranges", entry_off + 4))
+        }
+        let expected = kbc_align8(prev_end)?
+        if offset != expected {
+            return Err(kbc_err_at("invalid_header", "unexpected gap between sections", entry_off + 4))
+        }
+        kbc_ensure_zero(data, prev_end, expected)?
+        sections.push(KbcSectionEntry { kind: kind, offset: offset, size: size })
+        prev_end = offset + size
+        i += 1
+    }
+    if r.pos != KBC_PAYLOAD_OFFSET {
+        return Err(kbc_err_at("invalid_header", "directory cursor mismatch", r.pos))
+    }
+    let final_size = kbc_align8(prev_end)?
+    if final_size > file_size {
+        return Err(kbc_err_at("invalid_header", "aligned payload exceeds declared file size", prev_end))
+    }
+    if final_size < file_size {
+        return Err(kbc_err_at("trailing_garbage", "trailing bytes after final aligned section", final_size))
+    }
+    kbc_ensure_zero(data, prev_end, final_size)?
+    return Ok(sections)
+}
+
+fn kbc_decode_source(data: []u8, entry: KbcSectionEntry) -> Result[KbcSourceIdentity, ModuleVerifyError] {
+    if entry.size < KBC_SOURCE_DIGEST_SIZE + 12 {
+        return Err(kbc_err_at("invalid_header", "SOURCE section too short", entry.offset))
+    }
+    let mut r = KbcReader.open(data.len(), entry.offset, entry.offset + entry.size)?
+    let uri_len = r.read_u32(data)? as i64
+    if uri_len <= 0 {
+        return Err(kbc_err_at("invalid_header", "SOURCE URI cannot be empty", entry.offset))
+    }
+    if uri_len > KBC_MAX_URI_BYTES {
+        return Err(kbc_err_at("limit_exceeded", "SOURCE URI exceeds 4096 bytes", entry.offset))
+    }
+    let expected = 4 + uri_len + KBC_SOURCE_DIGEST_SIZE + 8
+    if expected != entry.size {
+        return Err(kbc_err_at("invalid_header", "SOURCE section size mismatch", entry.offset))
+    }
+    let uri = r.read_utf8_no_nul(data, uri_len, KBC_MAX_URI_BYTES)?
+    if !kbc_valid_uri(uri) {
+        return Err(kbc_err_at("invalid_header", "SOURCE URI contains non-printable ASCII", entry.offset + 4))
+    }
+    let digest = r.read_digest_hex(data)?
+    let source_len = r.read_u64(data)?
+    if source_len > KBC_MAX_SOURCE_LENGTH {
+        return Err(kbc_err_at("limit_exceeded", "SOURCE length exceeds maximum", r.pos - 8))
+    }
+    if r.remaining() != 0 {
+        return Err(kbc_err_at("invalid_header", "trailing bytes in SOURCE section", r.pos))
+    }
+    return Ok(KbcSourceIdentity { uri: uri, sha256_hex: digest, source_length: source_len })
+}
+
+fn kbc_decode_limits(
+    data: []u8,
+    entry: KbcSectionEntry,
+    host: DecodeLimits,
+) -> Result[KbcResourceLimits, ModuleVerifyError] {
+    if entry.size != KBC_LIMITS_WIRE_SIZE {
+        return Err(kbc_err_at("invalid_limits", "LIMITS section must be exactly 32 bytes", entry.offset))
+    }
+    let mut r = KbcReader.open(data.len(), entry.offset, entry.offset + entry.size)?
+    let max_stack = r.read_u32(data)?
+    let max_locals = r.read_u32(data)?
+    let max_constants = r.read_u32(data)?
+    let max_instructions = r.read_u32(data)?
+    let max_recursion = r.read_u32(data)?
+    let reserved = r.read_u32(data)?
+    let max_memory_bytes = r.read_u64(data)?
+    if reserved != 0 {
+        return Err(kbc_err_at("invalid_limits", "LIMITS reserved field must be zero", entry.offset + 20))
+    }
+    let lim = KbcResourceLimits {
+        max_stack: max_stack,
+        max_locals: max_locals,
+        max_constants: max_constants,
+        max_instructions: max_instructions,
+        max_recursion: max_recursion,
+        max_memory_bytes: max_memory_bytes,
+    }
+    lim.validate()?
+    // Host-trusted DecodeLimits ALWAYS dominate: input LIMITS may never enlarge host limits.
+    if (lim.max_constants as i64) > host.max_constants {
+        return Err(kbc_err_at("limit_exceeded", "input LIMITS max_constants exceeds host DecodeLimits", entry.offset + 8))
+    }
+    if (lim.max_instructions as i64) > host.max_instructions {
+        return Err(kbc_err_at("limit_exceeded", "input LIMITS max_instructions exceeds host DecodeLimits", entry.offset + 12))
+    }
+    if lim.max_memory_bytes > (host.max_memory_bytes as u64) {
+        return Err(kbc_err_at("limit_exceeded", "input LIMITS max_memory_bytes exceeds host DecodeLimits", entry.offset + 24))
+    }
+    if r.remaining() != 0 {
+        return Err(kbc_err_at("invalid_limits", "trailing bytes in LIMITS section", r.pos))
+    }
+    return Ok(lim)
+}
+
+fn kbc_decode_constants(
+    data: []u8,
+    entry: KbcSectionEntry,
+    file_limits: KbcResourceLimits,
+    host: DecodeLimits,
+) -> Result[Vec[KbcWireConstant], ModuleVerifyError] {
+    if entry.size < 4 {
+        return Err(kbc_err_at("invalid_constant", "CONSTANTS section too short", entry.offset))
+    }
+    let mut r = KbcReader.open(data.len(), entry.offset, entry.offset + entry.size)?
+    let count = r.read_u32(data)? as i64
+    // Validate against host limits AND file limits AND remaining bytes BEFORE allocating!
+    if count > host.max_constants || count > (file_limits.max_constants as i64) {
+        return Err(kbc_err_at("limit_exceeded", "constant count exceeds limit", entry.offset))
+    }
+    if count > r.remaining() {
+        return Err(kbc_err_at("truncated", "constant count exceeds remaining section bytes", entry.offset))
+    }
+    let mut constants = Vec[KbcWireConstant].try_with_capacity(count) catch {
+        return Err(kbc_bytes_err())
+    }
+    let mut i = 0
+    while i < count {
+        let tag_off = r.pos
+        let tag = r.read_u8(data)?
+        if tag == KBC_CONST_UNDEFINED {
+            constants.push(KbcWireConstant.Undefined)
+        } else if tag == KBC_CONST_NULL {
+            constants.push(KbcWireConstant.Null)
+        } else if tag == KBC_CONST_FALSE {
+            constants.push(KbcWireConstant.Bool(false))
+        } else if tag == KBC_CONST_TRUE {
+            constants.push(KbcWireConstant.Bool(true))
+        } else if tag == KBC_CONST_INT {
+            constants.push(KbcWireConstant.Int(r.read_i64(data)?))
+        } else if tag == KBC_CONST_FLOAT {
+            let bits = r.read_u64(data)?
+            if !kbc_is_canonical_float_bits(bits) {
+                return Err(kbc_err_at("invalid_constant", "non-canonical NaN bit pattern rejected", tag_off + 1))
+            }
+            constants.push(KbcWireConstant.FloatBits(bits))
+        } else if tag == KBC_CONST_STRING {
+            let slen = r.read_u32(data)? as i64
+            if slen > host.max_string_bytes || slen > KBC_MAX_CONST_STR_BYTES {
+                return Err(kbc_err_at("limit_exceeded", "constant string exceeds max_string_bytes", tag_off + 1))
+            }
+            if slen > r.remaining() {
+                return Err(kbc_err_at("truncated", "constant string extends past CONSTANTS section", tag_off + 1))
+            }
+            let text = r.read_utf8_no_nul(data, slen, host.max_string_bytes)?
+            constants.push(KbcWireConstant.Text(text))
+        } else {
+            return Err(kbc_err_at("invalid_constant", "unknown constant tag", tag_off))
+        }
+        i += 1
+    }
+    if r.remaining() != 0 {
+        return Err(kbc_err_at("invalid_constant", "trailing bytes in CONSTANTS section", r.pos))
+    }
+    return Ok(constants)
+}
+
+fn kbc_decode_functions(
+    data: []u8,
+    fn_entry: KbcSectionEntry,
+    code_entry: KbcSectionEntry,
+    file_limits: KbcResourceLimits,
+    host: DecodeLimits,
+) -> Result[Vec[KbcWireFunction], ModuleVerifyError] {
+    if fn_entry.size < 4 {
+        return Err(kbc_err_at("invalid_function", "FUNCTIONS section too short", fn_entry.offset))
+    }
+    if code_entry.size % KBC_INSTRUCTION_WIRE_SIZE != 0 {
+        return Err(kbc_err_at("invalid_bytecode", "CODE section size is not a multiple of 16", code_entry.offset))
+    }
+    let total_code_insns = code_entry.size / KBC_INSTRUCTION_WIRE_SIZE
+    if total_code_insns > host.max_instructions || total_code_insns > (file_limits.max_instructions as i64) {
+        return Err(kbc_err_at("limit_exceeded", "CODE instruction count exceeds limit", code_entry.offset))
+    }
+    let mut dr = KbcReader.open(data.len(), fn_entry.offset, fn_entry.offset + fn_entry.size)?
+    let mut cr = KbcReader.open(data.len(), code_entry.offset, code_entry.offset + code_entry.size)?
+    let count = dr.read_u32(data)? as i64
+    // Validate count against host limit AND remaining bytes (min record = 4 + 1 + 24 = 29B) BEFORE allocation!
+    if count > host.max_functions {
+        return Err(kbc_err_at("limit_exceeded", "function count exceeds host max_functions", fn_entry.offset))
+    }
+    if count > dr.remaining() / 29 {
+        return Err(kbc_err_at("truncated", "function count exceeds remaining FUNCTIONS bytes", fn_entry.offset))
+    }
+    let mut functions = Vec[KbcWireFunction].try_with_capacity(count) catch {
+        return Err(kbc_bytes_err())
+    }
+    let mut fi = 0
+    while fi < count {
+        let rec_off = dr.pos
+        let name_len = dr.read_u32(data)? as i64
+        if name_len <= 0 {
+            return Err(kbc_err_at("invalid_function", "function name cannot be empty", rec_off))
+        }
+        if name_len > KBC_MAX_NAME_BYTES || name_len > host.max_string_bytes {
+            return Err(kbc_err_at("limit_exceeded", "function name exceeds maximum length", rec_off))
+        }
+        if name_len > dr.remaining() {
+            return Err(kbc_err_at("truncated", "function name extends past FUNCTIONS section", rec_off))
+        }
+        let name = dr.read_utf8_no_nul(data, name_len, KBC_MAX_NAME_BYTES)?
+        if !kbc_valid_name(name) {
+            return Err(kbc_err_at("invalid_function", "function name contains control characters", rec_off + 4))
+        }
+        let flags = dr.read_u16(data)?
+        let reserved = dr.read_u16(data)?
+        if reserved != 0 {
+            return Err(kbc_err_at("invalid_function", "WireFunction reserved field must be zero", dr.pos - 2))
+        }
+        if flags != 0 {
+            return Err(ModuleVerifyError {
+                code: "invalid_flags",
+                message: "WireFunction.flags must be zero in KBC1 v1.0",
+                function: fi,
+                instruction: -1,
+                byte_offset: dr.pos - 4,
+            })
+        }
+        let param_count = dr.read_u32(data)?
+        let local_count = dr.read_u32(data)?
+        let max_stack = dr.read_u32(data)?
+        let code_offset = dr.read_u32(data)? as i64
+        let insn_count = dr.read_u32(data)? as i64
+        if max_stack > file_limits.max_stack || local_count > file_limits.max_locals {
+            return Err(ModuleVerifyError {
+                code: "limit_exceeded",
+                message: "function frame declaration exceeds declared limits",
+                function: fi,
+                instruction: -1,
+                byte_offset: rec_off,
+            })
+        }
+        if insn_count > host.max_instructions || insn_count > (file_limits.max_instructions as i64) {
+            return Err(ModuleVerifyError {
+                code: "limit_exceeded",
+                message: "function instruction count exceeds limit",
+                function: fi,
+                instruction: -1,
+                byte_offset: rec_off,
+            })
+        }
+        if code_offset % KBC_INSTRUCTION_WIRE_SIZE != 0 ||
+            cr.pos - code_entry.offset != code_offset ||
+            insn_count > cr.remaining() / KBC_INSTRUCTION_WIRE_SIZE {
+            return Err(ModuleVerifyError {
+                code: "invalid_bytecode",
+                message: "function code offset/count does not match contiguous CODE section",
+                function: fi,
+                instruction: -1,
+                byte_offset: code_entry.offset + code_offset,
+            })
+        }
+        let mut code = Vec[KbcWireInstr].try_with_capacity(insn_count) catch {
+            return Err(kbc_bytes_err())
+        }
+        let mut ii = 0
+        while ii < insn_count {
+            let op = cr.read_u8(data)?
+            let iflags = cr.read_u8(data)?
+            let a = cr.read_u16(data)?
+            let b = cr.read_u16(data)?
+            let c = cr.read_u16(data)?
+            let imm = cr.read_i64(data)?
+            code.push(KbcWireInstr { op: op, flags: iflags, a: a, b: b, c: c, imm: imm })
+            ii += 1
+        }
+        functions.push(KbcWireFunction {
+            name: name,
+            flags: flags,
+            param_count: param_count,
+            local_count: local_count,
+            max_stack: max_stack,
+            code: code,
+        })
+        fi += 1
+    }
+    if dr.remaining() != 0 {
+        return Err(kbc_err_at("invalid_function", "trailing bytes in FUNCTIONS section", dr.pos))
+    }
+    if cr.remaining() != 0 {
+        return Err(kbc_err_at("invalid_bytecode", "trailing bytes in CODE section", cr.pos))
+    }
+    return Ok(functions)
+}
+
+pub fn kbc_decode_wire(bytes: Bytes, limits: DecodeLimits) -> Result[KbcWireModule, ModuleVerifyError] {
+    kbc_validate_decode_limits(limits)?
+    let data = bytes.as_slice()
+    let sections = kbc_decode_layout(data, limits)?
+    let sec_s = sections.as_slice()
+    let source = kbc_decode_source(data, sec_s[0])?
+    let file_limits = kbc_decode_limits(data, sec_s[1], limits)?
+    let constants = kbc_decode_constants(data, sec_s[2], file_limits, limits)?
+    let functions = kbc_decode_functions(data, sec_s[3], sec_s[4], file_limits, limits)?
+    return Ok(KbcWireModule {
+        source: source,
+        limits: file_limits,
+        constants: constants,
+        functions: functions,
+    })
+}
+
+fn kbc_constants_wire_size(constants: []KbcWireConstant) -> Result[i64, ModuleVerifyError] {
+    let mut total: i64 = 4
+    let mut i = 0
+    while i < constants.len() {
+        let sz: i64 = match constants[i] {
+            KbcWireConstant.Undefined => 1,
+            KbcWireConstant.Null => 1,
+            KbcWireConstant.Bool(_) => 1,
+            KbcWireConstant.Int(_) => 9,
+            KbcWireConstant.FloatBits(_) => 9,
+            KbcWireConstant.Text(text) => {
+                let n = byte_len(text)
+                if n > KBC_MAX_CONST_STR_BYTES {
+                    return Err(ModuleVerifyError.make("invalid_constant", "constant string exceeds 4 MiB"))
+                }
+                kbc_checked_add(5, n)?
+            },
+        }
+        total = kbc_checked_add(total, sz)?
+        i += 1
+    }
+    return Ok(total)
+}
+
+fn kbc_functions_wire_size(functions: []KbcWireFunction) -> Result[i64, ModuleVerifyError] {
+    let mut total: i64 = 4
+    let mut i = 0
+    while i < functions.len() {
+        let n = byte_len(functions[i].name)
+        if !kbc_valid_name(functions[i].name) {
+            return Err(ModuleVerifyError.make("invalid_function", "invalid function name"))
+        }
+        let rec_sz = kbc_checked_add(kbc_checked_add(4, n)?, 24)?
+        total = kbc_checked_add(total, rec_sz)?
+        i += 1
+    }
+    return Ok(total)
+}
+
+fn kbc_put_dir_entry(mut out: Bytes, kind: u16, offset: i64, size: i64) -> Result[void, ModuleVerifyError] {
+    kbc_put_u16(mut out, kind)?
+    kbc_put_u16(mut out, 0)?
+    kbc_put_u32(mut out, kbc_checked_u32(offset)?)?
+    kbc_put_u32(mut out, kbc_checked_u32(size)?)?
+    kbc_put_u32(mut out, 0)?
+    kbc_put_u64(mut out, 0)?
+    return Ok(void)
+}
+
+pub fn kbc_encode_wire(module: KbcWireModule) -> Result[Bytes, ModuleVerifyError] {
+    module.limits.validate()?
+    if !kbc_valid_uri(module.source.uri) {
+        return Err(ModuleVerifyError.make("invalid_uri", "invalid source URI"))
+    }
+    if !kbc_valid_sha256_hex(module.source.sha256_hex) {
+        return Err(ModuleVerifyError.make("invalid_header", "invalid source SHA-256 hex"))
+    }
+    if module.source.source_length > KBC_MAX_SOURCE_LENGTH {
+        return Err(ModuleVerifyError.make("limit_exceeded", "source length exceeds maximum"))
+    }
+    let consts = module.constants.as_slice()
+    let funcs = module.functions.as_slice()
+    if consts.len() > KBC_HARD_MAX_CONSTANTS || consts.len() > (module.limits.max_constants as i64) {
+        return Err(ModuleVerifyError.make("limit_exceeded", "constant count exceeds limit"))
+    }
+    if funcs.len() > KBC_HARD_MAX_FUNCTIONS {
+        return Err(ModuleVerifyError.make("limit_exceeded", "function count exceeds limit"))
+    }
+    let mut total_insns: i64 = 0
+    let mut fi = 0
+    while fi < funcs.len() {
+        if funcs[fi].flags != 0 {
+            return Err(ModuleVerifyError.make("invalid_flags", "WireFunction.flags must be zero in KBC1 v1.0"))
+        }
+        if funcs[fi].param_count > funcs[fi].local_count {
+            return Err(ModuleVerifyError.make("invalid_function", "param_count exceeds local_count"))
+        }
+        if funcs[fi].local_count > module.limits.max_locals || funcs[fi].max_stack > module.limits.max_stack {
+            return Err(ModuleVerifyError.make("limit_exceeded", "function frame exceeds declared limits"))
+        }
+        total_insns = kbc_checked_add(total_insns, funcs[fi].code.len())?
+        fi += 1
+    }
+    if total_insns > KBC_HARD_MAX_INSTRUCTIONS || total_insns > (module.limits.max_instructions as i64) {
+        return Err(ModuleVerifyError.make("limit_exceeded", "instruction count exceeds limit"))
+    }
+
+    let source_size = kbc_checked_add(4 + KBC_SOURCE_DIGEST_SIZE + 8, byte_len(module.source.uri))?
+    let limits_size = KBC_LIMITS_WIRE_SIZE
+    let constants_size = kbc_constants_wire_size(consts)?
+    let functions_size = kbc_functions_wire_size(funcs)?
+    if total_insns > I64_MAX_VAL / KBC_INSTRUCTION_WIRE_SIZE {
+        return Err(ModuleVerifyError.make("integer_overflow", "code section size overflow"))
+    }
+    let code_size = total_insns * KBC_INSTRUCTION_WIRE_SIZE
+
+    let source_off = KBC_PAYLOAD_OFFSET
+    let limits_off = kbc_align8(kbc_checked_add(source_off, source_size)?)?
+    let constants_off = kbc_align8(kbc_checked_add(limits_off, limits_size)?)?
+    let functions_off = kbc_align8(kbc_checked_add(constants_off, constants_size)?)?
+    let code_off = kbc_align8(kbc_checked_add(functions_off, functions_size)?)?
+    let file_size = kbc_align8(kbc_checked_add(code_off, code_size)?)?
+    if file_size > KBC_HARD_MAX_FILE_BYTES {
+        return Err(ModuleVerifyError.make("limit_exceeded", "encoded KBC1 file exceeds 64 MiB"))
+    }
+
+    let mut out = Bytes.try_with_capacity(file_size) catch {
+        return Err(kbc_bytes_err())
+    }
+    // Header (32B)
+    kbc_put_u8(mut out, KBC_MAGIC_0)?
+    kbc_put_u8(mut out, KBC_MAGIC_1)?
+    kbc_put_u8(mut out, KBC_MAGIC_2)?
+    kbc_put_u8(mut out, KBC_MAGIC_3)?
+    kbc_put_u16(mut out, KBC_FORMAT_MAJOR)?
+    kbc_put_u16(mut out, KBC_FORMAT_MINOR)?
+    kbc_put_u32(mut out, 0)?
+    kbc_put_u16(mut out, KBC_SECTION_COUNT as u16)?
+    kbc_put_u16(mut out, KBC_DIRECTORY_ENTRY_SIZE as u16)?
+    kbc_put_u32(mut out, kbc_checked_u32(file_size)?)?
+    kbc_put_u32(mut out, KBC_DIRECTORY_OFFSET as u32)?
+    kbc_put_u32(mut out, KBC_PAYLOAD_OFFSET as u32)?
+    kbc_put_u32(mut out, 0)?
+
+    // Directory (120B)
+    kbc_put_dir_entry(mut out, KBC_SECTION_SOURCE, source_off, source_size)?
+    kbc_put_dir_entry(mut out, KBC_SECTION_LIMITS, limits_off, limits_size)?
+    kbc_put_dir_entry(mut out, KBC_SECTION_CONSTANTS, constants_off, constants_size)?
+    kbc_put_dir_entry(mut out, KBC_SECTION_FUNCTIONS, functions_off, functions_size)?
+    kbc_put_dir_entry(mut out, KBC_SECTION_CODE, code_off, code_size)?
+
+    // SOURCE
+    kbc_pad_to(mut out, source_off)?
+    kbc_put_u32(mut out, kbc_checked_u32(byte_len(module.source.uri))?)?
+    kbc_put_str(mut out, module.source.uri)?
+    kbc_put_digest_hex(mut out, module.source.sha256_hex)?
+    kbc_put_u64(mut out, module.source.source_length)?
+
+    // LIMITS
+    kbc_pad_to(mut out, limits_off)?
+    kbc_put_u32(mut out, module.limits.max_stack)?
+    kbc_put_u32(mut out, module.limits.max_locals)?
+    kbc_put_u32(mut out, module.limits.max_constants)?
+    kbc_put_u32(mut out, module.limits.max_instructions)?
+    kbc_put_u32(mut out, module.limits.max_recursion)?
+    kbc_put_u32(mut out, 0)?
+    kbc_put_u64(mut out, module.limits.max_memory_bytes)?
+
+    // CONSTANTS
+    kbc_pad_to(mut out, constants_off)?
+    kbc_put_u32(mut out, kbc_checked_u32(consts.len())?)?
+    let mut ci = 0
+    while ci < consts.len() {
+        match consts[ci] {
+            KbcWireConstant.Undefined => kbc_put_u8(mut out, KBC_CONST_UNDEFINED)?,
+            KbcWireConstant.Null => kbc_put_u8(mut out, KBC_CONST_NULL)?,
+            KbcWireConstant.Bool(b) => kbc_put_u8(mut out, if b { KBC_CONST_TRUE } else { KBC_CONST_FALSE })?,
+            KbcWireConstant.Int(v) => {
+                kbc_put_u8(mut out, KBC_CONST_INT)?
+                kbc_put_i64(mut out, v)?
+            },
+            KbcWireConstant.FloatBits(bits) => {
+                if !kbc_is_canonical_float_bits(bits) {
+                    return Err(ModuleVerifyError.make("invalid_constant", "cannot encode non-canonical NaN"))
+                }
+                kbc_put_u8(mut out, KBC_CONST_FLOAT)?
+                kbc_put_u64(mut out, bits)?
+            },
+            KbcWireConstant.Text(text) => {
+                if !kbc_valid_const_text(text, KBC_MAX_CONST_STR_BYTES) {
+                    return Err(ModuleVerifyError.make("invalid_constant", "constant string contains NUL or exceeds 4 MiB"))
+                }
+                kbc_put_u8(mut out, KBC_CONST_STRING)?
+                kbc_put_u32(mut out, kbc_checked_u32(byte_len(text))?)?
+                kbc_put_str(mut out, text)?
+            },
+        }
+        ci += 1
+    }
+
+    // FUNCTIONS
+    kbc_pad_to(mut out, functions_off)?
+    kbc_put_u32(mut out, kbc_checked_u32(funcs.len())?)?
+    let mut running_code_off: i64 = 0
+    fi = 0
+    while fi < funcs.len() {
+        let icount = funcs[fi].code.len()
+        kbc_put_u32(mut out, kbc_checked_u32(byte_len(funcs[fi].name))?)?
+        kbc_put_str(mut out, funcs[fi].name)?
+        kbc_put_u16(mut out, 0)?
+        kbc_put_u16(mut out, 0)?
+        kbc_put_u32(mut out, funcs[fi].param_count)?
+        kbc_put_u32(mut out, funcs[fi].local_count)?
+        kbc_put_u32(mut out, funcs[fi].max_stack)?
+        kbc_put_u32(mut out, kbc_checked_u32(running_code_off)?)?
+        kbc_put_u32(mut out, kbc_checked_u32(icount)?)?
+        running_code_off = kbc_checked_add(running_code_off, icount * KBC_INSTRUCTION_WIRE_SIZE)?
+        fi += 1
+    }
+
+    // CODE
+    kbc_pad_to(mut out, code_off)?
+    fi = 0
+    while fi < funcs.len() {
+        let code = funcs[fi].code.as_slice()
+        let mut ii = 0
+        while ii < code.len() {
+            let ins = code[ii]
+            kbc_put_u8(mut out, ins.op)?
+            kbc_put_u8(mut out, ins.flags)?
+            kbc_put_u16(mut out, ins.a)?
+            kbc_put_u16(mut out, ins.b)?
+            kbc_put_u16(mut out, ins.c)?
+            kbc_put_i64(mut out, ins.imm)?
+            ii += 1
+        }
+        fi += 1
+    }
+
+    kbc_pad_to(mut out, file_size)?
+    if out.len() != file_size {
+        return Err(ModuleVerifyError.make("invalid_header", "encoded file size mismatch"))
+    }
+    return Ok(out)
+}

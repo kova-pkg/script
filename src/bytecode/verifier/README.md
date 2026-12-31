@@ -1,5 +1,11 @@
 # Fail-closed bytecode verifier
 
+> **Kova 0.5.2 Port (`Script-M1-C`):** Uses `std.bytes.Bytes` and reconciles
+> reserved gap opcode `66` (`reserved_opcode`) vs `OP_IMPORT_GET` (`67`,
+> `missing_reference_table` on KBC1 v1.0 wire) with `x/script/opcode.kova`.
+> The in-package runtime verifier driven directly by `x/script/opcode.kova`
+> lives in `x/script/kbc_verify.kova`.
+
 `bytecode.verifier.verifier` validates bytecode before execution or frozen
 island publication. It has two entry surfaces:
 

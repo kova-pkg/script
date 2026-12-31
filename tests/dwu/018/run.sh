@@ -58,7 +58,7 @@ cat > "$work/mod.kova" <<'EOF'
 pub const mod_info = Mod {
     name: "dwu_wire_format",
     version: "0.1.0",
-    kova: "0.4.5",
+    kova: "0.5.2",
     paths: ["src", "tests", "mod.kova"],
     capabilities: [],
 }

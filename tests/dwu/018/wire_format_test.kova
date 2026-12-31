@@ -2,7 +2,7 @@
 
 package dwu.wire_format_test
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.text.{repeat}
 
 import bytecode.wire_format.wire_format.{
@@ -21,7 +21,6 @@ import test_support
 fn expect_encode_error(module: BytecodeModule, label: String, expected: String) -> void {
     match encode_bytecode(module) {
         Ok(bytes) => {
-            bytes.destroy()
             assert_msg(false, label + ": encoder accepted invalid module")
         },
         Err(error) => {
@@ -33,14 +32,13 @@ fn expect_encode_error(module: BytecodeModule, label: String, expected: String) 
     }
 }
 
-fn reject_u8(fixture: ByteBuffer, index: i64, value: u8, label: String, expected: String) -> void {
+fn reject_u8(fixture: Bytes, index: i64, value: u8, label: String, expected: String) -> void {
     let bad = with_u8(fixture, index, value)
     expect_decode_error_code(bad, label, expected)
-    bad.destroy()
 }
 
 fn reject_u16(
-    fixture: ByteBuffer,
+    fixture: Bytes,
     index: i64,
     value: u16,
     label: String,
@@ -48,11 +46,10 @@ fn reject_u16(
 ) -> void {
     let bad = with_u16(fixture, index, value)
     expect_decode_error_code(bad, label, expected)
-    bad.destroy()
 }
 
 fn reject_u32(
-    fixture: ByteBuffer,
+    fixture: Bytes,
     index: i64,
     value: u32,
     label: String,
@@ -60,11 +57,10 @@ fn reject_u32(
 ) -> void {
     let bad = with_u32(fixture, index, value)
     expect_decode_error_code(bad, label, expected)
-    bad.destroy()
 }
 
 fn reject_u64(
-    fixture: ByteBuffer,
+    fixture: Bytes,
     index: i64,
     value: u64,
     label: String,
@@ -72,15 +68,13 @@ fn reject_u64(
 ) -> void {
     let bad = with_u64(fixture, index, value)
     expect_decode_error_code(bad, label, expected)
-    bad.destroy()
 }
 
 fn test_source_identity() -> void {
-    let source = ByteBuffer.from_str(SOURCE_TEXT) catch {
+    let mut source = Bytes.from_str(SOURCE_TEXT) catch {
         assert_msg(false, "allocate source bytes")
         return
     }
-    defer source.destroy()
     let identity = SourceIdentity.from_source(SOURCE_URI, source) catch {
         assert_msg(false, "create source identity")
         return
@@ -101,7 +95,6 @@ fn test_round_trip() -> void {
     let module = round_trip_module()
     let encoded = encode_bytecode(module) catch error {
         println("round-trip encode failed: " + error.code())
-        module.destroy()
         assert_msg(false, "round-trip encode")
         return
     }
@@ -120,26 +113,17 @@ fn test_round_trip() -> void {
 
     let decoded = decode_bytecode(encoded) catch error {
         println("round-trip decode failed: " + error.code())
-        encoded.destroy()
-        module.destroy()
         assert_msg(false, "round-trip decode")
         return
     }
     assert_msg(decoded.same_as(module), "round-trip model equality")
     let recoded = encode_bytecode(decoded) catch error {
         println("round-trip re-encode failed: " + error.code())
-        decoded.destroy()
-        encoded.destroy()
-        module.destroy()
         assert_msg(false, "round-trip re-encode")
         return
     }
-    assert_msg(recoded.eq(encoded), "round-trip byte determinism")
+    assert_msg(recoded.eq(encoded.as_slice()), "round-trip byte determinism")
 
-    recoded.destroy()
-    decoded.destroy()
-    encoded.destroy()
-    module.destroy()
     println("round trip ok")
 }
 
@@ -148,7 +132,6 @@ fn test_golden_fixture() -> void {
         assert_msg(false, "load golden fixture")
         return
     }
-    defer fixture.destroy()
     let fixture_hex = load_fixture_hex() catch {
         assert_msg(false, "load golden hex fixture")
         return
@@ -167,50 +150,33 @@ fn test_golden_fixture() -> void {
     assert_msg(decoded.source.source_length == 24, "golden source length")
     assert_msg(decoded.constants.len() == 6, "golden constant count")
     assert_msg(decoded.functions.len() == 2, "golden function count")
-    assert_msg(decoded.functions.iter_get(0).name == "main", "golden main function")
-    assert_msg(decoded.functions.iter_get(1).name == "helper", "golden helper function")
+    assert_msg(decoded.functions.as_slice()[0].name == "main", "golden main function")
+    assert_msg(decoded.functions.as_slice()[1].name == "helper", "golden helper function")
     assert_msg(decoded.limits.max_memory_bytes == 1048576, "golden memory limit")
 
     let encoded = encode_bytecode(decoded) catch error {
         println("golden re-encode failed: " + error.code())
-        expected.destroy()
-        decoded.destroy()
         assert_msg(false, "golden re-encode")
         return
     }
-    assert_msg(encoded.eq(fixture), "golden fixture round-trip bytes")
+    assert_msg(encoded.eq(fixture.as_slice()), "golden fixture round-trip bytes")
     let encoded_hex = encode_bytecode_hex(decoded) catch {
         assert_msg(false, "golden encode hex")
-        encoded.destroy()
-        expected.destroy()
-        decoded.destroy()
         return
     }
     assert_msg(encoded_hex == fixture_hex, "golden hexadecimal fixture")
     let hex_decoded = decode_bytecode_hex(fixture_hex) catch {
         assert_msg(false, "golden hexadecimal decode")
-        encoded.destroy()
-        expected.destroy()
-        decoded.destroy()
         return
     }
     assert_msg(hex_decoded.same_as(expected), "golden hexadecimal decode model")
 
-    let source = ByteBuffer.from_str(SOURCE_TEXT) catch {
+    let mut source = Bytes.from_str(SOURCE_TEXT) catch {
         assert_msg(false, "allocate golden source")
-        hex_decoded.destroy()
-        encoded.destroy()
-        expected.destroy()
-        decoded.destroy()
         return
     }
     assert_msg(decoded.source.matches(source), "golden fixture source identity")
 
-    source.destroy()
-    hex_decoded.destroy()
-    encoded.destroy()
-    expected.destroy()
-    decoded.destroy()
     println("golden fixture ok")
 }
 
@@ -219,12 +185,10 @@ fn test_truncation_rejection() -> void {
         assert_msg(false, "load fixture for truncation")
         return
     }
-    defer fixture.destroy()
     let mut length = 0
     while length < fixture.len() {
         let short = truncated(fixture, length)
         expect_decode_error(short, "truncated fixture")
-        short.destroy()
         length += 1
     }
     println("truncation rejection ok")
@@ -235,21 +199,17 @@ fn test_decoder_cleanup_on_truncation() -> void {
         assert_msg(false, "load fixture for cleanup truncation")
         return
     }
-    defer fixture.destroy()
 
     let header = truncated(fixture, 32)
     let short_header = with_u32(header, 16, 32)
-    header.destroy()
     expect_decode_error_code(
         short_header,
         "truncation after section allocation",
         "truncated",
     )
-    short_header.destroy()
 
     let short_constants = repackage(fixture, 81, 32, 5, 0, 0)
     let one_constant = with_u32(short_constants, section_offset(short_constants, 2), 1)
-    short_constants.destroy()
     let short_functions = repackage(fixture, 81, 32, 34, 54, 80)
 
     let audit = LeakAudit.read()
@@ -265,8 +225,6 @@ fn test_decoder_cleanup_on_truncation() -> void {
     )
     audit.unchanged("decoder cleanup truncation")
 
-    one_constant.destroy()
-    short_functions.destroy()
 
     println("decoder cleanup truncation ok")
 }
@@ -276,7 +234,6 @@ fn test_decoder_oom_recovery() -> void {
         assert_msg(false, "load fixture for allocation failures")
         return
     }
-    defer fixture.destroy()
 
     let audit = LeakAudit.read()
     let before = allocation_count()
@@ -285,7 +242,6 @@ fn test_decoder_oom_recovery() -> void {
         return
     }
     let attempts = allocation_count() - before
-    decoded.destroy()
     assert_msg(attempts > 0, "baseline decode must allocate")
 
     let mut fail_after: i64 = 0
@@ -313,20 +269,14 @@ fn test_decoder_oom_recovery() -> void {
 fn test_large_constant_round_trip() -> void {
     let module = large_constant_module()
     let encoded = encode_bytecode(module) catch error {
-        module.destroy()
         assert_msg(false, "large constant encode: " + error.code())
         return
     }
     let decoded = decode_bytecode(encoded) catch error {
-        encoded.destroy()
-        module.destroy()
         assert_msg(false, "large constant decode: " + error.code())
         return
     }
     assert_msg(decoded.same_as(module), "large constant round trip")
-    decoded.destroy()
-    encoded.destroy()
-    module.destroy()
     println("large constant round trip ok")
 }
 
@@ -340,7 +290,6 @@ fn test_encoder_size_preflight() -> void {
     assert_msg(!hit, "encoder size preflight must run before allocation")
     match result {
         Ok(bytes) => {
-            bytes.destroy()
             assert_msg(false, "oversized encode must be rejected")
         },
         Err(error) => {
@@ -351,7 +300,6 @@ fn test_encoder_size_preflight() -> void {
         },
     }
     audit.unchanged("encoder size preflight cleanup")
-    module.destroy()
     println("encoder size preflight ok")
 }
 
@@ -372,7 +320,6 @@ fn test_decode_hex_preflight() -> void {
     assert_msg(!hit, "hex size preflight must run before allocation")
     match result {
         Ok(module) => {
-            module.destroy()
             assert_msg(false, "oversized hex must be rejected")
         },
         Err(error) => {
@@ -386,7 +333,6 @@ fn test_decode_hex_preflight() -> void {
     let exact = repeat("zz", 8)
     match decode_bytecode_hex_with_policy(exact, policy) {
         Ok(module) => {
-            module.destroy()
             assert_msg(false, "invalid hex at the cap must be rejected")
         },
         Err(error) => {
@@ -400,7 +346,6 @@ fn test_decode_hex_preflight() -> void {
     let odd = repeat("0", 3)
     match decode_bytecode_hex_with_policy(odd, policy) {
         Ok(module) => {
-            module.destroy()
             assert_msg(false, "odd hex length must be rejected")
         },
         Err(error) => {
@@ -418,7 +363,6 @@ fn test_corruption_rejection() -> void {
         assert_msg(false, "load fixture for corruption")
         return
     }
-    defer fixture.destroy()
 
     reject_u8(fixture, 0, 0x58, "bad magic", "bad_magic")
     reject_u16(fixture, 4, 2, "unsupported major", "unsupported_version")
@@ -444,7 +388,6 @@ fn test_corruption_rejection() -> void {
 
     let trailing = with_appended_byte(fixture, 0)
     expect_decode_error_code(trailing, "trailing garbage", "trailing_garbage")
-    trailing.destroy()
 
     reject_u32(fixture, 16, 465, "file size exceeds bytes", "truncated")
     reject_u32(fixture, 16, 4294967295, "file size overflow", "limit_exceeded")
@@ -529,7 +472,6 @@ fn test_declared_limits() -> void {
         assert_msg(false, "load fixture for limits")
         return
     }
-    defer fixture.destroy()
 
     reject_u32(fixture, limits_field_offset(fixture, 0), 0, "zero stack limit", "invalid_limits")
     reject_u32(
@@ -625,41 +567,30 @@ fn test_encoder_validation() -> void {
     let mut invalid_uri = golden_module()
     invalid_uri.source.uri = "bad uri"
     expect_encode_error(invalid_uri, "encode invalid URI", "invalid_uri")
-    invalid_uri.destroy()
 
     let mut invalid_digest = golden_module()
     invalid_digest.source.sha256_hex = repeat("A", 64)
     expect_encode_error(invalid_digest, "encode invalid digest", "invalid_header")
-    invalid_digest.destroy()
 
     let mut invalid_limits = golden_module()
     invalid_limits.limits.max_stack = 0
     expect_encode_error(invalid_limits, "encode invalid limits", "invalid_limits")
-    invalid_limits.destroy()
 
     let mut too_few_constants = golden_module()
     too_few_constants.limits.max_constants = 5
     expect_encode_error(too_few_constants, "encode constant limit", "limit_exceeded")
-    too_few_constants.destroy()
 
     let mut too_few_instructions = golden_module()
     too_few_instructions.limits.max_instructions = 4
     expect_encode_error(too_few_instructions, "encode instruction limit", "limit_exceeded")
-    too_few_instructions.destroy()
 
     let mut stack_overflow = golden_module()
-    let mut function = stack_overflow.functions.iter_get(1)
-    function.max_stack = 17
-    let _ = stack_overflow.functions.set(1, function)
+    stack_overflow.functions.as_mut_slice()[1].max_stack = 17
     expect_encode_error(stack_overflow, "encode stack limit", "limit_exceeded")
-    stack_overflow.destroy()
 
     let mut empty_name = golden_module()
-    let mut named = empty_name.functions.iter_get(0)
-    named.name = ""
-    let _ = empty_name.functions.set(0, named)
+    empty_name.functions.as_mut_slice()[0].name = ""
     expect_encode_error(empty_name, "encode empty function name", "invalid_function")
-    empty_name.destroy()
     println("encoder validation ok")
 }
 

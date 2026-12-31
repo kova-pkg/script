@@ -1,5 +1,11 @@
 # KBC1 bytecode wire format
 
+> **Kova 0.5.2 Port (`Script-M1-C`):** Uses `std.bytes.Bytes`, bit-preserving
+> `builtin.bitcast[u64]` / `builtin.bitcast[f64]` conversions, and pure-Kova
+> FIPS 180-4 SHA-256 (zero legacy `ByteBuffer`, zero `extern "c"` math
+> `ilogb`/`scalbn`/`copysign`, and zero experimental `std.crypto`). The
+> in-package runtime codec lives in `x/script/kbc_wire.kova`.
+
 KBC1 is the canonical, versioned binary carrier for Kova Bytecode. Version
 1.0 is defined here. Every integer is little-endian and fixed-width; readers
 must not infer native structure layout.

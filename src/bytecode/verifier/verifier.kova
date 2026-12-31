@@ -9,9 +9,10 @@
 
 package bytecode.verifier
 
-import std.bytes.{ByteBuffer}
-import std.collections.{HashKey, HashMap, HashSet, Vec}
+import std.bytes.{Bytes}
+import std.collections.{HashMap, HashSet, Vec}
 import std.fmt.{fmt_i64}
+import std.hash.{Hash, Hasher}
 import std.text.{byte_at, byte_len}
 
 import bytecode.wire_format.wire_format.{
@@ -231,6 +232,7 @@ impl VerifyError {
     }
 }
 
+@derive(BitwiseCopy)
 pub struct VerifierLimits {
     pub max_file_bytes: i64,
     pub max_sections: i64,
@@ -283,6 +285,7 @@ impl VerifierLimits {
     }
 }
 
+@derive(BitwiseCopy)
 pub struct VerifyReport {
     pub constants: i64,
     pub functions: i64,
@@ -307,6 +310,7 @@ pub const TAG_UNINITIALIZED: u8 = 10
 
 const CANONICAL_NAN_BITS: u64 = 0x7ff8000000000000
 
+@derive(BitwiseCopy)
 pub struct ScriptValue {
     pub tag: u8,
     pub flags: u8,
@@ -367,11 +371,13 @@ impl ScriptValue {
     }
 }
 
+@derive(BitwiseCopy)
 pub struct UpvalDesc {
     pub is_local: bool,
     pub index: u16,
 }
 
+@derive(BitwiseCopy)
 pub struct Instr {
     pub op: u8,
     pub flags: u8,
@@ -401,6 +407,7 @@ pub struct CompiledFunc {
     pub upvals: Vec[UpvalDesc],
 }
 
+@derive(BitwiseCopy)
 pub struct ImportBinding {
     pub spec_atom: u32,
     pub imported_atom: u32,
@@ -409,6 +416,7 @@ pub struct ImportBinding {
     pub is_namespace: bool,
 }
 
+@derive(BitwiseCopy)
 pub struct ExportBinding {
     pub exported_atom: u32,
     pub local_atom: u32,
@@ -427,9 +435,9 @@ impl ScriptAtoms {
         }
     }
 
-    pub fn intern(self, text: String) -> u32 {
+    pub fn intern(mut self, text: String) -> u32 {
         let id = self.strings.len() as u32
-        self.strings.push(text)
+        self.strings.push("" + text)
         return id
     }
 
@@ -437,9 +445,9 @@ impl ScriptAtoms {
         return self.strings.len()
     }
 
-    pub fn new_symbol(self, description: String) -> u32 {
+    pub fn new_symbol(mut self, description: String) -> u32 {
         let id = self.symbols.len() as u32
-        self.symbols.push(description)
+        self.symbols.push("" + description)
         return id
     }
 
@@ -448,10 +456,6 @@ impl ScriptAtoms {
     }
 
     pub fn destroy(self) -> void {
-        let symbols = self.symbols
-        let strings = self.strings
-        symbols.destroy()
-        strings.destroy()
     }
 }
 
@@ -469,33 +473,16 @@ pub struct ScriptModule {
 
 impl ScriptModule {
     pub fn destroy(self) -> void {
-        let funcs = self.funcs
-        let constants = self.constants
-        let imports = self.imports
-        let exports = self.exports
-        let atoms = self.atoms
-        let mut index = 0
-        while index < funcs.len() {
-            let function = funcs.iter_get(index)
-            let code = function.code
-            let upvals = function.upvals
-            code.destroy()
-            upvals.destroy()
-            index += 1
-        }
-        funcs.destroy()
-        constants.destroy()
-        imports.destroy()
-        exports.destroy()
-        atoms.destroy()
     }
 }
 
+@derive(BitwiseCopy)
 struct CheckUpvalue {
     is_local: bool,
     index: i64,
 }
 
+@derive(BitwiseCopy)
 struct CheckInstruction {
     opcode: u8,
     flags: u8,
@@ -526,6 +513,7 @@ struct CheckModule {
     has_script_metadata: bool,
 }
 
+@derive(BitwiseCopy)
 struct ClosureEdge {
     parent: i64,
     child: i64,
@@ -631,21 +619,12 @@ fn checked_add(left: i64, right: i64, function: i64, instruction: i64) -> Result
     return Ok(left + right)
 }
 
-fn destroy_check_functions(functions: Vec[CheckFunction]) -> void {
-    let mut index = 0
-    while index < functions.len() {
-        let function = functions.iter_get(index)
-        let code = function.code
-        let upvals = function.upvals
-        code.destroy()
-        upvals.destroy()
-        index += 1
-    }
-    functions.destroy()
+fn destroy_check_functions(move functions: Vec[CheckFunction]) -> void {
+    let _ = functions
 }
 
-fn destroy_check_module(module: CheckModule) -> void {
-    destroy_check_functions(module.functions)
+fn destroy_check_module(move module: CheckModule) -> void {
+    let _ = module
 }
 
 fn valid_function_name(name: String) -> bool {
@@ -714,7 +693,7 @@ fn load_wire_module(
     }
     let mut constant_index = 0
     while constant_index < module.constants.len() {
-        match module.constants.iter_get(constant_index) {
+        match module.constants.as_slice()[constant_index] {
             Constant.Text(text) => {
                 if !valid_wire_constant_text(text) {
                     return Err(wire_error(
@@ -732,13 +711,12 @@ fn load_wire_module(
     if module.functions.len() > limits.max_functions {
         return Err(wire_error(VerifyErrorKind.LimitExceeded, "function count exceeds limit", -1))
     }
-    let functions = Vec[CheckFunction].with_capacity(module.functions.len())
+    let mut functions = Vec[CheckFunction].with_capacity(module.functions.len())
     errdefer destroy_check_functions(functions)
     let mut total_instructions: i64 = 0
     let mut function_index = 0
     while function_index < module.functions.len() {
-        let function = module.functions.iter_get(function_index)
-        if function.flags != 0 {
+        if module.functions.as_slice()[function_index].flags != 0 {
             return Err(verify_error(
                 VerifyErrorKind.InvalidFlags,
                 "wire function flags must be zero",
@@ -746,7 +724,7 @@ fn load_wire_module(
                 -1,
             ))
         }
-        if !valid_function_name(function.name) {
+        if !valid_function_name(module.functions.as_slice()[function_index].name) {
             return Err(verify_error(
                 VerifyErrorKind.InvalidFunction,
                 "wire function has an invalid name",
@@ -754,9 +732,9 @@ fn load_wire_module(
                 -1,
             ))
         }
-        let param_count = function.param_count as i64
-        let local_count = function.local_count as i64
-        let max_stack = function.max_stack as i64
+        let param_count = module.functions.as_slice()[function_index].param_count as i64
+        let local_count = module.functions.as_slice()[function_index].local_count as i64
+        let max_stack = module.functions.as_slice()[function_index].max_stack as i64
         if param_count > local_count {
             return Err(verify_error(
                 VerifyErrorKind.InvalidFunction,
@@ -785,7 +763,7 @@ fn load_wire_module(
                 -1,
             ))
         }
-        let count = function.code.len()
+        let count = module.functions.as_slice()[function_index].code.len()
         if count <= 0 {
             return Err(verify_error(
                 VerifyErrorKind.InvalidFallthrough,
@@ -819,11 +797,10 @@ fn load_wire_module(
             ))
         }
 
-        let code = Vec[CheckInstruction].with_capacity(count)
-        errdefer code.destroy()
+        let mut code = Vec[CheckInstruction].with_capacity(count)
         let mut instruction_index = 0
         while instruction_index < count {
-            let instruction = function.code.iter_get(instruction_index)
+            let instruction = module.functions.as_slice()[function_index].code.as_slice()[instruction_index]
             code.push(CheckInstruction {
                 opcode: instruction.opcode,
                 flags: instruction.flags,
@@ -1002,7 +979,7 @@ fn load_script_module(
     let mut constant_index = 0
     while constant_index < module.constants.len() {
         validate_script_constant(
-            module.constants.iter_get(constant_index),
+            module.constants.as_slice()[constant_index],
             atoms,
             symbols,
         ) catch error {
@@ -1013,7 +990,7 @@ fn load_script_module(
 
     let mut import_index = 0
     while import_index < module.imports.len() {
-        let binding = module.imports.iter_get(import_index)
+        let binding = module.imports.as_slice()[import_index]
         check_atom_reference(
             atoms,
             binding.spec_atom as i64,
@@ -1044,11 +1021,10 @@ fn load_script_module(
         import_index += 1
     }
 
-    let exported = HashSet[i64].with_capacity(module.exports.len())
-    defer exported.destroy()
+    let mut exported = HashSet[i64].with_capacity(module.exports.len())
     let mut export_index = 0
     while export_index < module.exports.len() {
-        let binding = module.exports.iter_get(export_index)
+        let binding = module.exports.as_slice()[export_index]
         let exported_atom = binding.exported_atom as i64
         let local_atom = binding.local_atom as i64
         check_atom_reference(atoms, exported_atom, -1, -1, "exported binding") catch error {
@@ -1094,16 +1070,15 @@ fn load_script_module(
         }
     }
 
-    let functions = Vec[CheckFunction].with_capacity(module.funcs.len())
+    let mut functions = Vec[CheckFunction].with_capacity(module.funcs.len())
     errdefer destroy_check_functions(functions)
     let mut total_instructions: i64 = 0
     let mut total_upvalues: i64 = 0
     let mut function_index = 0
     while function_index < module.funcs.len() {
-        let function = module.funcs.iter_get(function_index)
-        let param_count = function.param_count as i64
-        let reg_count = function.reg_count as i64
-        if function.name_atom as i64 >= atoms {
+        let param_count = module.funcs.as_slice()[function_index].param_count as i64
+        let reg_count = module.funcs.as_slice()[function_index].reg_count as i64
+        if module.funcs.as_slice()[function_index].name_atom as i64 >= atoms {
             return Err(verify_error(
                 VerifyErrorKind.InvalidReference,
                 "function name atom is out of range",
@@ -1111,7 +1086,7 @@ fn load_script_module(
                 -1,
             ))
         }
-        if function.is_derived_ctor && !function.is_constructor {
+        if module.funcs.as_slice()[function_index].is_derived_ctor && !module.funcs.as_slice()[function_index].is_constructor {
             return Err(verify_error(
                 VerifyErrorKind.InvalidFunction,
                 "derived constructor flag requires constructor flag",
@@ -1135,7 +1110,8 @@ fn load_script_module(
                 -1,
             ))
         }
-        if function.upvals.len() > limits.max_upvalues {
+        let upv_len = module.funcs.as_slice()[function_index].upvals.len()
+        if upv_len > limits.max_upvalues {
             return Err(verify_error(
                 VerifyErrorKind.LimitExceeded,
                 "upvalue count exceeds limit",
@@ -1145,7 +1121,7 @@ fn load_script_module(
         }
         total_upvalues = checked_add(
             total_upvalues,
-            function.upvals.len(),
+            upv_len,
             function_index,
             -1,
         ) catch error {
@@ -1158,7 +1134,7 @@ fn load_script_module(
                 -1,
             ))
         }
-        if function.ic_count as i64 > total_ic_slots {
+        if module.funcs.as_slice()[function_index].ic_count as i64 > total_ic_slots {
             return Err(verify_error(
                 VerifyErrorKind.InvalidInlineCache,
                 "function inline-cache count exceeds module table",
@@ -1166,7 +1142,7 @@ fn load_script_module(
                 -1,
             ))
         }
-        let count = function.code.len()
+        let count = module.funcs.as_slice()[function_index].code.len()
         if count == 0 && function_index != instantiate {
             return Err(verify_error(
                 VerifyErrorKind.InvalidFallthrough,
@@ -1199,11 +1175,10 @@ fn load_script_module(
             ))
         }
 
-        let code = Vec[CheckInstruction].with_capacity(count)
-        errdefer code.destroy()
+        let mut code = Vec[CheckInstruction].with_capacity(count)
         let mut instruction_index = 0
         while instruction_index < count {
-            let instruction = function.code.iter_get(instruction_index)
+            let instruction = module.funcs.as_slice()[function_index].code.as_slice()[instruction_index]
             code.push(CheckInstruction {
                 opcode: instruction.op,
                 flags: instruction.flags,
@@ -1215,11 +1190,10 @@ fn load_script_module(
             instruction_index += 1
         }
 
-        let upvals = Vec[CheckUpvalue].with_capacity(function.upvals.len())
-        errdefer upvals.destroy()
+        let mut upvals = Vec[CheckUpvalue].with_capacity(upv_len)
         let mut upvalue_index = 0
-        while upvalue_index < function.upvals.len() {
-            let descriptor = function.upvals.iter_get(upvalue_index)
+        while upvalue_index < upv_len {
+            let descriptor = module.funcs.as_slice()[function_index].upvals.as_slice()[upvalue_index]
             upvals.push(CheckUpvalue {
                 is_local: descriptor.is_local,
                 index: descriptor.index as i64,
@@ -1232,8 +1206,8 @@ fn load_script_module(
             local_count: 0,
             max_stack: reg_count,
             reg_count: reg_count,
-            is_async: function.is_async,
-            is_generator: function.is_generator,
+            is_async: module.funcs.as_slice()[function_index].is_async,
+            is_generator: module.funcs.as_slice()[function_index].is_generator,
             code: code,
             upvals: upvals,
         })
@@ -1300,7 +1274,8 @@ fn check_register_range(
     if count == 0 {
         return Ok(void)
     }
-    try check_register(function, function_index, instruction, start)
+    check_register(function, function_index, instruction, start)?
+
     return check_register(function, function_index, instruction, start + count - 1)
 }
 
@@ -1396,7 +1371,7 @@ fn check_inline_cache_reference(
     function_index: i64,
     instruction: i64,
     slot: i64,
-    used_slots: HashSet[i64],
+    mut used_slots: HashSet[i64],
 ) -> Result[void, VerifyError] {
     if slot == NO_REGISTER as i64 {
         return Ok(void)
@@ -1434,14 +1409,15 @@ fn check_closure_capture(
     instruction: i64,
     child_index: i64,
 ) -> Result[void, VerifyError] {
-    let parent = module.functions.iter_get(parent_index)
-    let child = module.functions.iter_get(child_index)
+    let child_uv_len = module.functions.as_slice()[child_index].upvals.len()
+    let parent_uv_len = module.functions.as_slice()[parent_index].upvals.len()
     let mut index = 0
-    while index < child.upvals.len() {
-        let descriptor = child.upvals.iter_get(index)
+    while index < child_uv_len {
+        let descriptor = module.functions.as_slice()[child_index].upvals.as_slice()[index]
         if descriptor.is_local {
-            try check_register(parent, parent_index, instruction, descriptor.index)
-        } else if descriptor.index < 0 || descriptor.index >= parent.upvals.len() {
+            check_register(module.functions.as_slice()[parent_index], parent_index, instruction, descriptor.index)?
+
+        } else if descriptor.index < 0 || descriptor.index >= parent_uv_len {
             return Err(verify_error(
                 VerifyErrorKind.InvalidUpvalue,
                 "child captures parent upvalue " + fmt_i64(descriptor.index) +
@@ -1485,8 +1461,8 @@ fn check_instruction(
     function_index: i64,
     instruction_index: i64,
     instruction: CheckInstruction,
-    edges: Vec[ClosureEdge],
-    used_ic_slots: HashSet[i64],
+    mut edges: Vec[ClosureEdge],
+    mut used_ic_slots: HashSet[i64],
 ) -> Result[void, VerifyError] {
     let opcode = instruction.opcode
     let code_len = function.code.len()
@@ -1501,13 +1477,24 @@ fn check_instruction(
             instruction_index,
         ))
     }
-    if opcode == 66 || opcode == OP_IMPORT_GET {
+    if opcode == 66 {
         return Err(verify_error(
             VerifyErrorKind.ReservedOpcode,
-            "opcode " + fmt_i64(opcode as i64) + " is reserved",
+            "opcode 66 is a reserved gap",
             function_index,
             instruction_index,
         ))
+    }
+    if opcode == OP_IMPORT_GET {
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
+        return check_atom_imm(
+            module.atoms,
+            instruction.imm,
+            function_index,
+            instruction_index,
+            "import binding",
+        )
     }
     if opcode > 75 {
         return Err(verify_error(
@@ -1523,7 +1510,8 @@ fn check_instruction(
     }
     if opcode == OP_LOAD_UNDEF || opcode == OP_LOAD_NULL || opcode == OP_LOAD_INT ||
     opcode == OP_LOAD_UNINIT || opcode == OP_NEW_OBJ || opcode == OP_GET_THIS {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
         return Ok(void)
     }
     if opcode == OP_LOAD_BOOL {
@@ -1535,15 +1523,18 @@ fn check_instruction(
                 instruction_index,
             ))
         }
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
         return Ok(void)
     }
     if opcode == OP_LOAD_CONST {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
         return check_constant_reference(module, function_index, instruction_index, instruction.imm)
     }
     if opcode == OP_MOVE {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
         return check_register(function, function_index, instruction_index, instruction.b as i64)
     }
     if opcode == OP_JUMP || opcode == OP_LOOP_BACKEDGE {
@@ -1551,7 +1542,8 @@ fn check_instruction(
     }
     if opcode == OP_JUMP_IF_TRUE || opcode == OP_JUMP_IF_FALSE ||
     opcode == OP_JUMP_IF_NULLISH || opcode == OP_JUMP_IF_NOT_UNDEF {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
         return check_jump_target(code_len, instruction.imm, function_index, instruction_index)
     }
     if opcode == OP_CHECK_TDZ || opcode == OP_SET_THIS || opcode == OP_RETURN ||
@@ -1566,14 +1558,17 @@ fn check_instruction(
                 ))
             }
             if !has_async_frame {
-                try check_sync_cleanup(instruction, function_index, instruction_index)
+                check_sync_cleanup(instruction, function_index, instruction_index)?
+
             }
         }
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
         return Ok(void)
     }
     if opcode == OP_GET_GLOBAL || opcode == OP_TYPEOF_GLOBAL {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
         return check_atom_imm(
             module.atoms,
             instruction.imm,
@@ -1583,7 +1578,8 @@ fn check_instruction(
         )
     }
     if opcode == OP_SET_GLOBAL {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
         return check_atom_imm(
             module.atoms,
             instruction.imm,
@@ -1601,7 +1597,8 @@ fn check_instruction(
                 instruction_index,
             ))
         }
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
         return check_atom_imm(
             module.atoms,
             instruction.imm,
@@ -1619,7 +1616,8 @@ fn check_instruction(
                 instruction_index,
             ))
         }
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
         return check_upvalue_reference(
             function,
             function_index,
@@ -1636,7 +1634,8 @@ fn check_instruction(
                 instruction_index,
             ))
         }
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
         return check_upvalue_reference(
             function,
             function_index,
@@ -1652,7 +1651,8 @@ fn check_instruction(
     }
     if opcode == OP_ARR_PUSH || opcode == OP_ARR_SPREAD || opcode == OP_OBJ_SPREAD ||
     opcode == OP_CLASS_EXTENDS || opcode == OP_SET_HOME_OBJ {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
         return check_register(function, function_index, instruction_index, instruction.b as i64)
     }
     if opcode == OP_COPY_DATA_PROPS || opcode == OP_DEFINE_PROP ||
@@ -1673,20 +1673,24 @@ fn check_instruction(
                 instruction_index,
             ))
         }
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
-        try check_register(function, function_index, instruction_index, instruction.b as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
+        check_register(function, function_index, instruction_index, instruction.b as i64)?
+
         return check_register(function, function_index, instruction_index, instruction.c as i64)
     }
     if opcode == OP_GET_PROP_IC || opcode == OP_SET_PROP_IC {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
-        try check_register(function, function_index, instruction_index, instruction.b as i64)
-        try check_inline_cache_reference(
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
+        check_register(function, function_index, instruction_index, instruction.b as i64)?
+
+        check_inline_cache_reference(
             module,
             function_index,
             instruction_index,
             instruction.c as i64,
             used_ic_slots,
-        )
+        )?
         return check_atom_imm(
             module.atoms,
             instruction.imm,
@@ -1696,13 +1700,17 @@ fn check_instruction(
         )
     }
     if opcode == OP_GET_ELEM {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
-        try check_register(function, function_index, instruction_index, instruction.b as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
+        check_register(function, function_index, instruction_index, instruction.b as i64)?
+
         return check_register(function, function_index, instruction_index, instruction.c as i64)
     }
     if opcode == OP_DELETE_PROP {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
-        try check_register(function, function_index, instruction_index, instruction.b as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
+        check_register(function, function_index, instruction_index, instruction.b as i64)?
+
         return check_atom_imm(
             module.atoms,
             instruction.imm,
@@ -1712,13 +1720,17 @@ fn check_instruction(
         )
     }
     if opcode == OP_DELETE_ELEM {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
-        try check_register(function, function_index, instruction_index, instruction.b as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
+        check_register(function, function_index, instruction_index, instruction.b as i64)?
+
         return check_register(function, function_index, instruction_index, instruction.c as i64)
     }
     if opcode == OP_DEF_PRIVATE || opcode == OP_SET_PRIVATE {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
-        try check_register(function, function_index, instruction_index, instruction.b as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
+        check_register(function, function_index, instruction_index, instruction.b as i64)?
+
         return check_atom_imm(
             module.atoms,
             instruction.imm,
@@ -1728,8 +1740,10 @@ fn check_instruction(
         )
     }
     if opcode == OP_GET_PRIVATE || opcode == OP_HAS_PRIVATE {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
-        try check_register(function, function_index, instruction_index, instruction.b as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
+        check_register(function, function_index, instruction_index, instruction.b as i64)?
+
         return check_atom_imm(
             module.atoms,
             instruction.imm,
@@ -1739,9 +1753,12 @@ fn check_instruction(
         )
     }
     if opcode == OP_CLOSURE {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
-        try check_function_reference(module, function_index, instruction_index, instruction.imm)
-        try check_closure_capture(module, function_index, instruction_index, instruction.imm)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
+        check_function_reference(module, function_index, instruction_index, instruction.imm)?
+
+        check_closure_capture(module, function_index, instruction_index, instruction.imm)?
+
         edges.push(ClosureEdge {
             parent: function_index,
             child: instruction.imm,
@@ -1750,8 +1767,10 @@ fn check_instruction(
         return Ok(void)
     }
     if opcode == OP_GET_SUPER_PROP {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
-        try check_register(function, function_index, instruction_index, instruction.b as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
+        check_register(function, function_index, instruction_index, instruction.b as i64)?
+
         return check_atom_imm(
             module.atoms,
             instruction.imm,
@@ -1761,7 +1780,8 @@ fn check_instruction(
         )
     }
     if opcode == OP_CALL || opcode == OP_CONSTRUCT || opcode == OP_SUPER_CALL {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
         return check_register_range(
             function,
             function_index,
@@ -1771,7 +1791,8 @@ fn check_instruction(
         )
     }
     if opcode == OP_CALL_METHOD {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
         return check_register_range(
             function,
             function_index,
@@ -1781,38 +1802,42 @@ fn check_instruction(
         )
     }
     if opcode == OP_CALL_SPREAD {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
-        try check_register_range(
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
+        check_register_range(
             function,
             function_index,
             instruction_index,
             instruction.b as i64,
             2,
-        )
+        )?
         return check_register(function, function_index, instruction_index, instruction.c as i64)
     }
     if opcode == OP_CONSTRUCT_SPREAD || opcode == OP_SUPER_CALL_SPREAD {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
-        try check_register(function, function_index, instruction_index, instruction.b as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
+        check_register(function, function_index, instruction_index, instruction.b as i64)?
+
         return check_register(function, function_index, instruction_index, instruction.c as i64)
     }
     if opcode == OP_PUSH_TRY {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
         if instruction.b != NO_REGISTER {
-            try check_handler_target(
+            check_handler_target(
                 code_len,
                 instruction.b as i64,
                 function_index,
                 instruction_index,
-            )
+            )?
         }
         if instruction.c != NO_REGISTER {
-            try check_handler_target(
+            check_handler_target(
                 code_len,
                 instruction.c as i64,
                 function_index,
                 instruction_index,
-            )
+            )?
         }
         return Ok(void)
     }
@@ -1828,9 +1853,11 @@ fn check_instruction(
         return Ok(void)
     }
     if opcode == OP_JUMP_UNWIND {
-        try check_jump_target(code_len, instruction.imm, function_index, instruction_index)
+        check_jump_target(code_len, instruction.imm, function_index, instruction_index)?
+
         if instruction.c != NO_REGISTER {
-            try check_register(function, function_index, instruction_index, instruction.c as i64)
+            check_register(function, function_index, instruction_index, instruction.c as i64)?
+
         }
         return Ok(void)
     }
@@ -1843,42 +1870,52 @@ fn check_instruction(
                 instruction_index,
             ))
         }
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
         return check_register(function, function_index, instruction_index, instruction.b as i64)
     }
     if opcode == OP_PUSH_ITER_CLOSE {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
         if instruction.b != NO_REGISTER {
             if !has_async_frame {
-                try check_sync_cleanup(instruction, function_index, instruction_index)
+                check_sync_cleanup(instruction, function_index, instruction_index)?
+
             }
-            try check_register(function, function_index, instruction_index, instruction.b as i64)
+            check_register(function, function_index, instruction_index, instruction.b as i64)?
+
         }
         return Ok(void)
     }
     if opcode == OP_GET_ASYNC_ITER {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
-        try check_register(function, function_index, instruction_index, instruction.b as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
+        check_register(function, function_index, instruction_index, instruction.b as i64)?
+
         return check_register(function, function_index, instruction_index, instruction.c as i64)
     }
     if opcode == OP_ITER_NEXT || opcode == OP_ITER_UNPACK {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
-        try check_register(function, function_index, instruction_index, instruction.b as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
+        check_register(function, function_index, instruction_index, instruction.b as i64)?
+
         return check_register(function, function_index, instruction_index, instruction.c as i64)
     }
     if opcode == OP_YIELD || opcode == OP_AWAIT {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
         return check_register(function, function_index, instruction_index, instruction.b as i64)
     }
     if opcode == OP_NEW_REGEXP {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
-        try check_atom_imm(
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
+        check_atom_imm(
             module.atoms,
             instruction.b as i64,
             function_index,
             instruction_index,
             "regexp pattern",
-        )
+        )?
         return check_atom_imm(
             module.atoms,
             instruction.c as i64,
@@ -1896,8 +1933,10 @@ fn check_instruction(
                 instruction_index,
             ))
         }
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
-        try check_register(function, function_index, instruction_index, instruction.b as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
+        check_register(function, function_index, instruction_index, instruction.b as i64)?
+
         return check_register(function, function_index, instruction_index, instruction.c as i64)
     }
     if opcode == OP_UNARY {
@@ -1910,11 +1949,13 @@ fn check_instruction(
                 instruction_index,
             ))
         }
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
         return check_register(function, function_index, instruction_index, instruction.b as i64)
     }
     if opcode == OP_REST_ARGS || opcode == OP_ARR_SLICE_REST {
-        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        check_register(function, function_index, instruction_index, instruction.a as i64)?
+
         if opcode == OP_ARR_SLICE_REST {
             return check_register(
                 function,
@@ -1934,11 +1975,13 @@ fn check_instruction(
     ))
 }
 
+@derive(BitwiseCopy)
 struct CfgState {
     handler: i64,
     dispose_depth: i64,
 }
 
+@derive(BitwiseCopy, PartialEq, Eq)
 pub struct CfgHandlerKey {
     parent: i64,
     dispose_base: i64,
@@ -1950,28 +1993,20 @@ pub struct CfgHandlerKey {
     iterator_async_reg: u16,
 }
 
-impl HashKey for CfgHandlerKey {
-    pub fn hash(self) -> i64 {
-        let prime: i64 = 1099511628211
-        let mut hash = self.parent
-        hash = hash.wrapping_mul(prime) ^ self.dispose_base
-        hash = hash.wrapping_mul(prime) ^ self.finally_handler
-        hash = hash.wrapping_mul(prime) ^ (self.pending_finally_pc as i64)
-        hash = hash.wrapping_mul(prime) ^ (self.catch_pc as i64)
-        hash = hash.wrapping_mul(prime) ^ (self.catch_reg as i64)
-        hash = hash.wrapping_mul(prime) ^ self.iterator_reg
-        return hash.wrapping_mul(prime) ^ (self.iterator_async_reg as i64)
-    }
-
-    pub fn equal(self, other: CfgHandlerKey) -> bool {
-        return self.parent == other.parent && self.dispose_base == other.dispose_base &&
-        self.finally_handler == other.finally_handler &&
-        self.pending_finally_pc == other.pending_finally_pc &&
-        self.catch_pc == other.catch_pc && self.catch_reg == other.catch_reg &&
-        self.iterator_reg == other.iterator_reg && self.iterator_async_reg == other.iterator_async_reg
+impl Hash for CfgHandlerKey {
+    pub fn hash_into[H: Hasher](self, mut state: H) -> void {
+        state.write_u64(builtin.bitcast[u64](self.parent))
+        state.write_u64(builtin.bitcast[u64](self.dispose_base))
+        state.write_u64(builtin.bitcast[u64](self.finally_handler))
+        state.write_u64(self.pending_finally_pc as u64)
+        state.write_u64(self.catch_pc as u64)
+        state.write_u64(self.catch_reg as u64)
+        state.write_u64(builtin.bitcast[u64](self.iterator_reg))
+        state.write_u64(self.iterator_async_reg as u64)
     }
 }
 
+@derive(BitwiseCopy)
 struct CfgHandler {
     key: CfgHandlerKey,
     depth: i64,
@@ -1979,18 +2014,20 @@ struct CfgHandler {
     first_completion: i64,
 }
 
+@derive(BitwiseCopy)
 struct CfgCompletion {
     origin: i64,
     next: i64,
 }
 
+@derive(BitwiseCopy)
 enum CfgWork {
     Visit(i64),
     Resume(i64, i64),
 }
 
 struct Cfg {
-    function: CheckFunction,
+    code_len: i64,
     function_index: i64,
     states: Vec[CfgState],
     handlers: Vec[CfgHandler],
@@ -2006,13 +2043,13 @@ impl Cfg {
     }
 
     fn queue_state(
-        self,
+        mut self,
         target: i64,
         handler: i64,
         dispose_depth: i64,
         source: i64,
     ) -> Result[void, VerifyError] {
-        let previous = self.states.iter_get(target)
+        let previous = self.states.as_slice()[target]
         if previous.handler == -2 {
             let _ = self.states.set(
                 target,
@@ -2031,18 +2068,18 @@ impl Cfg {
 
     fn handler_depth(self, handler: i64) -> i64 {
         if handler < 0 { return 0 }
-        return self.handlers.iter_get(handler).depth
+        return self.handlers.as_slice()[handler].depth
     }
 
     fn dispose_base(self, handler: i64) -> i64 {
         if handler < 0 { return 0 }
-        return self.handlers.iter_get(handler).key.dispose_base
+        return self.handlers.as_slice()[handler].key.dispose_base
     }
 
-    fn intern_handler(self, key: CfgHandlerKey, depth: i64) -> i64 {
+    fn intern_handler(mut self, key: CfgHandlerKey, depth: i64) -> i64 {
         // Parent and finally IDs already represent their behavior. Sharing the
         // ID also shares the pending completions for an equivalent finally.
-        if let Some(id) = self.handler_ids.get(key) { return id }
+        if let Some(id) = self.handler_ids.get_copy(key) { return id }
         let id = self.handlers.len()
         self.handlers.push(CfgHandler {
             key: key,
@@ -2054,17 +2091,17 @@ impl Cfg {
         return id
     }
 
-    fn enter_finally(self, id: i64, origin: i64, source: i64) -> Result[void, VerifyError] {
-        let mut handler = self.handlers.iter_get(id)
-        try self.queue_state(
+    fn enter_finally(mut self, id: i64, origin: i64, source: i64) -> Result[void, VerifyError] {
+        let mut handler = self.handlers.as_slice()[id]
+        self.queue_state(
             handler.key.pending_finally_pc as i64,
             id,
             handler.key.dispose_base,
             source,
-        )
+        )?
 
         // Return uses origin -1. A jump uses its instruction index.
-        let key = id * (self.function.code.len() + 1) + origin + 1
+        let key = id * (self.code_len + 1) + origin + 1
         if self.seen_completions.insert(key) {
             if handler.end_pc >= 0 {
                 self.queue.push(CfgWork.Resume(id, origin))
@@ -2078,8 +2115,8 @@ impl Cfg {
         return Ok(void)
     }
 
-    fn end_finally(self, id: i64, pc: i64) -> void {
-        let mut handler = self.handlers.iter_get(id)
+    fn end_finally(mut self, id: i64, pc: i64) -> void {
+        let mut handler = self.handlers.as_slice()[id]
         if handler.end_pc >= 0 { return }
         handler.end_pc = pc
         let _ = self.handlers.set(id, handler)
@@ -2089,14 +2126,15 @@ impl Cfg {
         // continuation is valid from any of the finally's reachable ends.
         let mut next = handler.first_completion
         while next >= 0 {
-            let completion = self.completions.iter_get(next)
+            let completion = self.completions.as_slice()[next]
             self.queue.push(CfgWork.Resume(id, completion.origin))
             next = completion.next
         }
     }
 
     fn unwind(
-        self,
+        mut self,
+        code: []CheckInstruction,
         state: CfgState,
         origin: i64,
         source: i64,
@@ -2106,7 +2144,7 @@ impl Cfg {
         let mut target_dispose = 0
         let mut target_pc = -1
         if origin >= 0 {
-            let jump = self.function.code.iter_get(origin)
+            let jump = code[origin]
             target_try = jump.a as i64
             target_dispose = jump.b as i64
             target_pc = jump.imm
@@ -2131,7 +2169,7 @@ impl Cfg {
                 ))
             }
             crossed += 1
-            let handler = self.handlers.iter_get(id).key
+            let handler = self.handlers.as_slice()[id].key
             if target_dispose > handler.dispose_base {
                 return Err(self.error(
                     VerifyErrorKind.InvalidStackDepth,
@@ -2140,7 +2178,7 @@ impl Cfg {
                 ))
             }
             if handler.finally_handler >= 0 {
-                try self.enter_finally(handler.finally_handler, origin, source)
+                self.enter_finally(handler.finally_handler, origin, source)?
                 return Ok(crossed)
             }
             id = handler.parent
@@ -2154,41 +2192,36 @@ impl Cfg {
                     source,
                 ))
             }
-            try self.queue_state(target_pc, id, target_dispose, source)
+            self.queue_state(target_pc, id, target_dispose, source)?
         }
         return Ok(crossed)
     }
 }
 
 fn check_cfg(
-    function: CheckFunction,
+    code: []CheckInstruction,
+    is_generator: bool,
     function_index: i64,
     limits: VerifierLimits,
 ) -> Result[void, VerifyError] {
-    let code_len = function.code.len()
+    let code_len = code.len()
     // Only runtime initializers can reach here with empty code.
     if code_len == 0 { return Ok(void) }
 
-    let states = Vec[CfgState].with_capacity(code_len)
-    defer states.destroy()
-    let handlers = Vec[CfgHandler].new()
-    defer handlers.destroy()
-    let handler_ids = HashMap[CfgHandlerKey, i64].new()
-    defer handler_ids.destroy()
-    let queue = Vec[CfgWork].with_capacity(code_len)
-    defer queue.destroy()
-    let completions = Vec[CfgCompletion].new()
-    defer completions.destroy()
-    let seen_completions = HashSet[i64].with_capacity(0)
-    defer seen_completions.destroy()
+    let mut states = Vec[CfgState].with_capacity(code_len)
+    let mut handlers = Vec[CfgHandler].new()
+    let mut handler_ids = HashMap[CfgHandlerKey, i64].new()
+    let mut queue = Vec[CfgWork].with_capacity(code_len)
+    let mut completions = Vec[CfgCompletion].new()
+    let mut seen_completions = HashSet[i64].with_capacity(0)
 
     let mut index = 0
     while index < code_len {
         states.push(CfgState { handler: -2, dispose_depth: 0 })
         index += 1
     }
-    let cfg = Cfg {
-        function: function,
+    let mut cfg = Cfg {
+        code_len: code_len,
         function_index: function_index,
         states: states,
         handlers: handlers,
@@ -2197,42 +2230,46 @@ fn check_cfg(
         completions: completions,
         seen_completions: seen_completions,
     }
-    try cfg.queue_state(0, -1, 0, -1)
+    cfg.queue_state(0, -1, 0, -1)?
+
 
     let mut cursor = 0
     // Bound repeated handler walks and the number of queued continuations.
     let mut unwind_budget = HARD_MAX_INSTRUCTIONS
-    while cursor < queue.len() {
-        let work = queue.iter_get(cursor)
+    while cursor < cfg.queue.len() {
+        let work = cfg.queue.as_slice()[cursor]
         cursor += 1
         let pc = match work {
             CfgWork.Visit(pc) => pc,
             CfgWork.Resume(id, origin) => {
-                let handler = handlers.iter_get(id)
+                let handler = cfg.handlers.as_slice()[id]
                 let state = CfgState {
                     handler: handler.key.parent,
                     dispose_depth: handler.key.dispose_base,
                 }
-                unwind_budget -= try cfg.unwind(state, origin, handler.end_pc, unwind_budget)
+                let spent = cfg.unwind(code, state, origin, handler.end_pc, unwind_budget)?
+                unwind_budget -= spent
                 continue
             },
         }
-        let state = states.iter_get(pc)
-        let instruction = function.code.iter_get(pc)
+        let state = cfg.states.as_slice()[pc]
+        let instruction = code[pc]
         let opcode = instruction.opcode
         let mut next_handler = state.handler
         let mut next_dispose = state.dispose_depth
 
         if opcode == OP_RETURN || opcode == OP_JUMP_UNWIND {
             let origin = if opcode == OP_RETURN { -1 } else { pc }
-            unwind_budget -= try cfg.unwind(state, origin, pc, unwind_budget)
+            let spent = cfg.unwind(code, state, origin, pc, unwind_budget)?
+            unwind_budget -= spent
             continue
         }
         // The exceptional edges are seeded when the handlers are pushed.
         if opcode == OP_THROW { continue }
-        if (opcode == OP_YIELD || opcode == OP_AWAIT) && function.is_generator {
+        if (opcode == OP_YIELD || opcode == OP_AWAIT) && is_generator {
             // Resuming a suspended generator with return unwinds its handlers.
-            unwind_budget -= try cfg.unwind(state, -1, pc, unwind_budget)
+            let spent = cfg.unwind(code, state, -1, pc, unwind_budget)?
+            unwind_budget -= spent
         }
         if opcode == OP_JUMP || opcode == OP_LOOP_BACKEDGE ||
         opcode == OP_JUMP_IF_TRUE || opcode == OP_JUMP_IF_FALSE ||
@@ -2244,11 +2281,12 @@ fn check_cfg(
                     pc,
                 ))
             }
-            try cfg.queue_state(instruction.imm, state.handler, state.dispose_depth, pc)
+            cfg.queue_state(instruction.imm, state.handler, state.dispose_depth, pc)?
+
             if opcode == OP_JUMP || opcode == OP_LOOP_BACKEDGE { continue }
         }
         if opcode == OP_PUSH_TRY || opcode == OP_PUSH_ITER_CLOSE {
-            let depth = cfg.handler_depth(state.handler) + 1
+            let mut depth = cfg.handler_depth(state.handler) + 1
             if depth > MAX_CONTROL_OPERAND_DEPTH {
                 return Err(cfg.error(
                     VerifyErrorKind.LimitExceeded,
@@ -2284,7 +2322,8 @@ fn check_cfg(
                 key.finally_handler = finally_handler
                 // A throw through the finally has no local continuation at
                 // END_FINALLY. An outer handler has its own exceptional edge.
-                try cfg.queue_state(instruction.c as i64, finally_handler, state.dispose_depth, pc)
+                cfg.queue_state(instruction.c as i64, finally_handler, state.dispose_depth, pc)?
+
             }
             if opcode == OP_PUSH_TRY && instruction.b != NO_REGISTER {
                 let catch_handler = if key.finally_handler < 0 {
@@ -2294,7 +2333,8 @@ fn check_cfg(
                 }
                 key.catch_pc = instruction.b
                 key.catch_reg = instruction.a
-                try cfg.queue_state(instruction.b as i64, catch_handler, state.dispose_depth, pc)
+                cfg.queue_state(instruction.b as i64, catch_handler, state.dispose_depth, pc)?
+
             }
             next_handler = cfg.intern_handler(key, depth)
         }
@@ -2306,7 +2346,7 @@ fn check_cfg(
                     pc,
                 ))
             }
-            let handler = handlers.iter_get(state.handler)
+            let handler = cfg.handlers.as_slice()[state.handler]
             if opcode == OP_END_FINALLY && handler.key.pending_finally_pc != NO_REGISTER {
                 cfg.end_finally(state.handler, pc)
                 continue
@@ -2347,7 +2387,8 @@ fn check_cfg(
                 pc,
             ))
         }
-        try cfg.queue_state(pc + 1, next_handler, next_dispose, pc)
+        cfg.queue_state(pc + 1, next_handler, next_dispose, pc)?
+
     }
     return Ok(void)
 }
@@ -2365,9 +2406,9 @@ fn check_closure_graph(
     limits: VerifierLimits,
 ) -> Result[i64, VerifyError] {
     let function_count = module.functions.len()
-    let head = Vec[i64].with_capacity(function_count)
-    let indegree = Vec[i64].with_capacity(function_count)
-    let depth = Vec[i64].with_capacity(function_count)
+    let mut head = Vec[i64].with_capacity(function_count)
+    let mut indegree = Vec[i64].with_capacity(function_count)
+    let mut depth = Vec[i64].with_capacity(function_count)
     let mut index = 0
     while index < function_count {
         head.push(-1)
@@ -2375,30 +2416,24 @@ fn check_closure_graph(
         depth.push(0)
         index += 1
     }
-    defer head.destroy()
-    defer indegree.destroy()
-    defer depth.destroy()
 
-    let edge_next = Vec[i64].with_capacity(edges.len())
-    let edge_to = Vec[i64].with_capacity(edges.len())
-    defer edge_next.destroy()
-    defer edge_to.destroy()
+    let mut edge_next = Vec[i64].with_capacity(edges.len())
+    let mut edge_to = Vec[i64].with_capacity(edges.len())
     index = 0
     while index < edges.len() {
-        let edge = edges.iter_get(index)
+        let edge = edges.as_slice()[index]
         edge_to.push(edge.child)
-        edge_next.push(head.iter_get(edge.parent))
+        edge_next.push(head.as_slice()[edge.parent])
         let _ = head.set(edge.parent, index)
-        let _ = indegree.set(edge.child, indegree.iter_get(edge.child) + 1)
+        let _ = indegree.set(edge.child, indegree.as_slice()[edge.child] + 1)
         index += 1
     }
 
     if module.has_script_metadata {
         index = 0
         while index < function_count {
-            let function = module.functions.iter_get(index)
             if is_root_function(module, index) {
-                if function.upvals.len() != 0 {
+                if module.functions.as_slice()[index].upvals.len() != 0 {
                     return Err(verify_error(
                         VerifyErrorKind.InvalidUpvalue,
                         "entry function cannot capture upvalues",
@@ -2406,7 +2441,7 @@ fn check_closure_graph(
                         -1,
                     ))
                 }
-            } else if indegree.iter_get(index) == 0 {
+            } else if indegree.as_slice()[index] == 0 {
                 return Err(verify_error(
                     VerifyErrorKind.InvalidReference,
                     "non-root function has no closure reference",
@@ -2418,11 +2453,10 @@ fn check_closure_graph(
         }
     }
 
-    let queue = Vec[i64].with_capacity(function_count)
-    defer queue.destroy()
+    let mut queue = Vec[i64].with_capacity(function_count)
     index = 0
     while index < function_count {
-        if indegree.iter_get(index) == 0 {
+        if indegree.as_slice()[index] == 0 {
             queue.push(index)
         }
         index += 1
@@ -2432,14 +2466,14 @@ fn check_closure_graph(
     let mut processed: i64 = 0
     let mut max_depth: i64 = 0
     while cursor < queue.len() {
-        let parent = queue.iter_get(cursor)
+        let parent = queue.as_slice()[cursor]
         cursor += 1
         processed += 1
-        let mut edge_index = head.iter_get(parent)
+        let mut edge_index = head.as_slice()[parent]
         while edge_index >= 0 {
-            let child = edge_to.iter_get(edge_index)
-            let candidate = depth.iter_get(parent) + 1
-            if candidate > depth.iter_get(child) {
+            let child = edge_to.as_slice()[edge_index]
+            let candidate = depth.as_slice()[parent] + 1
+            if candidate > depth.as_slice()[child] {
                 let _ = depth.set(child, candidate)
             }
             if candidate > limits.max_closure_depth {
@@ -2450,22 +2484,22 @@ fn check_closure_graph(
                     -1,
                 ))
             }
-            if depth.iter_get(child) > max_depth {
-                max_depth = depth.iter_get(child)
+            if depth.as_slice()[child] > max_depth {
+                max_depth = depth.as_slice()[child]
             }
-            let remaining = indegree.iter_get(child) - 1
+            let remaining = indegree.as_slice()[child] - 1
             let _ = indegree.set(child, remaining)
             if remaining == 0 {
                 queue.push(child)
             }
-            edge_index = edge_next.iter_get(edge_index)
+            edge_index = edge_next.as_slice()[edge_index]
         }
     }
 
     if processed != function_count {
         index = 0
         while index < function_count {
-            if indegree.iter_get(index) > 0 {
+            if indegree.as_slice()[index] > 0 {
                 return Err(verify_error(
                     VerifyErrorKind.ReferenceCycle,
                     "closure graph contains a cycle",
@@ -2488,25 +2522,23 @@ fn check_module(
     module: CheckModule,
     limits: VerifierLimits,
 ) -> Result[VerifyReport, VerifyError] {
-    let edges = Vec[ClosureEdge].new()
-    defer edges.destroy()
-    let used_ic_slots = HashSet[i64].with_capacity(0)
-    defer used_ic_slots.destroy()
+    let mut edges = Vec[ClosureEdge].new()
+    let mut used_ic_slots = HashSet[i64].with_capacity(0)
     let mut total_instructions: i64 = 0
     let mut total_upvalues: i64 = 0
     let mut exception_handlers: i64 = 0
     let mut max_frame_slots: i64 = 0
     let mut function_index = 0
     while function_index < module.functions.len() {
-        let function = module.functions.iter_get(function_index)
-        if function.reg_count > max_frame_slots {
-            max_frame_slots = function.reg_count
+        let rc = module.functions.as_slice()[function_index].reg_count
+        if rc > max_frame_slots {
+            max_frame_slots = rc
         }
-        total_upvalues += function.upvals.len()
-        total_instructions += function.code.len()
+        total_upvalues += module.functions.as_slice()[function_index].upvals.len()
+        total_instructions += module.functions.as_slice()[function_index].code.len()
         let mut instruction_index = 0
-        while instruction_index < function.code.len() {
-            let instruction = function.code.iter_get(instruction_index)
+        while instruction_index < module.functions.as_slice()[function_index].code.len() {
+            let instruction = module.functions.as_slice()[function_index].code.as_slice()[instruction_index]
             if instruction.opcode == OP_PUSH_TRY ||
             instruction.opcode == OP_PUSH_ITER_CLOSE {
                 exception_handlers += 1
@@ -2521,12 +2553,12 @@ fn check_module(
             }
             check_instruction(
                 module,
-                function,
+                module.functions.as_slice()[function_index],
                 function_index,
                 instruction_index,
                 instruction,
-                edges,
-                used_ic_slots,
+                mut edges,
+                mut used_ic_slots,
             ) catch error {
                 return Err(error)
             }
@@ -2535,15 +2567,17 @@ fn check_module(
         function_index += 1
     }
 
-    try check_closure_graph(module, edges, limits)
+    check_closure_graph(module, edges, limits)?
+
 
     function_index = 0
     while function_index < module.functions.len() {
-        try check_cfg(
-            module.functions.iter_get(function_index),
+        check_cfg(
+            module.functions.as_slice()[function_index].code.as_slice(),
+            module.functions.as_slice()[function_index].is_generator,
             function_index,
             limits,
-        )
+        )?
         function_index += 1
     }
 
@@ -2655,28 +2689,28 @@ fn map_wire_error(error: WireError, offset: i64) -> VerifyError {
     }
 }
 
-fn read_u8(input: ByteBuffer, offset: i64) -> Result[u8, VerifyError] {
+fn read_u8(input: Bytes, offset: i64) -> Result[u8, VerifyError] {
     let value = input.at(offset) ?? {
         return Err(wire_error(VerifyErrorKind.Truncated, "truncated header", offset))
     }
     return Ok(value)
 }
 
-fn read_u16(input: ByteBuffer, offset: i64) -> Result[u16, VerifyError] {
-    let low = try read_u8(input, offset)
-    let high = try read_u8(input, offset + 1)
+fn read_u16(input: Bytes, offset: i64) -> Result[u16, VerifyError] {
+    let low = read_u8(input, offset)?
+    let high = read_u8(input, offset + 1)?
     return Ok((low as u16) | ((high as u16) << 8))
 }
 
-fn read_u32(input: ByteBuffer, offset: i64) -> Result[u32, VerifyError] {
-    let b0 = try read_u8(input, offset)
-    let b1 = try read_u8(input, offset + 1)
-    let b2 = try read_u8(input, offset + 2)
-    let b3 = try read_u8(input, offset + 3)
+fn read_u32(input: Bytes, offset: i64) -> Result[u32, VerifyError] {
+    let b0 = read_u8(input, offset)?
+    let b1 = read_u8(input, offset + 1)?
+    let b2 = read_u8(input, offset + 2)?
+    let b3 = read_u8(input, offset + 3)?
     return Ok((b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | ((b3 as u32) << 24))
 }
 
-fn preflight_wire(input: ByteBuffer, limits: VerifierLimits) -> Result[void, VerifyError] {
+fn preflight_wire(input: Bytes, limits: VerifierLimits) -> Result[void, VerifyError] {
     if input.len() > limits.max_file_bytes {
         return Err(wire_error(
             VerifyErrorKind.LimitExceeded,
@@ -2687,14 +2721,14 @@ fn preflight_wire(input: ByteBuffer, limits: VerifierLimits) -> Result[void, Ver
     if input.len() < KBC1_HEADER_SIZE {
         return Err(wire_error(VerifyErrorKind.Truncated, "input is shorter than header", 0))
     }
-    if try read_u8(input, 0) != KBC1_MAGIC_0 ||
-    try read_u8(input, 1) != KBC1_MAGIC_1 ||
-    try read_u8(input, 2) != KBC1_MAGIC_2 ||
-    try read_u8(input, 3) != KBC1_MAGIC_3 {
+    if read_u8(input, 0)? != KBC1_MAGIC_0 ||
+    read_u8(input, 1)? != KBC1_MAGIC_1 ||
+    read_u8(input, 2)? != KBC1_MAGIC_2 ||
+    read_u8(input, 3)? != KBC1_MAGIC_3 {
         return Err(wire_error(VerifyErrorKind.BadMagic, "bad KBC1 magic", 0))
     }
-    let major = try read_u16(input, 4)
-    let minor = try read_u16(input, 6)
+    let major = read_u16(input, 4)?
+    let minor = read_u16(input, 6)?
     if major != KBC1_FORMAT_MAJOR || minor != KBC1_FORMAT_MINOR {
         return Err(wire_error(
             VerifyErrorKind.UnsupportedVersion,
@@ -2702,14 +2736,14 @@ fn preflight_wire(input: ByteBuffer, limits: VerifierLimits) -> Result[void, Ver
             4,
         ))
     }
-    if try read_u32(input, 8) != 0 {
+    if read_u32(input, 8)? != 0 {
         return Err(wire_error(
             VerifyErrorKind.InvalidHeader,
             "header flags must be zero",
             8,
         ))
     }
-    let sections = (try read_u16(input, 12)) as i64
+    let sections = (read_u16(input, 12)?) as i64
     if sections > limits.max_sections {
         return Err(wire_error(
             VerifyErrorKind.LimitExceeded,
@@ -2724,14 +2758,14 @@ fn preflight_wire(input: ByteBuffer, limits: VerifierLimits) -> Result[void, Ver
             12,
         ))
     }
-    if (try read_u16(input, 14)) as i64 != KBC1_DIRECTORY_ENTRY_SIZE {
+    if (read_u16(input, 14)?) as i64 != KBC1_DIRECTORY_ENTRY_SIZE {
         return Err(wire_error(
             VerifyErrorKind.InvalidHeader,
             "directory entry size must be 24",
             14,
         ))
     }
-    let declared_size = (try read_u32(input, 16)) as i64
+    let declared_size = (read_u32(input, 16)?) as i64
     if declared_size < input.len() {
         return Err(wire_error(
             VerifyErrorKind.TrailingGarbage,
@@ -2746,21 +2780,21 @@ fn preflight_wire(input: ByteBuffer, limits: VerifierLimits) -> Result[void, Ver
             16,
         ))
     }
-    if (try read_u32(input, 20)) as i64 != KBC1_DIRECTORY_OFFSET {
+    if (read_u32(input, 20)?) as i64 != KBC1_DIRECTORY_OFFSET {
         return Err(wire_error(
             VerifyErrorKind.InvalidHeader,
             "directory offset must be 32",
             20,
         ))
     }
-    if (try read_u32(input, 24)) as i64 != KBC1_PAYLOAD_OFFSET {
+    if (read_u32(input, 24)?) as i64 != KBC1_PAYLOAD_OFFSET {
         return Err(wire_error(
             VerifyErrorKind.InvalidHeader,
             "payload offset must be 152",
             24,
         ))
     }
-    if try read_u32(input, 28) != 0 {
+    if read_u32(input, 28)? != 0 {
         return Err(wire_error(
             VerifyErrorKind.InvalidHeader,
             "reserved header field must be zero",
@@ -2774,7 +2808,8 @@ pub fn verify_bytecode_with_limits(
     module: BytecodeModule,
     limits: VerifierLimits,
 ) -> Result[VerifyReport, VerifyError] {
-    try validate_limits(limits)
+    validate_limits(limits)?
+
     let checkable = load_wire_module(module, limits) catch error {
         return Err(error)
     }
@@ -2801,7 +2836,8 @@ pub fn verify_script_module_with_limits(
     module: ScriptModule,
     limits: VerifierLimits,
 ) -> Result[VerifyReport, VerifyError] {
-    try validate_limits(limits)
+    validate_limits(limits)?
+
     let checkable = load_script_module(module, limits) catch error {
         return Err(error)
     }
@@ -2825,11 +2861,13 @@ pub fn verify_runtime_module(module: ScriptModule) -> Result[VerifyReport, Verif
 }
 
 pub fn verify_bytes_with_limits(
-    input: ByteBuffer,
+    input: Bytes,
     limits: VerifierLimits,
 ) -> Result[VerifyReport, VerifyError] {
-    try validate_limits(limits)
-    try preflight_wire(input, limits)
+    validate_limits(limits)?
+
+    preflight_wire(input, limits)?
+
     let policy = DecodePolicy {
         max_file_bytes: limits.max_file_bytes,
         max_constants: limits.max_constants,
@@ -2840,39 +2878,40 @@ pub fn verify_bytes_with_limits(
     let module = decode_bytecode_with_policy(input, policy) catch error {
         return Err(map_wire_error(error, -1))
     }
-    defer module.destroy()
     return verify_bytecode_with_limits(module, limits)
 }
 
-pub fn verify_bytes(input: ByteBuffer) -> Result[VerifyReport, VerifyError] {
+pub fn verify_bytes(input: Bytes) -> Result[VerifyReport, VerifyError] {
     return verify_bytes_with_limits(input, VerifierLimits.canonical())
 }
 
-pub fn verify(input: ByteBuffer) -> Result[VerifyReport, VerifyError] {
+pub fn verify(input: Bytes) -> Result[VerifyReport, VerifyError] {
     return verify_bytes(input)
 }
 
 pub fn verify_with_limits(
-    input: ByteBuffer,
+    input: Bytes,
     limits: VerifierLimits,
 ) -> Result[VerifyReport, VerifyError] {
     return verify_bytes_with_limits(input, limits)
 }
 
 pub fn verify_bytes_with_source(
-    input: ByteBuffer,
-    source: ByteBuffer,
+    input: Bytes,
+    source: Bytes,
 ) -> Result[VerifyReport, VerifyError] {
     return verify_bytes_with_source_and_limits(input, source, VerifierLimits.canonical())
 }
 
 pub fn verify_bytes_with_source_and_limits(
-    input: ByteBuffer,
-    source: ByteBuffer,
+    input: Bytes,
+    source: Bytes,
     limits: VerifierLimits,
 ) -> Result[VerifyReport, VerifyError] {
-    try validate_limits(limits)
-    try preflight_wire(input, limits)
+    validate_limits(limits)?
+
+    preflight_wire(input, limits)?
+
     let policy = DecodePolicy {
         max_file_bytes: limits.max_file_bytes,
         max_constants: limits.max_constants,
@@ -2883,7 +2922,6 @@ pub fn verify_bytes_with_source_and_limits(
     let module = decode_bytecode_with_policy(input, policy) catch error {
         return Err(map_wire_error(error, -1))
     }
-    defer module.destroy()
     if !module.source.matches(source) {
         return Err(wire_error(
             VerifyErrorKind.InvalidHeader,
