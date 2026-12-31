@@ -1392,6 +1392,9 @@ impl RegisterVm {
             }
             if let Some(val) = self.realm.modules.as_slice()[mi].bindings.get_copy(atom as i64) { return Some(val) }
         }
+        if let Some(lval) = self.realm.lexical_globals.get_copy(atom as i64) {
+            return Some(lval)
+        }
         return self.realm.globals.get_copy(atom as i64)
     }
 
@@ -1734,6 +1737,31 @@ impl RegisterVm {
                     if ins.b != 0 {
                         let _ = self.realm.modules.as_mut_slice()[mi].const_bindings.insert(gatom as i64, 1)
                     }
+                } else if ins.c == 0 && val.is_uninitialized() {
+                    // Top-level lexical TDZ binding (`let` / `const` / `class`):
+                    // keep lexical storage separate from globalThis property descriptors.
+                    let goid = self.realm.counter(CNT_GLOBAL_OBJ)
+                    let mut blocked = false
+                    if goid >= 0 && self.realm.is_object_alive(goid as u32) {
+                        let gidx = goid as i64
+                        let gflags = self.realm.objects.as_slice()[gidx].flags
+                        let gsh = self.realm.objects.as_slice()[gidx].shape_id
+                        if let Some(prop) = self.realm.shapes.find_prop(gsh, gatom) {
+                            if (gflags & OBJ_FROZEN) != 0 || (prop.attrs & PROP_ACCESSOR) != 0 || (prop.attrs & PROP_CONFIGURABLE) == 0 {
+                                blocked = true
+                            }
+                        }
+                    }
+                    if blocked {
+                        pending_err = Some(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot redeclare non-configurable global property"))
+                    } else {
+                        let _ = self.realm.lexical_globals.insert(gatom as i64, val)
+                    }
+                } else if ins.c == 0 && self.realm.lexical_globals.contains(gatom as i64) {
+                    let _ = self.realm.lexical_globals.insert(gatom as i64, val)
+                    if ins.b != 0 {
+                        let _ = self.realm.const_globals.insert(gatom as i64, 1)
+                    }
                 } else {
                     let goid = self.realm.counter(CNT_GLOBAL_OBJ)
                     if goid >= 0 && self.realm.is_object_alive(goid as u32) {
@@ -1826,6 +1854,15 @@ impl RegisterVm {
                         pending_err = Some(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Assignment to constant variable"))
                     } else {
                         let _ = self.realm.modules.as_mut_slice()[mi].bindings.insert(gatom as i64, self.reg_stack.iter_get(ra))
+                    }
+                } else if self.realm.lexical_globals.contains(gatom as i64) {
+                    let cur_lex = self.realm.lexical_globals.get_copy(gatom as i64) ?? ScriptValue.undefined()
+                    if cur_lex.is_uninitialized() {
+                        pending_err = Some(ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "Cannot access '" + self.realm.atoms.resolve(gatom) + "' before initialization"))
+                    } else if (self.realm.const_globals.get_copy(gatom as i64) ?? 0) != 0 {
+                        pending_err = Some(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Assignment to constant variable"))
+                    } else {
+                        let _ = self.realm.lexical_globals.insert(gatom as i64, self.reg_stack.iter_get(ra))
                     }
                 } else if !self.realm.globals.contains(gatom as i64) {
                     let goid = self.realm.counter(CNT_GLOBAL_OBJ)

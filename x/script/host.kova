@@ -69,8 +69,11 @@ impl Realm {
                 if (gflags & OBJ_FROZEN) != 0 || (prop.attrs & PROP_ACCESSOR) != 0 || (prop.attrs & PROP_WRITABLE) == 0 {
                     return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot redefine non-writable global property"))
                 }
+                // Preserve existing descriptor attributes (e.g. non-configurable).
+                let _ = self.objects.as_mut_slice()[gidx].slots.set(prop.slot as i64, fn_val)
+            } else {
+                self.define_own_prop(goid as u32, atom, fn_val, PROP_DEFAULT)?
             }
-            self.define_own_prop(goid as u32, atom, fn_val, PROP_DEFAULT)?
         }
         self.host_fns.push(HostFnEntry { name: "" + name, callback: callback })
         let _ = self.globals.insert(atom as i64, fn_val)
@@ -88,9 +91,19 @@ impl Realm {
                 if (gflags & OBJ_FROZEN) != 0 || (prop.attrs & PROP_ACCESSOR) != 0 || (prop.attrs & PROP_WRITABLE) == 0 {
                     return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot assign to read-only global property"))
                 }
+                if is_const {
+                    if (prop.attrs & PROP_CONFIGURABLE) == 0 {
+                        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot redefine non-configurable global property"))
+                    }
+                    self.define_own_prop(goid as u32, atom, val, 0)?
+                } else {
+                    // Preserve existing descriptor attributes (e.g. non-configurable).
+                    let _ = self.objects.as_mut_slice()[gidx].slots.set(prop.slot as i64, val)
+                }
+            } else {
+                let attrs: u8 = if is_const { 0 } else { PROP_DEFAULT }
+                self.define_own_prop(goid as u32, atom, val, attrs)?
             }
-            let attrs: u8 = if is_const { 0 } else { PROP_DEFAULT }
-            self.define_own_prop(goid as u32, atom, val, attrs)?
         }
         let _ = self.globals.insert(atom as i64, val)
         if is_const {

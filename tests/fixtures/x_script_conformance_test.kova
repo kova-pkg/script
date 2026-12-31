@@ -163,7 +163,7 @@ fn r2_regression_source() -> String {
         "const aeMsg = { toString() { aeOrder.push('msg'); return 'boom'; } };\n" +
         "const aeCauseVal = { id: 7 };\n" +
         "const aeOpts = { get cause() { aeOrder.push('cause'); return aeCauseVal; } };\n" +
-        "const aeIter = { [Symbol.iterator]() { aeOrder.push('iter'); let i = 0; return { next() { if (i < 2) { aeOrder.push('next'); return { value: i++, done: false }; } return { value: undefined, done: true }; } }; } };\n" +
+        "const aeIter = { [Symbol.iterator]() { aeOrder.push('iter'); let i = 0; return { next() { aeOrder.push('next'); if (i < 2) { return { value: i++, done: false }; } return { value: undefined, done: true }; } }; } };\n" +
         "const ae = new AggregateError(aeIter, aeMsg, aeOpts);\n" +
         "check(ae.message === 'boom' && ae.cause === aeCauseVal && ae.errors.join(',') === '0,1' && aeOrder.join(',') === 'msg,cause,iter,next,next,next', 'R2 AggregateError evaluation order');\n" +
         // P1: native function .name is materialized as configurable own data property.
@@ -171,6 +171,13 @@ fn r2_regression_source() -> String {
         "const objNameDesc = Object.getOwnPropertyDescriptor(Object, 'name');\n" +
         "check(objNameDesc.configurable === true && objNameDesc.writable === false && objNameDesc.enumerable === false, 'R2 native fn .name descriptor');\n" +
         "check(delete Object.name && !Object.hasOwn(Object, 'name') && Object.name === undefined, 'R2 native fn .name deletion persists');\n" +
+        // P1 (R3): top-level lexical `let` stays mutable and separate from shadowed configurable read-only global property.
+        "Object.defineProperty(globalThis, 'r3lex', { value: 0, writable: false, configurable: true });\n" +
+        "let r3lex = 1;\n" +
+        "r3lex = 2;\n" +
+        "check(r3lex === 2 && globalThis.r3lex === 0, 'R3 lexical let independent of shadowed global property');\n" +
+        // P1 (R3): writable non-configurable global descriptor prepared for host overwrite checks.
+        "Object.defineProperty(globalThis, 'r3nc', { value: 1, writable: true, configurable: false });\n" +
         // P1: global assignment invokes inherited setter even when globalThis is non-extensible.
         "let setterRan = 0; const proto = Object.create(Object.getPrototypeOf(globalThis));\n" +
         "Object.defineProperty(proto, 'r2inherited', { set(v) { setterRan = v; }, configurable: true });\n" +
@@ -189,6 +196,11 @@ fn run_r2_regressions() -> Result[void, ScriptError] {
     defer { rt.destroy() }
     let _ = rt.register_fn("check", check_script)?
     let _ = rt.eval(r2_regression_source())?
+    // P1 (R3): host global updates preserve existing non-configurable descriptor attributes.
+    rt.vm.realm.try_set_global("r3nc", ScriptValue.from_i64(2), false)?
+    let _ = rt.eval("check(globalThis.r3nc === 2 && Object.getOwnPropertyDescriptor(globalThis, 'r3nc').configurable === false, 'R3 try_set_global preserves non-configurable');")?
+    let _ = rt.register_fn("r3nc", check_script)?
+    let _ = rt.eval("check(typeof globalThis.r3nc === 'function' && Object.getOwnPropertyDescriptor(globalThis, 'r3nc').configurable === false, 'R3 register_fn preserves non-configurable');")?
     // P1: host registration after preventExtensions fails without publishing into globals.
     match rt.vm.realm.try_set_global("r2hostFail", ScriptValue.from_i64(42), false) {
         Ok(_) => return Err(ScriptError.runtime(ScriptErrKind.TypeError, "ConformanceError", "try_set_global must fail on frozen globalThis")),

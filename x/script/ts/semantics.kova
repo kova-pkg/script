@@ -774,7 +774,9 @@ impl LangSemantics for TsSemantics {
                 vm.realm.objects.as_mut_slice()[oidx].shape_id = next_shape
                 if !is_symbol_prop_key(key) {
                     let _ = vm.realm.globals.remove(key as i64)
-                    let _ = vm.realm.const_globals.remove(key as i64)
+                    if !vm.realm.lexical_globals.contains(key as i64) {
+                        let _ = vm.realm.const_globals.remove(key as i64)
+                    }
                 }
                 return Ok(true)
             }
