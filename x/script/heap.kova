@@ -312,6 +312,7 @@ pub struct SuspendedCell {
     pub dispose_stack: Vec[DisposeEntry],
     pub dispose_work: Option[DisposeWork],
     pub async_promise_obj: i64,
+    pub detached_upvals: Vec[u32],
 }
 
 @derive(BitwiseCopy)
@@ -489,6 +490,9 @@ pub struct Realm {
     pub weak_part_maps: WeakParticipantId,
     pub weak_part_shapes: WeakParticipantId,
     pub gc_dead_buf: Vec[u32],
+    pub gc_root_scratch: Vec[ScriptValue],
+    pub gc_ephemeron_conservative: bool,
+    pub active_derived_upvals: Vec[u32],
     pub globals: HashMap[i64, ScriptValue],
     pub lexical_globals: HashMap[i64, ScriptValue],
     pub lexical_const_globals: HashMap[i64, u8],
@@ -598,6 +602,9 @@ impl Realm {
             weak_part_maps: weak_part_maps,
             weak_part_shapes: weak_part_shapes,
             gc_dead_buf: Vec[u32].with_capacity(64),
+            gc_root_scratch: Vec[ScriptValue].with_capacity(32),
+            gc_ephemeron_conservative: false,
+            active_derived_upvals: Vec[u32].with_capacity(8),
             globals: HashMap[i64, ScriptValue].with_capacity(64),
             lexical_globals: HashMap[i64, ScriptValue].with_capacity(16),
             lexical_const_globals: HashMap[i64, u8].with_capacity(16),
@@ -926,7 +933,7 @@ impl Realm {
             if was_accessor { pair = self.objects.as_slice()[obj_id as i64].accessors.iter_get(old_value.payload) }
             let getter = desc.getter ?? pair.getter
             let setter = desc.setter ?? pair.setter
-            if locked && (!pair.getter.same_value(getter) || !pair.setter.same_value(setter)) {
+            if locked && (!self.val_same_value(pair.getter, getter) || !self.val_same_value(pair.setter, setter)) {
                 return Err(invalid)
             }
             pair = AccessorPair { getter: getter, setter: setter }
@@ -940,7 +947,7 @@ impl Realm {
 
         let value = desc.value ?? (if was_accessor { ScriptValue.undefined() } else { old_value })
         if locked && (old_attrs & PROP_WRITABLE) == 0 &&
-            ((attrs & PROP_WRITABLE) != 0 || !value.same_value(old_value)) {
+            ((attrs & PROP_WRITABLE) != 0 || !self.val_same_value(value, old_value)) {
             return Err(invalid)
         }
         return self.define_own_prop(obj_id, key, value, attrs)

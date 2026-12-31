@@ -313,9 +313,21 @@ impl LangSemantics for TsSemantics {
             if !rhs.is_object() {
                 return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot use 'in' operator to search for property in non-object"))
             }
-            let key = self.to_prop_key(vm, lhs)?
-            let found = has_property_js(vm, rhs.obj_id(), key)?
-            return Ok(ScriptValue.from_bool(found))
+            if vm.realm.objects.as_slice()[rhs.obj_id() as i64].exotic_kind == EXOTIC_PROXY {
+                let key = self.to_prop_key(vm, lhs)?
+                let found = has_property_js(vm, rhs.obj_id(), key)?
+                return Ok(ScriptValue.from_bool(found))
+            }
+            let lk = lookup_prop_key_no_intern(self, vm, lhs)?
+            if let Some(key) = lk.atom {
+                let found = has_property_js(vm, rhs.obj_id(), key)?
+                return Ok(ScriptValue.from_bool(found))
+            }
+            if lk.array_idx >= 0 {
+                let found = has_index_js_no_intern(vm, rhs.obj_id(), lk.array_idx)?
+                return Ok(ScriptValue.from_bool(found))
+            }
+            return Ok(ScriptValue.from_bool(false))
         }
         if op == BIN_INSTANCEOF {
             return exec_instanceof(vm, lhs, rhs)
@@ -323,7 +335,11 @@ impl LangSemantics for TsSemantics {
 
         if op == BIN_ADD {
             let lp = if lhs.is_object() { js_to_primitive(vm, lhs, false)? } else { lhs }
+            let _pin_add = vm.realm.pinned_roots.len()
+            defer { while vm.realm.pinned_roots.len() > _pin_add { let _ = vm.realm.pinned_roots.pop() } }
+            if lp.is_object() || lp.is_heap_string() { vm.realm.pinned_roots.push(lp) }
             let rp = if rhs.is_object() { js_to_primitive(vm, rhs, false)? } else { rhs }
+            if rp.is_object() || rp.is_heap_string() { vm.realm.pinned_roots.push(rp) }
             if lp.is_string() || rp.is_string() {
                 let ls = self.to_string_val(vm, lp)?
                 let rs = self.to_string_val(vm, rp)?
@@ -342,7 +358,11 @@ impl LangSemantics for TsSemantics {
 
         if op == BIN_LT || op == BIN_LE || op == BIN_GT || op == BIN_GE {
             let lp = if lhs.is_object() { js_to_primitive(vm, lhs, false)? } else { lhs }
+            let _pin_cmp = vm.realm.pinned_roots.len()
+            defer { while vm.realm.pinned_roots.len() > _pin_cmp { let _ = vm.realm.pinned_roots.pop() } }
+            if lp.is_object() || lp.is_heap_string() { vm.realm.pinned_roots.push(lp) }
             let rp = if rhs.is_object() { js_to_primitive(vm, rhs, false)? } else { rhs }
+            if rp.is_object() || rp.is_heap_string() { vm.realm.pinned_roots.push(rp) }
             if lp.is_string() && rp.is_string() {
                 let ls = vm.realm.str_val(lp)
                 let rs = vm.realm.str_val(rp)
@@ -749,8 +769,61 @@ impl LangSemantics for TsSemantics {
                 return Ok(ScriptValue.undefined())
             }
         }
-        let key = self.to_prop_key(vm, index)?
-        return vm.get_prop_fast_or_slow(recv, key, -1)
+        if recv.is_object() && vm.realm.objects.as_slice()[recv.obj_id() as i64].exotic_kind == EXOTIC_PROXY {
+            let key = self.to_prop_key(vm, index)?
+            return vm.get_prop_fast_or_slow(recv, key, -1)
+        }
+        let lk = lookup_prop_key_no_intern(self, vm, index)?
+        if let Some(key) = lk.atom {
+            return vm.get_prop_fast_or_slow(recv, key, -1)
+        }
+        if lk.array_idx >= 0 {
+            let idx = lk.array_idx
+            if recv.is_string() {
+                let s = vm.realm.str_val(recv)
+                let asc = vm.realm.str_is_ascii(recv)
+                if idx < utf16_len(s, asc) {
+                    let ch = utf16_slice(s, asc, idx, idx + 1)
+                    return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(ch)))
+                }
+                return Ok(ScriptValue.undefined())
+            }
+            if recv.is_object() {
+                let oidx = recv.obj_id() as i64
+                let ek = vm.realm.objects.as_slice()[oidx].exotic_kind
+                if ek == EXOTIC_ARRAY {
+                    if idx < vm.realm.objects.as_slice()[oidx].elements.len() {
+                        let elem = vm.realm.objects.as_slice()[oidx].elements.iter_get(idx)
+                        if !elem.is_uninitialized() {
+                            return Ok(elem)
+                        }
+                    }
+                    let mut cur: i64 = vm.realm.shapes.get_proto(vm.realm.objects.as_slice()[oidx].shape_id)
+                    let mut steps = 0
+                    while cur >= 0 && steps < 64 {
+                        let cek = vm.realm.objects.as_slice()[cur].exotic_kind
+                        if cek == EXOTIC_PROXY {
+                            let key = vm.realm.atoms.intern(fmt_i64(idx))
+                            return vm.get_prop_fast_or_slow(recv, key, -1)
+                        }
+                        if cek == EXOTIC_ARRAY && idx < vm.realm.objects.as_slice()[cur].elements.len() {
+                            let elem = vm.realm.objects.as_slice()[cur].elements.iter_get(idx)
+                            if !elem.is_uninitialized() { return Ok(elem) }
+                        }
+                        if cek == EXOTIC_TYPED_ARRAY && idx < typed_array_len(vm, cur as u32) {
+                            return Ok(typed_array_read(mut vm, cur as u32, idx))
+                        }
+                        cur = vm.realm.shapes.get_proto(vm.realm.objects.as_slice()[cur].shape_id)
+                        steps += 1
+                    }
+                    return Ok(ScriptValue.undefined())
+                }
+                if ek == EXOTIC_TYPED_ARRAY {
+                    return Ok(typed_array_read(mut vm, recv.obj_id(), idx))
+                }
+            }
+        }
+        return Ok(ScriptValue.undefined())
     }
 
     @no_suspend
@@ -1698,6 +1771,83 @@ fn make_data_desc_obj(mut vm: RegisterVm, val: ScriptValue, writable: bool, enum
     return Ok(ScriptValue.from_object(desc_obj))
 }
 
+struct PropKeyLookup {
+    atom: Option[u32],
+    array_idx: i64,
+}
+
+fn lookup_prop_key_no_intern(sem: TsSemantics, mut vm: RegisterVm, val: ScriptValue) -> Result[PropKeyLookup, ScriptError] {
+    if val.is_symbol() {
+        return Ok(PropKeyLookup { atom: Some(symbol_to_prop_key(val.aux)), array_idx: -1 })
+    }
+    if val.is_atom_string() {
+        return Ok(PropKeyLookup { atom: Some(val.atom_id()), array_idx: -1 })
+    }
+    if val.is_int() {
+        let s = fmt_i64(val.payload)
+        let atom = match vm.realm.atoms.map.get_copy(s) {
+            Some(existing) => Some(existing as u32),
+            None => None,
+        }
+        return Ok(PropKeyLookup { atom: atom, array_idx: if val.payload >= 0 { val.payload } else { -1 } })
+    }
+    let s = if val.is_heap_string() {
+        vm.realm.str_val(val)
+    } else {
+        sem.to_string_val(vm, val)?
+    }
+    let atom = match vm.realm.atoms.map.get_copy(s) {
+        Some(existing) => Some(existing as u32),
+        None => None,
+    }
+    let idx = if atom == None { parse_array_index(s) } else { -1 }
+    return Ok(PropKeyLookup { atom: atom, array_idx: idx })
+}
+
+fn has_own_index_no_intern(mut vm: RegisterVm, value: ScriptValue, index: i64) -> bool {
+    if index < 0 { return false }
+    if value.is_string() {
+        let s = vm.realm.str_val(value)
+        let asc = vm.realm.str_is_ascii(value)
+        return index < utf16_len(s, asc)
+    }
+    if value.is_object() {
+        let oid = value.obj_id()
+        let ek = vm.realm.objects.as_slice()[oid as i64].exotic_kind
+        if ek == EXOTIC_ARRAY && index < vm.realm.objects.as_slice()[oid as i64].elements.len() {
+            return !vm.realm.objects.as_slice()[oid as i64].elements.iter_get(index).is_uninitialized()
+        }
+        if ek == EXOTIC_TYPED_ARRAY && index < typed_array_len(vm, oid) {
+            return true
+        }
+    }
+    return false
+}
+
+fn has_index_js_no_intern(mut vm: RegisterVm, oid: u32, index: i64) -> Result[bool, ScriptError] {
+    if index < 0 { return Ok(false) }
+    let mut cur: i64 = oid as i64
+    let mut steps = 0
+    while cur >= 0 && steps < 64 {
+        let ek = vm.realm.objects.as_slice()[cur].exotic_kind
+        if ek == EXOTIC_PROXY {
+            let key = vm.realm.atoms.intern(fmt_i64(index))
+            return has_property_js(vm, cur as u32, key)
+        }
+        if ek == EXOTIC_ARRAY && index < vm.realm.objects.as_slice()[cur].elements.len() {
+            if !vm.realm.objects.as_slice()[cur].elements.iter_get(index).is_uninitialized() {
+                return Ok(true)
+            }
+        }
+        if ek == EXOTIC_TYPED_ARRAY && index < typed_array_len(vm, cur as u32) {
+            return Ok(true)
+        }
+        cur = vm.realm.shapes.get_proto(vm.realm.objects.as_slice()[cur].shape_id)
+        steps += 1
+    }
+    return Ok(false)
+}
+
 fn dispatch_object_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this_val: ScriptValue, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
     let a0 = arg_at(args, 0)
     if bid == BI_OBJECT_CTOR {
@@ -1712,8 +1862,14 @@ fn dispatch_object_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this_
         if value.is_nullish() {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot convert null or undefined to object"))
         }
-        let key = sem.to_prop_key(vm, if bid == BI_OBJECT_HAS_OWN { arg_at(args, 1) } else { a0 })?
-        return Ok(ScriptValue.from_bool(has_own_property(vm, value, key)))
+        let lk = lookup_prop_key_no_intern(sem, vm, if bid == BI_OBJECT_HAS_OWN { arg_at(args, 1) } else { a0 })?
+        if let Some(key) = lk.atom {
+            return Ok(ScriptValue.from_bool(has_own_property(vm, value, key)))
+        }
+        if lk.array_idx >= 0 {
+            return Ok(ScriptValue.from_bool(has_own_index_no_intern(vm, value, lk.array_idx)))
+        }
+        return Ok(ScriptValue.from_bool(false))
     }
     if bid == BI_OBJECT_TO_STRING {
         return Ok(ScriptValue.from_atom(vm.realm.atoms.intern("[object Object]")))
@@ -1861,7 +2017,39 @@ fn dispatch_object_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this_
         if a0.is_nullish() {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot convert undefined or null to object"))
         }
-        let key = sem.to_prop_key(vm, arg_at(args, 1))?
+        let lk = lookup_prop_key_no_intern(sem, vm, arg_at(args, 1))?
+        let key = match lk.atom {
+            Some(k) => k,
+            None => {
+                if lk.array_idx >= 0 {
+                    let idx = lk.array_idx
+                    if a0.is_string() {
+                        let s = vm.realm.str_val(a0)
+                        let asc = vm.realm.str_is_ascii(a0)
+                        if idx < utf16_len(s, asc) {
+                            let ch = utf16_slice(s, asc, idx, idx + 1)
+                            return make_data_desc_obj(vm, ScriptValue.from_atom(vm.realm.atoms.intern(ch)), false, true, false)
+                        }
+                    } else if a0.is_object() {
+                        let oid = a0.obj_id()
+                        let oidx = oid as i64
+                        let ek = vm.realm.objects.as_slice()[oidx].exotic_kind
+                        let flags = vm.realm.objects.as_slice()[oidx].flags
+                        if ek == EXOTIC_ARRAY && idx < vm.realm.objects.as_slice()[oidx].elements.len() {
+                            let elem = vm.realm.objects.as_slice()[oidx].elements.iter_get(idx)
+                            if !elem.is_uninitialized() {
+                                return make_data_desc_obj(vm, elem, (flags & OBJ_FROZEN) == 0, true, (flags & (OBJ_SEALED | OBJ_FROZEN)) == 0)
+                            }
+                        }
+                        if ek == EXOTIC_TYPED_ARRAY && idx < typed_array_len(vm, oid) {
+                            let elem = typed_array_read(mut vm, oid, idx)
+                            return make_data_desc_obj(vm, elem, true, true, true)
+                        }
+                    }
+                }
+                return Ok(ScriptValue.undefined())
+            },
+        }
         if a0.is_string() {
             let s = vm.realm.str_val(a0)
             let asc = vm.realm.str_is_ascii(a0)
@@ -2347,14 +2535,19 @@ fn dispatch_array_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this_v
     }
 
     if bid == BI_ARR_FIND_LAST || bid == BI_ARR_FIND_LAST_INDEX {
+        let _pin_fl = vm.realm.pinned_roots.len()
+        defer { while vm.realm.pinned_roots.len() > _pin_fl { let _ = vm.realm.pinned_roots.pop() } }
         let mut i = len - 1
         while i >= 0 {
             let item = sem.get_elem(vm, this_val, ScriptValue.from_i64(i))?
+            let _pin_it_fl = vm.realm.pinned_roots.len()
+            if item.is_object() || item.is_heap_string() { vm.realm.pinned_roots.push(item) }
             let mut cargs = Vec[ScriptValue].with_capacity(3)
             cargs.push(item)
             cargs.push(ScriptValue.from_i64(i))
             cargs.push(this_val)
             let ok = vm.call_value(cb, this_arg, cargs)?
+            while vm.realm.pinned_roots.len() > _pin_it_fl { let _ = vm.realm.pinned_roots.pop() }
             if sem.is_truthy(vm.realm, ok) {
                 return Ok(if bid == BI_ARR_FIND_LAST { item } else { ScriptValue.from_i64(i) })
             }
@@ -2369,7 +2562,7 @@ fn dispatch_array_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this_v
     let mut _si = 0
     while _si < snap.len() {
         let _sv = snap.iter_get(_si)
-        if _sv.is_object() {
+        if _sv.is_object() || _sv.is_heap_string() {
             vm.realm.pinned_roots.push(_sv)
         }
         _si += 1
@@ -2399,12 +2592,15 @@ fn dispatch_array_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this_v
         while if is_right { i >= 0 } else { i < snap.len() } {
             let raw = snap.iter_get(i)
             if !raw.is_uninitialized() {
+                let _pin_acc = vm.realm.pinned_roots.len()
+                if acc.is_object() || acc.is_heap_string() { vm.realm.pinned_roots.push(acc) }
                 let mut cargs = Vec[ScriptValue].with_capacity(4)
                 cargs.push(acc)
                 cargs.push(raw)
                 cargs.push(ScriptValue.from_i64(i))
                 cargs.push(this_val)
                 acc = vm.call_value(cb, ScriptValue.undefined(), cargs)?
+                while vm.realm.pinned_roots.len() > _pin_acc { let _ = vm.realm.pinned_roots.pop() }
             }
             i = if is_right { i - 1 } else { i + 1 }
         }

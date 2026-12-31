@@ -6,7 +6,7 @@
 import x.script.{
     ATOM_EMPTY, ATOM_LENGTH, ATOM_RAW,
     AtomResult, GcResult, HostCallCtx, Realm, SandboxLimits, ScriptErrKind,
-    ScriptError, ScriptValue, TAG_HEAP_STR,
+    ScriptError, ScriptValue, TAG_HEAP_STR, UpvalueCell,
     collect_garbage, gc_safepoint, lookup_property_atom, retain_property_atom,
 }
 import x.script.ts.{TsRuntime}
@@ -144,7 +144,7 @@ fn test_weakmap_ephemeron_and_side_tables() -> Result[void, String] {
         "check(true, 'all side tables swept cleanly');\n"
     let _ = rt.eval(src) catch e { return Err("weakmap_side_tables: " + e.format()) }
     assert_true(rt.vm.realm.free_closures.len() > 0, "closures free-list populated")?
-    assert_true(rt.vm.realm.free_upvalues.len() > 0, "upvalues free-list populated")?
+    assert_true(rt.vm.realm.gc_driver.table_live_count(rt.vm.realm.gc_tbl_upvalues) < rt.vm.realm.upvalues.len() as u32, "upvalues reclaimed by GcSlotTable")?
     assert_true(rt.vm.realm.free_promises.len() > 0, "promises free-list populated")?
     assert_true(rt.vm.realm.free_maps.len() > 0, "maps free-list populated")?
     assert_true(rt.vm.realm.free_buffers.len() > 0, "buffers free-list populated")?
@@ -163,14 +163,15 @@ fn test_10k_flat_plateau() -> Result[void, String] {
     let mut rt = TsRuntime.create() catch e { return Err(e.format()) }
     defer { rt.destroy() }
     let _ = rt.register_fn("forceGc", host_force_gc) catch e { return Err(e.format()) }
-    // Warm up then run 10,000 iterations allocating objects, dynamic strings, closures, and Maps.
+    // Warm up then run TWO 10,000-iteration batches with NO manual forceGc inside the loops
+    // to prove automatic GC triggers and memory plateaus strictly across 10k -> 20k.
     let _ = rt.eval("let acc = 0; for (let i = 0; i < 500; i++) { const o = { a: i, s: 'w_' + i }; const f = () => o.a; acc += f(); }") catch e { return Err(e.format()) }
     let _ = collect_garbage(mut rt.vm.realm)
     let base_objs = rt.vm.realm.gc_live_object_slots() as i64
     let base_strs = rt.vm.realm.gc_live_string_slots() as i64
-    let base_bytes = rt.vm.realm.gc_stats_snapshot().retained_bytes as i64
+    let base_gc_runs = rt.vm.realm.counter(4)
 
-    let _ = rt.eval(
+    let loop_src =
         "let total = 0;\n" +
         "for (let i = 0; i < 10000; i++) {\n" +
         "  const obj = { a: i, b: 'dyn_' + i + '_tail' };\n" +
@@ -180,20 +181,27 @@ fn test_10k_flat_plateau() -> Result[void, String] {
         "  total += fn();\n" +
         "}\n" +
         "total;\n"
-    ) catch e { return Err("10k plateau: " + e.format()) }
-    let _ = collect_garbage(mut rt.vm.realm)
+    let _ = rt.eval(loop_src) catch e { return Err("10k plateau batch 1: " + e.format()) }
+    let auto_runs_1 = rt.vm.realm.counter(4) - base_gc_runs
+    let mid_bytes = rt.vm.realm.gc_stats_snapshot().retained_bytes as i64
+    let mid_objs = rt.vm.realm.gc_live_object_slots() as i64
+    let mid_strs = rt.vm.realm.gc_live_string_slots() as i64
+
+    let _ = rt.eval(loop_src) catch e { return Err("10k plateau batch 2: " + e.format()) }
+    let auto_runs_2 = rt.vm.realm.counter(4) - base_gc_runs
+    let end_stats = rt.vm.realm.gc_stats_snapshot()
+    let end_bytes = end_stats.retained_bytes as i64
     let end_objs = rt.vm.realm.gc_live_object_slots() as i64
     let end_strs = rt.vm.realm.gc_live_string_slots() as i64
-    let gc_runs = rt.vm.realm.counter(4) // CNT_GC_RUNS
-    let end_stats = rt.vm.realm.gc_stats_snapshot()
-    println("PLATEAU base_objs=" + fmt_i64(base_objs) + " end_objs=" + fmt_i64(end_objs) +
-        " base_strs=" + fmt_i64(base_strs) + " end_strs=" + fmt_i64(end_strs) +
-        " base_bytes=" + fmt_i64(base_bytes) + " end_bytes=" + fmt_i64(end_stats.retained_bytes as i64) +
-        " gc_runs=" + fmt_i64(gc_runs) +
+    println("PLATEAU base_objs=" + fmt_i64(base_objs) + " mid_objs=" + fmt_i64(mid_objs) + " end_objs=" + fmt_i64(end_objs) +
+        " base_strs=" + fmt_i64(base_strs) + " mid_strs=" + fmt_i64(mid_strs) + " end_strs=" + fmt_i64(end_strs) +
+        " mid_bytes=" + fmt_i64(mid_bytes) + " end_bytes=" + fmt_i64(end_bytes) +
+        " auto_runs_1=" + fmt_i64(auto_runs_1) + " auto_runs_2=" + fmt_i64(auto_runs_2) +
         " col_allocs=" + fmt_i64(end_stats.collection_alloc_count as i64))
-    assert_true(gc_runs >= 2, "automatic GC triggered during 10k loop")?
-    assert_true(end_objs <= base_objs + 64, "live objects plateaued cleanly")?
-    assert_true(end_strs <= base_strs + 64, "live heap strings plateaued cleanly")?
+    assert_true(auto_runs_1 >= 2 && auto_runs_2 > auto_runs_1, "automatic GC triggered across both 10k loops without manual forceGc")?
+    assert_true(end_objs <= mid_objs + 64, "live objects plateaued from 10k to 20k")?
+    assert_true(end_strs <= mid_strs + 64, "live heap strings plateaued from 10k to 20k")?
+    assert_true(end_bytes <= mid_bytes + (mid_bytes / 2) + 65536, "retained bytes plateaued from 10k to 20k")?
     assert_true(end_stats.collection_alloc_count == 0, "zero allocations during GC")?
     println("PASS test_10k_flat_plateau")
     return Ok(void)
@@ -235,6 +243,103 @@ fn test_emergency_gc_and_oom() -> Result[void, String] {
     return Ok(void)
 }
 
+fn test_r1_rooting_and_mixed_strings() -> Result[void, String] {
+    let mut rt = TsRuntime.create() catch e { return Err(e.format()) }
+    defer { rt.destroy() }
+    let _ = rt.register_fn("forceGc", host_force_gc) catch e { return Err(e.format()) }
+    let _ = rt.register_fn("check", host_check) catch e { return Err(e.format()) }
+    let atoms_before_miss = rt.vm.realm.atoms.strings.len()
+    let src =
+        // P0 #2: generator detached open upvalues survive full GC across yields.
+        "function* genUpv() {\n" +
+        "  let x = { val: 'kept_' + 'gen' };\n" +
+        "  const reader = () => x.val;\n" +
+        "  yield reader;\n" +
+        "  forceGc();\n" +
+        "  yield reader();\n" +
+        "  x = { val: 'updated_' + 'gen' };\n" +
+        "  yield reader();\n" +
+        "}\n" +
+        "const g = genUpv();\n" +
+        "const rfn = g.next().value;\n" +
+        "forceGc();\n" +
+        "check(g.next().value === 'kept_gen' && rfn() === 'kept_gen', 'R1 detached generator upvalue survives GC');\n" +
+        "check(g.next().value === 'updated_gen' && rfn() === 'updated_gen', 'R1 generator upvalue remains live');\n" +
+        // P0 #3: JSON.parse reviver survives GC during traversal and holder/context creation.
+        "const parsed = JSON.parse('{\"a\":[1,{\"b\":\"ok\"}],\"c\":3}', (k, v, ctx) => { forceGc(); return v; });\n" +
+        "check(parsed.a[1].b === 'ok' && parsed.c === 3, 'R1 JSON.parse reviver survives GC');\n" +
+        // P0 #4: coercion heap string & Array.prototype.map snapshot heap string survive GC.
+        "const lhsObj = { valueOf() { return 'pre_' + 'lhs'; } };\n" +
+        "const rhsObj = { valueOf() { forceGc(); return '_post'; } };\n" +
+        "check((lhsObj + rhsObj) === 'pre_lhs_post', 'R1 coercion heap string rooted across second coercion');\n" +
+        "const hsArr = []; for (let i = 0; i < 10; i++) { hsArr.push('ms_' + i + '_end'); }\n" +
+        "const mapped = hsArr.map((s) => { forceGc(); return s; });\n" +
+        "check(mapped[0] === 'ms_0_end' && mapped[9] === 'ms_9_end', 'R1 Array.map heap string snapshot survives GC');\n" +
+        // P1 #10: Set.isSupersetOf and Object.defineProperty with mixed TAG_STRING / TAG_HEAP_STR.
+        "const dynKey = 'mix_' + 'key';\n" +
+        "const setA = new Set(['mix_key']);\n" +
+        "const setB = new Set([dynKey]);\n" +
+        "check(setA.isSupersetOf(setB) === true, 'R1 Set.isSupersetOf matches mixed atom/heap strings');\n" +
+        "const dpObj = {};\n" +
+        "Object.defineProperty(dpObj, 'p', { value: 'mix_key', writable: false, configurable: false });\n" +
+        "Object.defineProperty(dpObj, 'p', { value: dynKey });\n" +
+        "check(dpObj.p === 'mix_key', 'R1 defineProperty accepts equal mixed atom/heap string');\n"
+    let _ = rt.eval(src) catch e { return Err("r1_rooting_and_mixed_strings: " + e.format()) }
+    // P1 #9: read-only computed property misses MUST NOT grow AtomTable.
+    // Compile probeMissing first so source-literal interning happens before measurement.
+    let _ = rt.eval(
+        "const probeObj = { existing: 1 };\n" +
+        "function probeMissing(start, count) {\n" +
+        "  for (let i = start; i < start + count; i++) {\n" +
+        "    const k = 'no_such_key_' + i;\n" +
+        "    check(probeObj[k] === undefined && !(k in probeObj) && !Object.hasOwn(probeObj, k) && Object.getOwnPropertyDescriptor(probeObj, k) === undefined, 'R1 missing key');\n" +
+        "  }\n" +
+        "}\n" +
+        "probeMissing(0, 1);\n"
+    ) catch e { return Err("r1_missing_key_setup: " + e.format()) }
+    let miss_before = rt.vm.realm.atoms.strings.len()
+    let _ = rt.eval("probeMissing(1, 50);\n") catch e { return Err("r1_missing_key_probe: " + e.format()) }
+    let miss_after = rt.vm.realm.atoms.strings.len()
+    let _ = atoms_before_miss
+    if miss_after != miss_before {
+        return Err("read-only computed property misses grew AtomTable: " + fmt_i64(miss_before) + " -> " + fmt_i64(miss_after))
+    }
+    assert_true(rt.vm.realm.gc_stats_snapshot().collection_alloc_count == 0, "zero allocations during GC")?
+    println("PASS test_r1_rooting_and_mixed_strings")
+    return Ok(void)
+}
+
+fn test_upvalue_oom_no_trap() -> Result[void, String] {
+    // P0 #7: tight GC budget during upvalue allocation returns MemoryQuotaExceeded cleanly (zero trap).
+    let mut realm = Realm.create_with_gc_limit(SandboxLimits.default_limits(), 65536)
+    let mut saw_oom = false
+    let mut i = 0
+    while i < 2000 {
+        let res = realm.alloc_upvalue_slot(UpvalueCell {
+            is_open: true,
+            abs_reg: i,
+            closed: ScriptValue.undefined(),
+        })
+        match res {
+            Ok(uid) => {
+                // Keep every upvalue rooted via active_derived_upvals so GC cannot reclaim them.
+                realm.active_derived_upvals.push(uid)
+            },
+            Err(e) => {
+                if e.kind == ScriptErrKind.MemoryQuotaExceeded {
+                    saw_oom = true
+                    break
+                }
+                return Err("expected MemoryQuotaExceeded from upvalue alloc, got " + e.format())
+            },
+        }
+        i += 1
+    }
+    assert_true(saw_oom, "upvalue exhaustion returned MemoryQuotaExceeded cleanly without trapping")?
+    println("PASS test_upvalue_oom_no_trap")
+    return Ok(void)
+}
+
 fn run_all() -> Result[void, String] {
     let b0 = unsafe { keel_rt_audit_live_bytes() }
     let h0 = unsafe { keel_rt_audit_live_handles() }
@@ -243,6 +348,8 @@ fn run_all() -> Result[void, String] {
     test_weakmap_ephemeron_and_side_tables()?
     test_10k_flat_plateau()?
     test_emergency_gc_and_oom()?
+    test_r1_rooting_and_mixed_strings()?
+    test_upvalue_oom_no_trap()?
     let db = unsafe { keel_rt_audit_live_bytes() } - b0
     let dh = unsafe { keel_rt_audit_live_handles() } - h0
     println("AUDIT delta_bytes=" + fmt_i64(db) + " delta_handles=" + fmt_i64(dh))

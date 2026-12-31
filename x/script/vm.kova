@@ -325,10 +325,26 @@ impl RegisterVm {
         return -1
     }
 
-    fn ensure_derived_this_uv(mut self, frame_idx: i64) -> u32 {
+    fn pop_frame_meta_and_derived(mut self) -> void {
+        if let Some(meta) = self.frame_meta.pop() {
+            if meta.derived_this_uv >= 0 {
+                let target = meta.derived_this_uv as u32
+                let mut di = 0
+                while di < self.realm.active_derived_upvals.len() {
+                    if self.realm.active_derived_upvals.iter_get(di) == target {
+                        let _ = self.realm.active_derived_upvals.swap_remove(di)
+                        break
+                    }
+                    di += 1
+                }
+            }
+        }
+    }
+
+    fn ensure_derived_this_uv(mut self, frame_idx: i64) -> Result[u32, ScriptError] {
         let existing = self.frame_meta.as_slice()[frame_idx].derived_this_uv
         if existing >= 0 {
-            return existing as u32
+            return Ok(existing as u32)
         }
         let init_val = if self.frame_meta.as_slice()[frame_idx].ctor_this_initialized {
             self.get_frame_this(frame_idx)
@@ -339,12 +355,10 @@ impl RegisterVm {
             is_open: false,
             abs_reg: -1,
             closed: init_val,
-        }) catch {
-            assert_msg(false, "x.script: upvalue allocation failed")
-            return 0
-        }
+        })?
         self.frame_meta.as_mut_slice()[frame_idx].derived_this_uv = uid as i64
-        return uid
+        self.realm.active_derived_upvals.push(uid)
+        return Ok(uid)
     }
 
     // Single centralized terminal transition for suspended frames (P1 #2, #3).
@@ -1498,6 +1512,15 @@ impl RegisterVm {
     }
 
     fn create_generator_object(mut self, mod_idx: u32, func_idx: u32, this_val: ScriptValue, args: Vec[ScriptValue], move upvals: Vec[u32], is_async: bool) -> Result[ScriptValue, ScriptError] {
+        let saved_nr = self.pin_reg_stack()
+        defer { self.unpin_reg_stack(saved_nr) }
+        if this_val.is_object() || this_val.is_heap_string() { self.push_native_root(this_val) }
+        let mut _ai = 0
+        while _ai < args.len() {
+            let _av = args.iter_get(_ai)
+            if _av.is_object() || _av.is_heap_string() { self.push_native_root(_av) }
+            _ai += 1
+        }
         let reg_count = self.realm.modules.as_slice()[mod_idx as i64].module.funcs.as_slice()[func_idx as i64].reg_count as i64
         let param_count = self.realm.modules.as_slice()[mod_idx as i64].module.funcs.as_slice()[func_idx as i64].param_count as i64
         let uses_args = self.realm.modules.as_slice()[mod_idx as i64].module.funcs.as_slice()[func_idx as i64].uses_arguments
@@ -1515,6 +1538,7 @@ impl RegisterVm {
         if uses_args && args.len() > 0 {
             self.record_arguments_array_alloc()
             let arr_id = self.realm.alloc_array(args.len())?
+            self.push_native_root(ScriptValue.from_object(arr_id))
             self.realm.objects.as_mut_slice()[arr_id as i64].elements.extend(args)
             let _ = regs.set(reg_count, ScriptValue.from_object(arr_id))
         }
@@ -1530,8 +1554,13 @@ impl RegisterVm {
             dispose_stack: Vec[DisposeEntry].new(),
             dispose_work: None,
             async_promise_obj: if is_async { -2 } else { -1 },
+            detached_upvals: Vec[u32].new(),
         })
-        let susp_obj = self.realm.alloc_object_with_proto(-1, EXOTIC_SUSPENDED, sidx)?
+        let susp_obj = self.realm.alloc_object_with_proto(-1, EXOTIC_SUSPENDED, sidx) catch err {
+            let _ = self.realm.release_exotic_side_slot(EXOTIC_SUSPENDED, sidx as i64)
+            return Err(err)
+        }
+        self.push_native_root(ScriptValue.from_object(susp_obj))
         let _ = self.register_susp_token(susp_obj, sidx)
         let it_idx = self.realm.alloc_iterator_slot(IteratorCell {
             kind: ITER_GENERATOR,
@@ -1544,7 +1573,11 @@ impl RegisterVm {
             inner_iter: ScriptValue.undefined(),
             sources: Vec[ScriptValue].new(),
         })
-        let gen_obj = self.realm.alloc_object_with_proto(self.realm.counter(CNT_PROTO_ITERATOR), EXOTIC_ITERATOR, it_idx)?
+        let gen_obj = self.realm.alloc_object_with_proto(self.realm.counter(CNT_PROTO_ITERATOR), EXOTIC_ITERATOR, it_idx) catch err {
+            self.realm.iterators.as_mut_slice()[it_idx as i64].done = true
+            let _ = self.realm.release_exotic_side_slot(EXOTIC_ITERATOR, it_idx as i64)
+            return Err(err)
+        }
         return Ok(ScriptValue.from_object(gen_obj))
     }
 
@@ -1557,7 +1590,17 @@ impl RegisterVm {
     }
 
     fn start_async_call(mut self, mod_idx: u32, func_idx: u32, this_val: ScriptValue, args: Vec[ScriptValue], move upvals: Vec[u32]) -> Result[ScriptValue, ScriptError] {
+        let saved_nr = self.pin_reg_stack()
+        defer { self.unpin_reg_stack(saved_nr) }
+        if this_val.is_object() || this_val.is_heap_string() { self.push_native_root(this_val) }
+        let mut _ai = 0
+        while _ai < args.len() {
+            let _av = args.iter_get(_ai)
+            if _av.is_object() || _av.is_heap_string() { self.push_native_root(_av) }
+            _ai += 1
+        }
         let promise_id = self.alloc_promise_object()?
+        self.push_native_root(ScriptValue.from_object(promise_id))
         let reg_count = self.realm.modules.as_slice()[mod_idx as i64].module.funcs.as_slice()[func_idx as i64].reg_count as i64
         let param_count = self.realm.modules.as_slice()[mod_idx as i64].module.funcs.as_slice()[func_idx as i64].param_count as i64
         let uses_args = self.realm.modules.as_slice()[mod_idx as i64].module.funcs.as_slice()[func_idx as i64].uses_arguments
@@ -1575,6 +1618,7 @@ impl RegisterVm {
         if uses_args && args.len() > 0 {
             self.record_arguments_array_alloc()
             let arr_id = self.realm.alloc_array(args.len())?
+            self.push_native_root(ScriptValue.from_object(arr_id))
             self.realm.objects.as_mut_slice()[arr_id as i64].elements.extend(args)
             let _ = regs.set(reg_count, ScriptValue.from_object(arr_id))
         }
@@ -1590,15 +1634,16 @@ impl RegisterVm {
             dispose_stack: Vec[DisposeEntry].new(),
             dispose_work: None,
             async_promise_obj: promise_id as i64,
+            detached_upvals: Vec[u32].new(),
         })
         let susp_obj = match self.realm.alloc_object_with_proto(-1, EXOTIC_SUSPENDED, sidx) {
             Ok(id) => id,
             Err(err) => {
-                self.realm.suspended.as_mut_slice()[sidx as i64].status = SUSP_DONE
-                self.realm.suspended.as_mut_slice()[sidx as i64].dispose_work = None
+                let _ = self.realm.release_exotic_side_slot(EXOTIC_SUSPENDED, sidx as i64)
                 return Err(err)
             },
         }
+        self.push_native_root(ScriptValue.from_object(susp_obj))
         let _ = self.register_susp_token(susp_obj, sidx)
         self.resume_async_frame(susp_obj, ScriptValue.undefined(), false)?
         return Ok(ScriptValue.from_object(promise_id))
@@ -1637,6 +1682,7 @@ impl RegisterVm {
         if uses_args && args.len() > 0 {
             self.record_arguments_array_alloc()
             let arr_id = self.realm.alloc_array(args.len()) catch err { return PushResult.Failed(err) }
+            self.push_native_root(ScriptValue.from_object(arr_id))
             self.realm.objects.as_mut_slice()[arr_id as i64].elements.extend(args)
             let _ = regs.set(reg_count, ScriptValue.from_object(arr_id))
         }
@@ -1653,12 +1699,13 @@ impl RegisterVm {
             dispose_stack: Vec[DisposeEntry].new(),
             dispose_work: None,
             async_promise_obj: promise_id as i64,
+            detached_upvals: Vec[u32].new(),
         })
         let susp_obj = self.realm.alloc_object_with_proto(-1, EXOTIC_SUSPENDED, sidx) catch err {
-            self.realm.suspended.as_mut_slice()[sidx as i64].status = SUSP_DONE
-            self.realm.suspended.as_mut_slice()[sidx as i64].dispose_work = None
+            let _ = self.realm.release_exotic_side_slot(EXOTIC_SUSPENDED, sidx as i64)
             return PushResult.Failed(err)
         }
+        self.push_native_root(ScriptValue.from_object(susp_obj))
         let _ = self.register_susp_token(susp_obj, sidx)
         let cont = CallContinuation { kind: CONT_ASYNC_BODY, destination: dest, receiver: promise_val }
         match self.push_suspended_frame(susp_obj, ScriptValue.undefined(), 0, cont) {
@@ -1873,6 +1920,7 @@ impl RegisterVm {
                     ui += 1
                 }
             }
+            self.realm.suspended.as_mut_slice()[sidx].detached_upvals.clear()
         }
 
         let dispose_work = self.realm.suspended.as_slice()[sidx].dispose_work
@@ -2314,7 +2362,7 @@ impl RegisterVm {
             let _ = self.realm.exec_state.reg_stack.pop()
         }
         let _ = self.realm.exec_state.frames.pop()
-        let _ = self.frame_meta.pop()
+        self.pop_frame_meta_and_derived()
         return frame
     }
 
@@ -2346,13 +2394,13 @@ impl RegisterVm {
         }
     }
 
-    fn capture_open_upval(mut self, abs_reg: i64) -> u32 {
+    fn capture_open_upval(mut self, abs_reg: i64) -> Result[u32, ScriptError] {
         let mut i = 0
         while i < self.realm.exec_state.open_upvals.len() {
             let uid = self.realm.exec_state.open_upvals.iter_get(i)
             let uv = self.realm.upvalues.iter_get(uid as i64)
             if uv.is_open && uv.abs_reg == abs_reg {
-                return uid
+                return Ok(uid)
             }
             i += 1
         }
@@ -2360,12 +2408,9 @@ impl RegisterVm {
             is_open: true,
             abs_reg: abs_reg,
             closed: ScriptValue.undefined(),
-        }) catch {
-            assert_msg(false, "x.script: upvalue allocation failed")
-            return 0
-        }
+        })?
         self.realm.exec_state.open_upvals.push(uid)
-        return uid
+        return Ok(uid)
     }
 
     fn close_upvals_from(mut self, min_abs_reg: i64) -> void {
@@ -2405,6 +2450,7 @@ impl RegisterVm {
                         rel_reg: rel,
                         upval_id: uid,
                     })
+                    self.realm.suspended.as_mut_slice()[susp_idx as i64].detached_upvals.push(uid)
                 }
                 let _ = self.realm.exec_state.open_upvals.swap_remove(i)
             } else {
@@ -2661,7 +2707,7 @@ impl RegisterVm {
             let _ = self.realm.exec_state.reg_stack.pop()
         }
         let _ = self.realm.exec_state.frames.pop()
-        let _ = self.frame_meta.pop()
+        self.pop_frame_meta_and_derived()
         return frame
     }
 
@@ -3712,17 +3758,24 @@ impl RegisterVm {
                 let param_count = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[cfi].param_count as i64
                 let mut uv_ids = Vec[u32].with_capacity(uv_len)
                 let mut ui = 0
+                let mut uv_err: Option[ScriptError] = None
                 while ui < uv_len {
                     let desc = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[cfi].upvals.iter_get(ui)
                     if desc.is_local {
-                        uv_ids.push(self.capture_open_upval(base + (desc.index as i64)))
+                        match self.capture_open_upval(base + (desc.index as i64)) {
+                            Ok(uid) => { uv_ids.push(uid) },
+                            Err(e) => {
+                                uv_err = Some(e)
+                                break
+                            },
+                        }
                     } else {
                         uv_ids.push(self.frame_upval_id(top_idx, desc.index as i64))
                     }
                     ui += 1
                 }
                 let mut shared_arrow_uv: i64 = -1
-                if is_arrow {
+                if uv_err == None && is_arrow {
                     let f_is_derived = self.frame_meta.as_slice()[top_idx].is_derived_ctor
                     let f_init = self.frame_meta.as_slice()[top_idx].ctor_this_initialized
                     let f_duv = self.frame_meta.as_slice()[top_idx].derived_this_uv
@@ -3730,11 +3783,18 @@ impl RegisterVm {
                         shared_arrow_uv = f_duv
                         uv_ids.push(f_duv as u32)
                     } else if f_is_derived && !f_init {
-                        let uid = self.ensure_derived_this_uv(top_idx)
-                        shared_arrow_uv = uid as i64
-                        uv_ids.push(uid)
+                        match self.ensure_derived_this_uv(top_idx) {
+                            Ok(uid) => {
+                                shared_arrow_uv = uid as i64
+                                uv_ids.push(uid)
+                            },
+                            Err(e) => { uv_err = Some(e) },
+                        }
                     }
                 }
+                if let Some(e) = uv_err {
+                    self.set_frame_pending_err(top_idx, e.clone())
+                } else {
                 let cur_this = self.get_frame_this(top_idx)
                 let cidx = self.realm.alloc_closure_slot(ClosureCell {
                     mod_idx: mod_idx,
@@ -3768,7 +3828,11 @@ impl RegisterVm {
                         self.unpin_reg_stack(saved_nr)
                         let _ = self.realm.exec_state.reg_stack.set(ra, ScriptValue.from_object(fn_oid))
                     },
-                    Err(e) => { self.set_frame_pending_err(top_idx, e.clone()) },
+                    Err(e) => {
+                        let _ = self.realm.release_exotic_side_slot(EXOTIC_CLOSURE, cidx as i64)
+                        self.set_frame_pending_err(top_idx, e.clone())
+                    },
+                }
                 }
             } else if op == OP_SET_HOME_OBJ {
                 let fn_v = self.realm.exec_state.reg_stack.iter_get(ra)
@@ -4267,7 +4331,10 @@ impl RegisterVm {
                         if let Err(_) = self.realm.define_own_prop(roid, ATOM_SOURCE, ScriptValue.from_atom(pat_atom), 0) {}
                         let _ = self.realm.exec_state.reg_stack.set(ra, ScriptValue.from_object(roid))
                     },
-                    Err(e) => { self.set_frame_pending_err(top_idx, e.clone()) },
+                    Err(e) => {
+                        let _ = self.realm.release_exotic_side_slot(EXOTIC_REGEXP, ridx as i64)
+                        self.set_frame_pending_err(top_idx, e.clone())
+                    },
                 }
             } else if op == OP_THROW {
                 let thrown_val = self.realm.exec_state.reg_stack.iter_get(ra)

@@ -84,18 +84,6 @@ pub fn check_weak_key(mut vm: RegisterVm, key: ScriptValue) -> Result[void, Scri
     return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Invalid value used as weak collection key"))
 }
 
-pub fn map_find_index(mc: OrderedMapCell, key: ScriptValue) -> i64 {
-    let mut i = 0
-    while i < mc.entries.len() {
-        let p = mc.entries.iter_get(i)
-        if p.alive && p.key.same_value_zero(key) {
-            return i
-        }
-        i += 1
-    }
-    return -1
-}
-
 pub fn map_find_index_in_realm(realm: x.script.Realm, mc: OrderedMapCell, key: ScriptValue) -> i64 {
     let mut i = 0
     while i < mc.entries.len() {
@@ -185,7 +173,7 @@ fn map_find_index_live(vm: RegisterVm, set_idx: i64, key: ScriptValue) -> i64 {
     let mut i = 0
     while i < entries.len() {
         let p = entries[i]
-        if p.alive && p.key.same_value_zero(key) {
+        if p.alive && vm.realm.val_same_value_zero(p.key, key) {
             return i
         }
         i += 1
@@ -328,6 +316,7 @@ pub fn alloc_iterator_obj(mut vm: RegisterVm, move cell: IteratorCell) -> Result
     let idx = vm.realm.alloc_iterator_slot(move cell)
     let proto_id = vm.realm.counter(CNT_PROTO_ITERATOR)
     let oid = vm.realm.alloc_object_with_proto(proto_id, EXOTIC_ITERATOR, idx) catch err {
+        vm.realm.iterators.as_mut_slice()[idx as i64].done = true
         let _ = vm.realm.release_exotic_side_slot(EXOTIC_ITERATOR, idx as i64)
         return Err(err)
     }
@@ -1172,6 +1161,9 @@ fn parse_json_node(mut vm: RegisterVm, mut st: JsonParseState, depth: i64) -> Re
     if ch == 91 {
         st.set_cur(start + 1)
         let arr = vm.realm.alloc_array(4)?
+        let _pin_ja = vm.realm.pinned_roots.len()
+        defer { while vm.realm.pinned_roots.len() > _pin_ja { let _ = vm.realm.pinned_roots.pop() } }
+        vm.realm.pinned_roots.push(ScriptValue.from_object(arr))
         st.skip_ws()
         if st.at(st.cur()) != 93 {
             while true {
@@ -1196,6 +1188,9 @@ fn parse_json_node(mut vm: RegisterVm, mut st: JsonParseState, depth: i64) -> Re
     if ch == 123 {
         st.set_cur(start + 1)
         let obj = vm.realm.alloc_ordinary()?
+        let _pin_jo = vm.realm.pinned_roots.len()
+        defer { while vm.realm.pinned_roots.len() > _pin_jo { let _ = vm.realm.pinned_roots.pop() } }
+        vm.realm.pinned_roots.push(ScriptValue.from_object(obj))
         st.skip_ws()
         if st.at(st.cur()) != 125 {
             while true {
@@ -1280,7 +1275,12 @@ fn apply_json_reviver(mut vm: RegisterVm, st: JsonParseState, reviver: ScriptVal
     if depth > MAX_JSON_DEPTH {
         return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "JSON reviver nesting limit exceeded"))
     }
+    let _pin_rv = vm.realm.pinned_roots.len()
+    defer { while vm.realm.pinned_roots.len() > _pin_rv { let _ = vm.realm.pinned_roots.pop() } }
+    if holder.is_object() { vm.realm.pinned_roots.push(holder) }
+    if reviver.is_object() { vm.realm.pinned_roots.push(reviver) }
     let value = vm.get_prop_fast_or_slow(holder, key, -1)?
+    if value.is_object() || value.is_heap_string() { vm.realm.pinned_roots.push(value) }
     if value.is_object() {
         let lang = vm.lang
         let obj_id = value.obj_id() as i64
@@ -1312,6 +1312,7 @@ fn apply_json_reviver(mut vm: RegisterVm, st: JsonParseState, reviver: ScriptVal
         }
     }
     let context_id = vm.realm.alloc_ordinary()?
+    vm.realm.pinned_roots.push(ScriptValue.from_object(context_id))
     if st.has_sources {
         if let Some(node) = st.sources.get(json_source_key(holder.obj_id(), key)) {
             if node[0].end > node[0].start && vm.realm.val_same_value(value, node[0].val) {
@@ -1334,12 +1335,17 @@ pub fn exec_json_parse(mut vm: RegisterVm, text: String, reviver: ScriptValue) -
     let has_sources = !reviver.is_undefined()
     let mut st = JsonParseState { text: text, len: unsafe { keel_str_byte_len(text) }, pos: pos, has_sources: has_sources, sources: HashMap[i64, JsonParsedNode].new() }
     let root = parse_json_node(mut vm, mut st, 0)?
+    let _pin_jp = vm.realm.pinned_roots.len()
+    defer { while vm.realm.pinned_roots.len() > _pin_jp { let _ = vm.realm.pinned_roots.pop() } }
+    if root.val.is_object() || root.val.is_heap_string() { vm.realm.pinned_roots.push(root.val) }
+    if reviver.is_object() { vm.realm.pinned_roots.push(reviver) }
     st.skip_ws()
     if st.cur() != st.len {
         return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Unexpected trailing characters in JSON"))
     }
     if !reviver.is_undefined() {
         let holder = vm.realm.alloc_ordinary()?
+        vm.realm.pinned_roots.push(ScriptValue.from_object(holder))
         vm.realm.define_own_prop(holder, 0, root.val, PROP_DEFAULT)?
         st.record_source(holder, 0, root)
         return apply_json_reviver(mut vm, st, reviver, ScriptValue.from_object(holder), 0, 0)

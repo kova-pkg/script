@@ -71,6 +71,13 @@ pub fn gc_string_hash_impl(realm: Realm, val: ScriptValue) -> u32 {
     return h
 }
 
+pub const WEAK_ATOM_BIT: u32 = 0x40000000
+
+@no_suspend
+pub fn is_weak_atom_key(key: u32) -> bool {
+    return (key & PROP_KEY_SYMBOL_BIT) == 0 && (key & WEAK_ATOM_BIT) != 0
+}
+
 @no_suspend
 pub fn gc_lookup_property_atom_impl(realm: Realm, val: ScriptValue) -> Option[u32] {
     // Missing property lookups MUST NOT intern strings into AtomTable or weak_atoms.
@@ -81,6 +88,9 @@ pub fn gc_lookup_property_atom_impl(realm: Realm, val: ScriptValue) -> Option[u3
         let s = realm.str_val(val)
         if let Some(existing) = realm.atoms.map.get_copy(s) {
             return Some(existing as u32)
+        }
+        if let Some(wiid) = realm.lookup_weak_atom(s) {
+            return Some(WEAK_ATOM_BIT | wiid.raw)
         }
     }
     return None
@@ -96,7 +106,7 @@ pub fn gc_retain_property_atom_impl(mut realm: Realm, val: ScriptValue) -> AtomR
         return AtomResult.Found(existing as u32)
     }
     return match realm.intern_weak_atom(s) {
-        Ok(iid) => AtomResult.Retained(iid.raw),
+        Ok(iid) => AtomResult.Retained(WEAK_ATOM_BIT | iid.raw),
         Err(err) => AtomResult.MemoryLimitExceeded(err),
     }
 }

@@ -494,50 +494,51 @@ impl Realm {
             self.closures.as_mut_slice()[eidx].bound_this = ScriptValue.undefined()
             self.closures.as_mut_slice()[eidx].home_obj = -1
             self.closures.as_mut_slice()[eidx].super_ctor = -1
-            self.free_closures.push(slot)
+            self.free_closures.push_reserved(slot) catch {}
             return 1
         }
         if kind == EXOTIC_NATIVE_FN && eidx < self.native_fns.len() {
             self.native_fns.as_mut_slice()[eidx].has_bound_recv = false
             self.native_fns.as_mut_slice()[eidx].bound_recv = ScriptValue.undefined()
             self.native_fns.as_mut_slice()[eidx].aux_val = ScriptValue.undefined()
-            self.free_native_fns.push(slot)
+            self.free_native_fns.push_reserved(slot) catch {}
             return 1
         }
         if kind == EXOTIC_SUSPENDED && eidx < self.suspended.len() {
             self.suspended.as_mut_slice()[eidx].regs.clear()
             self.suspended.as_mut_slice()[eidx].upvals.clear()
+            self.suspended.as_mut_slice()[eidx].detached_upvals.clear()
             self.suspended.as_mut_slice()[eidx].try_stack.clear()
             self.suspended.as_mut_slice()[eidx].dispose_stack.clear()
             self.suspended.as_mut_slice()[eidx].dispose_work = None
             self.suspended.as_mut_slice()[eidx].this_val = ScriptValue.undefined()
             self.suspended.as_mut_slice()[eidx].async_promise_obj = -1
-            self.free_suspended.push(slot)
+            self.free_suspended.push_reserved(slot) catch {}
             return 1
         }
         if kind == EXOTIC_PROMISE && eidx < self.promises.len() {
             self.promises.as_mut_slice()[eidx].reactions.clear()
             self.promises.as_mut_slice()[eidx].result = ScriptValue.undefined()
-            self.free_promises.push(slot)
+            self.free_promises.push_reserved(slot) catch {}
             return 1
         }
         if kind == EXOTIC_MAP && eidx < self.maps.len() {
             self.maps.as_mut_slice()[eidx].entries.clear()
             self.maps.as_mut_slice()[eidx].live_len = 0
             self.maps.as_mut_slice()[eidx].active_iters = 0
-            self.free_maps.push(slot)
+            self.free_maps.push_reserved(slot) catch {}
             return 1
         }
         if kind == EXOTIC_ARRAY_BUFFER && eidx < self.buffers.len() {
             self.buffers.as_mut_slice()[eidx].bytes.clear()
             self.buffers.as_mut_slice()[eidx].detached = true
-            self.free_buffers.push(slot)
+            self.free_buffers.push_reserved(slot) catch {}
             return 1
         }
         if kind == EXOTIC_TYPED_ARRAY && eidx < self.views.len() {
             self.views.as_mut_slice()[eidx].buffer_obj = 0
             self.views.as_mut_slice()[eidx].elem_len = 0
-            self.free_views.push(slot)
+            self.free_views.push_reserved(slot) catch {}
             return 1
         }
         if kind == EXOTIC_ITERATOR && eidx < self.iterators.len() {
@@ -546,7 +547,7 @@ impl Realm {
             self.iterators.as_mut_slice()[eidx].fn_val = ScriptValue.undefined()
             self.iterators.as_mut_slice()[eidx].inner_iter = ScriptValue.undefined()
             self.iterators.as_mut_slice()[eidx].sources.clear()
-            self.free_iterators.push(slot)
+            self.free_iterators.push_reserved(slot) catch {}
             return 1
         }
         if kind == EXOTIC_ERROR && eidx < self.errors.len() {
@@ -557,25 +558,25 @@ impl Realm {
             self.errors.as_mut_slice()[eidx].is_suppressed = false
             self.errors.as_mut_slice()[eidx].primary_err = ScriptValue.undefined()
             self.errors.as_mut_slice()[eidx].suppressed_err = ScriptValue.undefined()
-            self.free_errors.push(slot)
+            self.free_errors.push_reserved(slot) catch {}
             return 1
         }
         if kind == EXOTIC_REGEXP && eidx < self.regexps.len() {
             self.regexps.as_mut_slice()[eidx].pattern = ""
             self.regexps.as_mut_slice()[eidx].flags = ""
-            self.free_regexps.push(slot)
+            self.free_regexps.push_reserved(slot) catch {}
             return 1
         }
         if kind == EXOTIC_PROXY && eidx < self.proxies.len() {
             self.proxies.as_mut_slice()[eidx].target = ScriptValue.undefined()
             self.proxies.as_mut_slice()[eidx].handler = ScriptValue.undefined()
             self.proxies.as_mut_slice()[eidx].revoked = true
-            self.free_proxies.push(slot)
+            self.free_proxies.push_reserved(slot) catch {}
             return 1
         }
         if kind == EXOTIC_RAW_JSON && eidx < self.raw_jsons.len() {
             let _ = self.raw_jsons.set(eidx, "")
-            self.free_raw_jsons.push(slot)
+            self.free_raw_jsons.push_reserved(slot) catch {}
             return 1
         }
         return 0
@@ -610,7 +611,25 @@ impl Realm {
         }
     }
 
-    fn gc_reserve_ephemerons_for_weak_maps(mut self) -> void {
+    fn gc_pre_reserve_for_collection(mut self) -> bool {
+        // Pre-reserve all exotic side-table free-lists while Idle so sweep never allocates.
+        self.free_closures.try_reserve_total(self.closures.len()) catch {}
+        self.free_native_fns.try_reserve_total(self.native_fns.len()) catch {}
+        self.free_promises.try_reserve_total(self.promises.len()) catch {}
+        self.free_suspended.try_reserve_total(self.suspended.len()) catch {}
+        self.free_maps.try_reserve_total(self.maps.len()) catch {}
+        self.free_buffers.try_reserve_total(self.buffers.len()) catch {}
+        self.free_views.try_reserve_total(self.views.len()) catch {}
+        self.free_iterators.try_reserve_total(self.iterators.len()) catch {}
+        self.free_errors.try_reserve_total(self.errors.len()) catch {}
+        self.free_regexps.try_reserve_total(self.regexps.len()) catch {}
+        self.free_proxies.try_reserve_total(self.proxies.len()) catch {}
+        self.free_raw_jsons.try_reserve_total(self.raw_jsons.len()) catch {}
+        let gr_len = self.gc_roots.len() as i64
+        self.gc_root_scratch.clear()
+        if self.gc_root_scratch.capacity() < gr_len {
+            self.gc_root_scratch.try_reserve_total(gr_len) catch {}
+        }
         let mut needed: u32 = 0
         let obj_len = self.objects.len()
         let mut i = 0
@@ -625,8 +644,11 @@ impl Realm {
         }
         let cur_cap = self.gc_driver.ephemeron_capacity()
         if needed > cur_cap {
-            let _ = self.gc_driver.reserve_ephemerons(needed - cur_cap)
+            if let Err(_) = self.gc_driver.reserve_ephemerons(needed - cur_cap) {
+                return false
+            }
         }
+        return true
     }
 
     fn gc_trace_object(mut self, oid: u32) -> void {
@@ -638,6 +660,16 @@ impl Realm {
         let proto = self.shapes.get_proto(shape_id)
         if proto >= 0 {
             self.gc_mark_val(ScriptValue.from_object(proto as u32))
+        }
+        // Keep any weak-interned property keys referenced by this live shape alive.
+        let sprops_len = self.shapes.shapes.as_slice()[shape_id as i64].props.len()
+        let mut sp_i = 0
+        while sp_i < sprops_len {
+            let pk = self.shapes.shapes.as_slice()[shape_id as i64].props.iter_get(sp_i).key
+            if (pk & 0x80000000) == 0 && (pk & 0x40000000) != 0 {
+                let _ = self.gc_driver.mark(GcRef.new(self.weak_atoms.table_id(), GcSlotId.new(pk & 0x3fffffff)))
+            }
+            sp_i += 1
         }
         let slen = self.objects.as_slice()[idx].slots.len()
         let mut i = 0
@@ -734,6 +766,13 @@ impl Realm {
                 self.gc_mark_upv(uid)
                 ri += 1
             }
+            let dulen = self.suspended.as_slice()[eidx].detached_upvals.len()
+            ri = 0
+            while ri < dulen {
+                let uid = self.suspended.as_slice()[eidx].detached_upvals.iter_get(ri)
+                self.gc_mark_upv(uid)
+                ri += 1
+            }
             if let Some(disposal) = self.suspended.as_slice()[eidx].dispose_work {
                 if let Some(err) = disposal.error { self.gc_mark_val(err.thrown) }
                 match disposal.after {
@@ -772,13 +811,23 @@ impl Realm {
                     } else if pair.key.is_symbol() {
                         self.gc_mark_val(pair.val)
                     } else if pair.key.is_object() {
-                        let kref = GcRef.new(self.gc_tbl_objects, GcSlotId.new(pair.key.obj_id()))
-                        if pair.val.tag == TAG_OBJECT {
-                            let vref = GcRef.new(self.gc_tbl_objects, GcSlotId.new(pair.val.obj_id()))
-                            let _ = self.gc_driver.defer_ephemeron(kref, vref)
-                        } else if pair.val.tag == TAG_HEAP_STR {
-                            let vref = GcRef.new(self.heap_strings.table_id(), GcSlotId.new(pair.val.heap_str_id()))
-                            let _ = self.gc_driver.defer_ephemeron(kref, vref)
+                        if self.gc_ephemeron_conservative {
+                            self.gc_mark_val(pair.val)
+                        } else {
+                            let kref = GcRef.new(self.gc_tbl_objects, GcSlotId.new(pair.key.obj_id()))
+                            if pair.val.tag == TAG_OBJECT {
+                                let vref = GcRef.new(self.gc_tbl_objects, GcSlotId.new(pair.val.obj_id()))
+                                if let Err(_) = self.gc_driver.defer_ephemeron(kref, vref) {
+                                    self.gc_ephemeron_conservative = true
+                                    self.gc_mark_val(pair.val)
+                                }
+                            } else if pair.val.tag == TAG_HEAP_STR {
+                                let vref = GcRef.new(self.heap_strings.table_id(), GcSlotId.new(pair.val.heap_str_id()))
+                                if let Err(_) = self.gc_driver.defer_ephemeron(kref, vref) {
+                                    self.gc_ephemeron_conservative = true
+                                    self.gc_mark_val(pair.val)
+                                }
+                            }
                         }
                     }
                 }
@@ -926,14 +975,15 @@ impl Realm {
         }
         let gr_len = self.gc_roots.len() as i64
         if gr_len > 0 {
-            let mut gr_buf = Vec[ScriptValue].new()
-            gr_buf.try_reserve_total(gr_len) catch {}
-            self.gc_roots.for_each_ctx(mut gr_buf, collect_root_val)
+            self.gc_root_scratch.clear()
+            self.gc_roots.for_each_ctx(mut self.gc_root_scratch, collect_root_val)
             i = 0
-            while i < gr_buf.len() {
-                self.gc_mark_val(gr_buf.iter_get(i))
+            while i < self.gc_root_scratch.len() {
+                let grv = self.gc_root_scratch.iter_get(i)
+                self.gc_mark_val(grv)
                 i += 1
             }
+            self.gc_root_scratch.clear()
         }
         i = 0
         let nr_len = self.exec_state.native_roots.len()
@@ -991,6 +1041,12 @@ impl Realm {
             }
             i += 1
         }
+        i = 0
+        let ad_len = self.active_derived_upvals.len()
+        while i < ad_len {
+            self.gc_mark_upv(self.active_derived_upvals.iter_get(i))
+            i += 1
+        }
         // Keep static well-known atoms pinned in the weak intern pool.
         self.weak_atoms.trace_pinned(mut self.gc_driver)
         i = 0
@@ -1002,6 +1058,11 @@ impl Realm {
     }
 
     fn gc_cleanup_weak_maps(mut self) -> u32 {
+        if self.gc_ephemeron_conservative {
+            // Do not prune weak entries in a cycle where ephemeron capacity fell back
+            // to conservative marking; never drop live edges under budget pressure.
+            return 0
+        }
         let mut cleared: u32 = 0
         let obj_len = self.objects.len()
         let mut i = 0
@@ -1044,7 +1105,8 @@ impl Realm {
         if self.gc_driver.phase() != GcPhase.Idle {
             return GcStats.empty()
         }
-        self.gc_reserve_ephemerons_for_weak_maps()
+        let eph_ok = self.gc_pre_reserve_for_collection()
+        self.gc_ephemeron_conservative = !eph_ok
         // Pre-reserve dead-slot buffer in Idle so sweep runs with zero allocations.
         let obj_cap = self.gc_driver.table_capacity(self.gc_tbl_objects) as i64
         let upv_cap = self.gc_driver.table_capacity(self.gc_tbl_upvalues) as i64
@@ -1124,7 +1186,6 @@ impl Realm {
                                 self.objects.as_mut_slice()[oid].private_vals.clear()
                                 self.objects.as_mut_slice()[oid].alive = 0
                                 self.objects.as_mut_slice()[oid].gc_mark = 0
-                                self.free_objects.push(oid as u32)
                                 reclaimed_objs += 1
                             }
                             di += 1
@@ -1143,7 +1204,6 @@ impl Realm {
                                     abs_reg: -1,
                                     closed: ScriptValue.undefined(),
                                 })
-                                self.free_upvalues.push(uid as u32)
                                 reclaimed_side += 1
                             }
                             di += 1
