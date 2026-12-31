@@ -1606,6 +1606,19 @@ fn read_property_descriptor(mut vm: RegisterVm, desc: ScriptValue) -> Result[Pro
     return Ok(PropertyDescriptor { attrs: attrs, attr_mask: mask, value: value, getter: getter, setter: setter })
 }
 
+fn make_data_desc_obj(mut vm: RegisterVm, val: ScriptValue, writable: bool, enumerable: bool, configurable: bool) -> Result[ScriptValue, ScriptError] {
+    let desc_obj = vm.realm.alloc_ordinary()?
+    let k_val = vm.realm.atoms.intern("value")
+    let k_writ = vm.realm.atoms.intern("writable")
+    let k_enum = vm.realm.atoms.intern("enumerable")
+    let k_conf = vm.realm.atoms.intern("configurable")
+    vm.realm.define_own_prop(desc_obj, k_val, val, PROP_DEFAULT)?
+    vm.realm.define_own_prop(desc_obj, k_writ, ScriptValue.from_bool(writable), PROP_DEFAULT)?
+    vm.realm.define_own_prop(desc_obj, k_enum, ScriptValue.from_bool(enumerable), PROP_DEFAULT)?
+    vm.realm.define_own_prop(desc_obj, k_conf, ScriptValue.from_bool(configurable), PROP_DEFAULT)?
+    return Ok(ScriptValue.from_object(desc_obj))
+}
+
 fn dispatch_object_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this_val: ScriptValue, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
     let a0 = arg_at(args, 0)
     if bid == BI_OBJECT_CTOR {
@@ -1766,39 +1779,77 @@ fn dispatch_object_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this_
         return Ok(ScriptValue.from_bool((vm.realm.objects.as_slice()[a0.obj_id() as i64].flags & OBJ_EXTENSIBLE) != 0))
     }
     if bid == BI_OBJECT_GET_OWN_PROP_DESC {
+        if a0.is_nullish() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot convert undefined or null to object"))
+        }
+        let key = sem.to_prop_key(vm, arg_at(args, 1))?
+        if a0.is_string() {
+            let s = vm.realm.atoms.resolve(a0.atom_id())
+            let asc = vm.realm.atoms.is_ascii(a0.atom_id())
+            let ulen = utf16_len(s, asc)
+            if key == ATOM_LENGTH {
+                return make_data_desc_obj(vm, ScriptValue.from_i64(ulen), false, false, false)
+            }
+            if !is_symbol_prop_key(key) {
+                let idx = parse_array_index(vm.realm.atoms.resolve(key))
+                if idx >= 0 && idx < ulen {
+                    let ch = utf16_slice(s, asc, idx, idx + 1)
+                    return make_data_desc_obj(vm, ScriptValue.from_atom(vm.realm.atoms.intern(ch)), false, true, false)
+                }
+            }
+            return Ok(ScriptValue.undefined())
+        }
         if !a0.is_object() { return Ok(ScriptValue.undefined()) }
         let oid = a0.obj_id()
         let oidx = oid as i64
-        let key = sem.to_prop_key(vm, arg_at(args, 1))?
+        let ek = vm.realm.objects.as_slice()[oidx].exotic_kind
         let shid = vm.realm.objects.as_slice()[oidx].shape_id
         let flags = vm.realm.objects.as_slice()[oidx].flags
+        if ek == EXOTIC_ARRAY {
+            let len = vm.realm.objects.as_slice()[oidx].elements.len()
+            if key == ATOM_LENGTH {
+                return make_data_desc_obj(vm, ScriptValue.from_i64(len), (flags & OBJ_FROZEN) == 0, false, false)
+            }
+            if !is_symbol_prop_key(key) {
+                let idx = parse_array_index(vm.realm.atoms.resolve(key))
+                if idx >= 0 && idx < len {
+                    let elem = vm.realm.objects.as_slice()[oidx].elements.iter_get(idx)
+                    if !elem.is_uninitialized() {
+                        return make_data_desc_obj(vm, elem, (flags & OBJ_FROZEN) == 0, true, (flags & (OBJ_SEALED | OBJ_FROZEN)) == 0)
+                    }
+                }
+            }
+        }
+        if ek == EXOTIC_TYPED_ARRAY && !is_symbol_prop_key(key) {
+            let idx = parse_array_index(vm.realm.atoms.resolve(key))
+            if idx >= 0 && idx < typed_array_len(vm, oid) {
+                let elem = typed_array_read(mut vm, oid, idx)
+                return make_data_desc_obj(vm, elem, true, true, true)
+            }
+        }
         let prop = match vm.realm.shapes.find_prop(shid, key) {
             Some(p) => p,
             None => return Ok(ScriptValue.undefined()),
         }
-        let desc_obj = vm.realm.alloc_ordinary()?
         let mut attrs = prop.attrs
         if (flags & OBJ_SEALED) != 0 { attrs &= ~PROP_CONFIGURABLE }
         if (flags & OBJ_FROZEN) != 0 { attrs &= ~PROP_WRITABLE }
-        let k_enum = vm.realm.atoms.intern("enumerable")
-        let k_conf = vm.realm.atoms.intern("configurable")
         if (attrs & PROP_ACCESSOR) != 0 {
+            let desc_obj = vm.realm.alloc_ordinary()?
             let acc_idx = vm.realm.objects.as_slice()[oidx].slots.iter_get(prop.slot as i64).payload
             let pair = vm.realm.objects.as_slice()[oidx].accessors.iter_get(acc_idx)
             let k_get = vm.realm.atoms.intern("get")
             let k_set = vm.realm.atoms.intern("set")
+            let k_enum = vm.realm.atoms.intern("enumerable")
+            let k_conf = vm.realm.atoms.intern("configurable")
             vm.realm.define_own_prop(desc_obj, k_get, pair.getter, PROP_DEFAULT)?
             vm.realm.define_own_prop(desc_obj, k_set, pair.setter, PROP_DEFAULT)?
-        } else {
-            let val = vm.realm.objects.as_slice()[oidx].slots.iter_get(prop.slot as i64)
-            let k_val = vm.realm.atoms.intern("value")
-            let k_writ = vm.realm.atoms.intern("writable")
-            vm.realm.define_own_prop(desc_obj, k_val, val, PROP_DEFAULT)?
-            vm.realm.define_own_prop(desc_obj, k_writ, ScriptValue.from_bool((attrs & PROP_WRITABLE) != 0), PROP_DEFAULT)?
+            vm.realm.define_own_prop(desc_obj, k_enum, ScriptValue.from_bool((attrs & PROP_ENUMERABLE) != 0), PROP_DEFAULT)?
+            vm.realm.define_own_prop(desc_obj, k_conf, ScriptValue.from_bool((attrs & PROP_CONFIGURABLE) != 0), PROP_DEFAULT)?
+            return Ok(ScriptValue.from_object(desc_obj))
         }
-        vm.realm.define_own_prop(desc_obj, k_enum, ScriptValue.from_bool((attrs & PROP_ENUMERABLE) != 0), PROP_DEFAULT)?
-        vm.realm.define_own_prop(desc_obj, k_conf, ScriptValue.from_bool((attrs & PROP_CONFIGURABLE) != 0), PROP_DEFAULT)?
-        return Ok(ScriptValue.from_object(desc_obj))
+        let val = vm.realm.objects.as_slice()[oidx].slots.iter_get(prop.slot as i64)
+        return make_data_desc_obj(vm, val, (attrs & PROP_WRITABLE) != 0, (attrs & PROP_ENUMERABLE) != 0, (attrs & PROP_CONFIGURABLE) != 0)
     }
     if bid == BI_OBJECT_DEFINE_PROP {
         if !a0.is_object() { return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Object.defineProperty called on non-object")) }

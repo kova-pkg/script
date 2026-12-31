@@ -171,6 +171,21 @@ fn r2_regression_source() -> String {
         "const objNameDesc = Object.getOwnPropertyDescriptor(Object, 'name');\n" +
         "check(objNameDesc.configurable === true && objNameDesc.writable === false && objNameDesc.enumerable === false, 'R2 native fn .name descriptor');\n" +
         "check(delete Object.name && !Object.hasOwn(Object, 'name') && Object.name === undefined, 'R2 native fn .name deletion persists');\n" +
+        // P1 (R6): Object.getOwnPropertyDescriptor nullish TypeError, String, Array, TypedArray.
+        "let gopdNull = false; try { Object.getOwnPropertyDescriptor(null, 'x'); } catch (e) { gopdNull = e instanceof TypeError; }\n" +
+        "let gopdUndef = false; try { Object.getOwnPropertyDescriptor(undefined, 'x'); } catch (e) { gopdUndef = e instanceof TypeError; }\n" +
+        "check(gopdNull && gopdUndef, 'R6 gOPD null/undefined throw TypeError');\n" +
+        "const sd0 = Object.getOwnPropertyDescriptor('ab', '0');\n" +
+        "const sdL = Object.getOwnPropertyDescriptor('ab', 'length');\n" +
+        "check(sd0.value === 'a' && sd0.writable === false && sd0.enumerable === true && sd0.configurable === false, 'R6 gOPD string index');\n" +
+        "check(sdL.value === 2 && sdL.writable === false && sdL.enumerable === false && sdL.configurable === false, 'R6 gOPD string length');\n" +
+        "check(Object.getOwnPropertyDescriptor(123, 'x') === undefined, 'R6 gOPD number primitive');\n" +
+        "const ad0 = Object.getOwnPropertyDescriptor([10], '0');\n" +
+        "const adL = Object.getOwnPropertyDescriptor([10], 'length');\n" +
+        "check(ad0.value === 10 && ad0.writable === true && ad0.enumerable === true && ad0.configurable === true, 'R6 gOPD array index');\n" +
+        "check(adL.value === 1 && adL.writable === true && adL.enumerable === false && adL.configurable === false, 'R6 gOPD array length');\n" +
+        "const tad0 = Object.getOwnPropertyDescriptor(new Uint8Array([7]), '0');\n" +
+        "check(tad0.value === 7 && tad0.writable === true && tad0.enumerable === true && tad0.configurable === true, 'R6 gOPD Uint8Array index');\n" +
         // P1 (R3): top-level lexical `let` stays mutable and separate from shadowed configurable read-only global property.
         "Object.defineProperty(globalThis, 'r3lex', { value: 0, writable: false, configurable: true });\n" +
         "let r3lex = 1;\n" +
