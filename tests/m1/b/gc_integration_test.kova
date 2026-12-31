@@ -577,7 +577,18 @@ fn test_r4_final_property_edge_cases() -> Result[void, String] {
         "check(r5Recv.deepVal === 'deep_ok', 'R5 trapless Proxy walks >70 proto hops');\n" +
         "r5Root[40001] = 'deep_idx';\n" +
         "check(r5Recv[40001] === 'deep_idx', 'R5 trapless Proxy integer miss walks >70 proto hops');\n" +
-        "check((40001 in r5Recv) === true, 'R5 has_index_js_no_intern walks >70 proto hops');\n"
+        "check((40001 in r5Recv) === true, 'R5 has_index_js_no_intern walks >70 proto hops');\n" +
+        // R6 P1: cyclic Proxy prototype chain terminates cleanly with RangeError instead of infinite recursion.
+        "const r6Cyc = {};\n" +
+        "Object.setPrototypeOf(r6Cyc, new Proxy(r6Cyc, {}));\n" +
+        "let r6InErr = false;\n" +
+        "try { 'missing' in r6Cyc; } catch (e) { r6InErr = e instanceof RangeError; }\n" +
+        "check(r6InErr === true, 'R6 cyclic Proxy prototype in throws RangeError');\n" +
+        "const r6Arr = [];\n" +
+        "Object.setPrototypeOf(r6Arr, new Proxy(r6Arr, {}));\n" +
+        "let r6GetErr = false;\n" +
+        "try { r6Arr[99999]; } catch (e) { r6GetErr = e instanceof RangeError; }\n" +
+        "check(r6GetErr === true, 'R6 cyclic Proxy prototype get throws RangeError');\n"
     let _ = rt.eval(r4_js) catch e { return Err("r4_final_property_edge_cases: " + e.format()) }
     println("PASS test_r4_final_property_edge_cases")
     return Ok(void)

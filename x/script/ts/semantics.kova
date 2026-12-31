@@ -1510,6 +1510,14 @@ fn try_invoke_proto_setter(mut vm: RegisterVm, shid: u32, recv: ScriptValue, key
 }
 
 fn has_property_js(mut vm: RegisterVm, oid: u32, key: u32) -> Result[bool, ScriptError] {
+    return has_property_js_bounded(mut vm, oid, key, vm.realm.objects.len() + 1)
+}
+
+fn has_property_js_bounded(mut vm: RegisterVm, oid: u32, key: u32, remaining_in: i64) -> Result[bool, ScriptError] {
+    if remaining_in <= 0 {
+        return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Maximum prototype chain depth exceeded"))
+    }
+    let mut remaining = remaining_in - 1
     let ek = vm.realm.objects.as_slice()[oid as i64].exotic_kind
     let ei = vm.realm.objects.as_slice()[oid as i64].exotic_idx
     if ek == EXOTIC_PROXY {
@@ -1527,7 +1535,7 @@ fn has_property_js(mut vm: RegisterVm, oid: u32, key: u32) -> Result[bool, Scrip
             return Ok(vm.lang.is_truthy(vm.realm, r))
         }
         if px.target.is_object() {
-            return has_property_js(vm, px.target.obj_id(), key)
+            return has_property_js_bounded(mut vm, px.target.obj_id(), key, remaining)
         }
         return Ok(false)
     }
@@ -1549,11 +1557,14 @@ fn has_property_js(mut vm: RegisterVm, oid: u32, key: u32) -> Result[bool, Scrip
         return Ok(ta_idx >= 0 && ta_idx < typed_array_len(vm, oid))
     }
     let mut cur: i64 = oid as i64
-    let mut steps = 0
-    while cur >= 0 && steps <= vm.realm.objects.len() {
+    while cur >= 0 {
+        if remaining <= 0 {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Maximum prototype chain depth exceeded"))
+        }
+        remaining -= 1
         let cek = vm.realm.objects.as_slice()[cur].exotic_kind
         if cek == EXOTIC_PROXY {
-            return has_property_js(vm, cur as u32, key)
+            return has_property_js_bounded(mut vm, cur as u32, key, remaining)
         }
         if cek == EXOTIC_TYPED_ARRAY && (ta_idx >= 0 || is_canon_num) {
             return Ok(ta_idx >= 0 && ta_idx < typed_array_len(vm, cur as u32))
@@ -1563,7 +1574,6 @@ fn has_property_js(mut vm: RegisterVm, oid: u32, key: u32) -> Result[bool, Scrip
             return Ok(true)
         }
         cur = vm.realm.shapes.get_proto(sid)
-        steps += 1
     }
     return Ok(false)
 }
@@ -1913,6 +1923,14 @@ fn has_own_index_no_intern(mut vm: RegisterVm, value: ScriptValue, index: i64) -
 }
 
 fn dispatch_proxy_get_key_str(mut vm: RegisterVm, proxy_oid: u32, key_s: String, recv: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    return dispatch_proxy_get_key_str_bounded(mut vm, proxy_oid, key_s, recv, vm.realm.objects.len() + 1)
+}
+
+fn dispatch_proxy_get_key_str_bounded(mut vm: RegisterVm, proxy_oid: u32, key_s: String, recv: ScriptValue, remaining_in: i64) -> Result[ScriptValue, ScriptError] {
+    if remaining_in <= 0 {
+        return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Maximum prototype chain depth exceeded"))
+    }
+    let mut remaining = remaining_in - 1
     let px_idx = vm.realm.objects.as_slice()[proxy_oid as i64].exotic_idx as i64
     let px = vm.realm.proxies.iter_get(px_idx)
     if px.revoked {
@@ -1938,11 +1956,14 @@ fn dispatch_proxy_get_key_str(mut vm: RegisterVm, proxy_oid: u32, key_s: String,
             None => vm.realm.lookup_weak_atom_key(key_s),
         }
         let mut cur: i64 = px.target.obj_id() as i64
-        let mut steps = 0
-        while cur >= 0 && steps <= vm.realm.objects.len() {
+        while cur >= 0 {
+            if remaining <= 0 {
+                return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Maximum prototype chain depth exceeded"))
+            }
+            remaining -= 1
             let c_ek = vm.realm.objects.as_slice()[cur].exotic_kind
             if c_ek == EXOTIC_PROXY {
-                return dispatch_proxy_get_key_str(mut vm, cur as u32, key_s, recv)
+                return dispatch_proxy_get_key_str_bounded(mut vm, cur as u32, key_s, recv, remaining)
             }
             if idx >= 0 {
                 if c_ek == EXOTIC_ARRAY && idx < vm.realm.objects.as_slice()[cur].elements.len() {
@@ -1967,7 +1988,6 @@ fn dispatch_proxy_get_key_str(mut vm: RegisterVm, proxy_oid: u32, key_s: String,
                 }
             }
             cur = vm.realm.shapes.get_proto(sid)
-            steps += 1
         }
     }
     return Ok(ScriptValue.undefined())
@@ -1976,12 +1996,16 @@ fn dispatch_proxy_get_key_str(mut vm: RegisterVm, proxy_oid: u32, key_s: String,
 fn has_index_js_no_intern(mut vm: RegisterVm, oid: u32, index: i64) -> Result[bool, ScriptError] {
     if index < 0 { return Ok(false) }
     let mut cur: i64 = oid as i64
-    let mut steps = 0
-    while cur >= 0 && steps <= vm.realm.objects.len() {
+    let mut remaining = vm.realm.objects.len() + 1
+    while cur >= 0 {
+        if remaining <= 0 {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Maximum prototype chain depth exceeded"))
+        }
+        remaining -= 1
         let ek = vm.realm.objects.as_slice()[cur].exotic_kind
         if ek == EXOTIC_PROXY {
             let key = vm.realm.atoms.intern(fmt_i64(index))
-            return has_property_js(vm, cur as u32, key)
+            return has_property_js_bounded(mut vm, cur as u32, key, remaining)
         }
         if ek == EXOTIC_ARRAY && index < vm.realm.objects.as_slice()[cur].elements.len() {
             if !vm.realm.objects.as_slice()[cur].elements.iter_get(index).is_uninitialized() {
@@ -1992,7 +2016,6 @@ fn has_index_js_no_intern(mut vm: RegisterVm, oid: u32, index: i64) -> Result[bo
             return Ok(index < typed_array_len(vm, cur as u32))
         }
         cur = vm.realm.shapes.get_proto(vm.realm.objects.as_slice()[cur].shape_id)
-        steps += 1
     }
     return Ok(false)
 }
