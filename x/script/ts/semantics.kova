@@ -1561,11 +1561,11 @@ fn has_property_js_bounded(mut vm: RegisterVm, oid: u32, key: u32, remaining_in:
         if remaining <= 0 {
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Maximum prototype chain depth exceeded"))
         }
-        remaining -= 1
         let cek = vm.realm.objects.as_slice()[cur].exotic_kind
         if cek == EXOTIC_PROXY {
             return has_property_js_bounded(mut vm, cur as u32, key, remaining)
         }
+        remaining -= 1
         if cek == EXOTIC_TYPED_ARRAY && (ta_idx >= 0 || is_canon_num) {
             return Ok(ta_idx >= 0 && ta_idx < typed_array_len(vm, cur as u32))
         }
@@ -1960,11 +1960,11 @@ fn dispatch_proxy_get_key_str_bounded(mut vm: RegisterVm, proxy_oid: u32, key_s:
             if remaining <= 0 {
                 return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Maximum prototype chain depth exceeded"))
             }
-            remaining -= 1
             let c_ek = vm.realm.objects.as_slice()[cur].exotic_kind
             if c_ek == EXOTIC_PROXY {
                 return dispatch_proxy_get_key_str_bounded(mut vm, cur as u32, key_s, recv, remaining)
             }
+            remaining -= 1
             if idx >= 0 {
                 if c_ek == EXOTIC_ARRAY && idx < vm.realm.objects.as_slice()[cur].elements.len() {
                     let elem = vm.realm.objects.as_slice()[cur].elements.iter_get(idx)
@@ -2001,12 +2001,12 @@ fn has_index_js_no_intern(mut vm: RegisterVm, oid: u32, index: i64) -> Result[bo
         if remaining <= 0 {
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Maximum prototype chain depth exceeded"))
         }
-        remaining -= 1
         let ek = vm.realm.objects.as_slice()[cur].exotic_kind
         if ek == EXOTIC_PROXY {
             let key = vm.realm.atoms.intern(fmt_i64(index))
             return has_property_js_bounded(mut vm, cur as u32, key, remaining)
         }
+        remaining -= 1
         if ek == EXOTIC_ARRAY && index < vm.realm.objects.as_slice()[cur].elements.len() {
             if !vm.realm.objects.as_slice()[cur].elements.iter_get(index).is_uninitialized() {
                 return Ok(true)

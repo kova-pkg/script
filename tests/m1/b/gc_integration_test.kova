@@ -588,7 +588,20 @@ fn test_r4_final_property_edge_cases() -> Result[void, String] {
         "Object.setPrototypeOf(r6Arr, new Proxy(r6Arr, {}));\n" +
         "let r6GetErr = false;\n" +
         "try { r6Arr[99999]; } catch (e) { r6GetErr = e instanceof RangeError; }\n" +
-        "check(r6GetErr === true, 'R6 cyclic Proxy prototype get throws RangeError');\n"
+        "check(r6GetErr === true, 'R6 cyclic Proxy prototype get throws RangeError');\n" +
+        // R7 P1: long acyclic chain of nested trapless Proxies (exceeding half of realm object count)
+        // succeeds without double-decrementing the step budget across loop-to-recursion handoffs.
+        "let r7Base = { deepPx: 'r7_ok' };\n" +
+        "let r7Chain = r7Base;\n" +
+        "const r7H = {};\n" +
+        "for (let i = 0; i < 600; i++) { r7Chain = new Proxy(r7Chain, r7H); }\n" +
+        "const r7Holder = {};\n" +
+        "Object.setPrototypeOf(r7Holder, r7Chain);\n" +
+        "check(('deepPx' in r7Holder) === true, 'R7 deep acyclic trapless Proxy in succeeds');\n" +
+        "const r7Arr = [];\n" +
+        "r7Base[50001] = 'r7_idx_ok';\n" +
+        "Object.setPrototypeOf(r7Arr, r7Chain);\n" +
+        "check(r7Arr[50001] === 'r7_idx_ok', 'R7 deep acyclic trapless Proxy get succeeds');\n"
     let _ = rt.eval(r4_js) catch e { return Err("r4_final_property_edge_cases: " + e.format()) }
     println("PASS test_r4_final_property_edge_cases")
     return Ok(void)
