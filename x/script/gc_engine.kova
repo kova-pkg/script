@@ -324,17 +324,27 @@ impl Realm {
         return self.atoms.resolve(key)
     }
 
-    pub fn find_shape_prop_with_weak(self, shape_id: u32, key: u32) -> Option[ShapeProp] {
+    pub fn find_shape_prop_key_with_weak(self, shape_id: u32, key: u32) -> Option[(u32, ShapeProp)] {
         if let Some(p) = self.shapes.find_prop(shape_id, key) {
-            return Some(p)
+            return Some((key, p))
         }
         if !is_symbol_prop_key(key) && !is_weak_atom_key(key) {
             let name = self.atoms.resolve(key)
             if let Some(wiid) = self.lookup_weak_atom(name) {
-                return self.shapes.find_prop(shape_id, WEAK_ATOM_BIT | wiid.raw)
+                let wkey = WEAK_ATOM_BIT | wiid.raw
+                if let Some(wp) = self.shapes.find_prop(shape_id, wkey) {
+                    return Some((wkey, wp))
+                }
             }
         }
         return None
+    }
+
+    pub fn find_shape_prop_with_weak(self, shape_id: u32, key: u32) -> Option[ShapeProp] {
+        return match self.find_shape_prop_key_with_weak(shape_id, key) {
+            Some((_, p)) => Some(p),
+            None => None,
+        }
     }
 
     pub fn gc_alloc_obj_slot(mut self) -> Result[u32, ScriptError] {

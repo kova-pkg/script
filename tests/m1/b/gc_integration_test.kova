@@ -444,6 +444,81 @@ fn test_r2_gc_and_property_regressions() -> Result[void, String] {
     return Ok(void)
 }
 
+fn test_r3_property_semantics_regressions() -> Result[void, String] {
+    let mut rt = TsRuntime.create() catch e { return Err(e.format()) }
+    defer { rt.destroy() }
+    let _ = rt.register_fn("check", host_check) catch e { return Err(e.format()) }
+
+    // R3 P1 #1: weak non-writable/non-configurable property blocks strong-key assignment & defineProperty.
+    let lk_name = "r3_locked_weak_key"
+    let lk_val = rt.vm.realm.alloc_heap_str(lk_name) catch e { return Err(e.format()) }
+    let lk_key = match x.script.gc_retain_property_atom_impl(mut rt.vm.realm, lk_val) {
+        x.script.AtomResult.Retained(id) => id,
+        x.script.AtomResult.Found(id) => id,
+        x.script.AtomResult.MemoryLimitExceeded(e) => return Err(e.format()),
+    }
+    let lk_obj = rt.vm.realm.alloc_ordinary() catch e { return Err(e.format()) }
+    rt.vm.realm.define_own_prop(lk_obj, lk_key, ScriptValue.from_i64(111), 0) catch e { return Err(e.format()) }
+    rt.vm.realm.set_global("r3LockedObj", ScriptValue.from_object(lk_obj), false)
+
+    // R3 P1 #2: deleting equivalent strong key removes configurable weak property and rejects non-configurable weak property.
+    let del_name = "r3_del_weak_key"
+    let del_val = rt.vm.realm.alloc_heap_str(del_name) catch e { return Err(e.format()) }
+    let del_key = match x.script.gc_retain_property_atom_impl(mut rt.vm.realm, del_val) {
+        x.script.AtomResult.Retained(id) => id,
+        x.script.AtomResult.Found(id) => id,
+        x.script.AtomResult.MemoryLimitExceeded(e) => return Err(e.format()),
+    }
+    let del_obj = rt.vm.realm.alloc_ordinary() catch e { return Err(e.format()) }
+    rt.vm.realm.define_own_prop(del_obj, del_key, ScriptValue.from_i64(222), 7) catch e { return Err(e.format()) }
+    rt.vm.realm.set_global("r3DelObj", ScriptValue.from_object(del_obj), false)
+
+    let r3_js =
+        "let assignThrew = false;\n" +
+        "try { r3LockedObj.r3_locked_weak_key = 999; } catch (e) { assignThrew = e instanceof TypeError; }\n" +
+        "check(assignThrew === true && r3LockedObj.r3_locked_weak_key === 111, 'R3 #1 strong assign respects weak readonly');\n" +
+        "let defThrew = false;\n" +
+        "try { Object.defineProperty(r3LockedObj, 'r3_locked_weak_key', { value: 999 }); } catch (e) { defThrew = e instanceof TypeError; }\n" +
+        "check(defThrew === true && r3LockedObj.r3_locked_weak_key === 111, 'R3 #1 defineProperty respects weak non-configurable');\n" +
+        "let delLockedThrew = false;\n" +
+        "try { delete r3LockedObj.r3_locked_weak_key; } catch (e) { delLockedThrew = e instanceof TypeError; }\n" +
+        "check(delLockedThrew === true && r3LockedObj.r3_locked_weak_key === 111, 'R3 #2 delete rejects non-configurable weak prop');\n" +
+        "check(delete r3DelObj.r3_del_weak_key === true && !Object.hasOwn(r3DelObj, 'r3_del_weak_key') && r3DelObj.r3_del_weak_key === undefined, 'R3 #2 delete strong key removes weak prop');\n" +
+        // R3 P1 #5: TypedArray out-of-range membership MUST NOT traverse prototypes.
+        "const r3Ta = new Uint8Array(2);\n" +
+        "Object.setPrototypeOf(r3Ta, { 5: 'proto_val' });\n" +
+        "check((1 in r3Ta) === true && (5 in r3Ta) === false && ('5' in r3Ta) === false, 'R3 #5 TypedArray OOR in does not walk proto');\n"
+    let _ = rt.eval(r3_js) catch e { return Err("r3_property_semantics: " + e.format()) }
+
+    // R3 P1 #3: weak numeric atom resolves indexed exotic read on Uint8Array.
+    let wn_val = rt.vm.realm.alloc_heap_str("1") catch e { return Err(e.format()) }
+    let wn_key = match x.script.gc_retain_property_atom_impl(mut rt.vm.realm, wn_val) {
+        x.script.AtomResult.Retained(id) => id,
+        x.script.AtomResult.Found(id) => id,
+        x.script.AtomResult.MemoryLimitExceeded(e) => return Err(e.format()),
+    }
+    let ta_v = rt.eval("new Uint8Array([10, 20, 30]);\n") catch e { return Err("r3_ta_setup: " + e.format()) }
+    let ta_read = rt.vm.get_prop_fast_or_slow(ta_v, wn_key, -1) catch e { return Err("r3_ta_read: " + e.format()) }
+    assert_true(ta_read.is_int() && ta_read.payload == 20, "R3 #3 weak numeric atom reads TypedArray element")?
+
+    // R3 P1 #4: array misses with Proxy prototype MUST NOT permanently intern indices.
+    let _ = rt.eval(
+        "const r3PxProto = new Proxy({}, { get(t, p) { return 'px_' + p; } });\n" +
+        "const r3Arr = [];\n" +
+        "Object.setPrototypeOf(r3Arr, r3PxProto);\n" +
+        "function probePxMiss(s, n) { for (let i = s; i < s + n; i++) { check(r3Arr[i] === ('px_' + i), 'R3 #4 proxy proto get'); } }\n" +
+        "probePxMiss(20000, 1);\n"
+    ) catch e { return Err("r3_px_setup: " + e.format()) }
+    let px_before = rt.vm.realm.atoms.strings.len()
+    let _ = rt.eval("probePxMiss(20001, 50);\n") catch e { return Err("r3_px_probe: " + e.format()) }
+    let px_after = rt.vm.realm.atoms.strings.len()
+    if px_after != px_before {
+        return Err("R3 #4 proxy prototype array misses grew AtomTable: " + fmt_i64(px_before) + " -> " + fmt_i64(px_after))
+    }
+    println("PASS test_r3_property_semantics_regressions")
+    return Ok(void)
+}
+
 fn run_all() -> Result[void, String] {
     let b0 = unsafe { keel_rt_audit_live_bytes() }
     let h0 = unsafe { keel_rt_audit_live_handles() }
@@ -455,6 +530,7 @@ fn run_all() -> Result[void, String] {
     test_r1_rooting_and_mixed_strings()?
     test_upvalue_oom_no_trap()?
     test_r2_gc_and_property_regressions()?
+    test_r3_property_semantics_regressions()?
     let db = unsafe { keel_rt_audit_live_bytes() } - b0
     let dh = unsafe { keel_rt_audit_live_handles() } - h0
     println("AUDIT delta_bytes=" + fmt_i64(db) + " delta_handles=" + fmt_i64(dh))

@@ -886,7 +886,9 @@ impl Realm {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid object handle"))
         }
         let shape_id = self.objects.as_slice()[obj_id as i64].shape_id
-        if let Some(existing) = self.shapes.find_prop(shape_id, key) {
+        let mut eff_key = key
+        if let Some((mk, existing)) = self.find_shape_prop_key_with_weak(shape_id, key) {
+            eff_key = mk
             if (existing.attrs & PROP_ACCESSOR) != 0 {
                 let acc_idx = self.objects.as_slice()[obj_id as i64].slots.iter_get(existing.slot as i64).payload
                 let cur = self.objects.as_slice()[obj_id as i64].accessors.iter_get(acc_idx)
@@ -896,7 +898,7 @@ impl Realm {
                 return Ok(void)
             }
         }
-        return self.add_accessor(obj_id, key, AccessorPair { getter: getter, setter: setter },
+        return self.add_accessor(obj_id, eff_key, AccessorPair { getter: getter, setter: setter },
             PROP_ACCESSOR | PROP_ENUMERABLE | PROP_CONFIGURABLE)
     }
 
@@ -921,7 +923,12 @@ impl Realm {
         }
         let shape_id = self.objects.as_slice()[obj_id as i64].shape_id
         let flags = self.objects.as_slice()[obj_id as i64].flags
-        let existing = self.shapes.find_prop(shape_id, key)
+        let mut eff_key = key
+        let mut existing: Option[ShapeProp] = None
+        if let Some((mk, mp)) = self.find_shape_prop_key_with_weak(shape_id, key) {
+            eff_key = mk
+            existing = Some(mp)
+        }
         let mut old_attrs: u8 = 0
         let mut old_value = ScriptValue.undefined()
         if let Some(prop) = existing {
@@ -949,11 +956,11 @@ impl Realm {
             }
             pair = AccessorPair { getter: getter, setter: setter }
             if was_accessor {
-                self.define_own_prop(obj_id, key, old_value, attrs)?
+                self.define_own_prop(obj_id, eff_key, old_value, attrs)?
                 let _ = self.objects.as_mut_slice()[obj_id as i64].accessors.set(old_value.payload, pair)
                 return Ok(void)
             }
-            return self.add_accessor(obj_id, key, pair, attrs)
+            return self.add_accessor(obj_id, eff_key, pair, attrs)
         }
 
         let value = desc.value ?? (if was_accessor { ScriptValue.undefined() } else { old_value })
@@ -961,7 +968,7 @@ impl Realm {
             ((attrs & PROP_WRITABLE) != 0 || !self.val_same_value(value, old_value)) {
             return Err(invalid)
         }
-        return self.define_own_prop(obj_id, key, value, attrs)
+        return self.define_own_prop(obj_id, eff_key, value, attrs)
     }
 
     pub fn register_module_owned(mut self, move module: ScriptModule, owns: bool) -> Result[u32, ScriptError] {

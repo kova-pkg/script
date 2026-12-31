@@ -558,10 +558,10 @@ impl LangSemantics for TsSemantics {
 
         // Numeric index string on Array / TypedArray (`arr["0"]`)
         if !is_symbol_prop_key(key) {
-            let idx = parse_array_index(vm.realm.atoms.resolve(key))
+            let idx = parse_array_index(vm.realm.resolve_prop_key_name(key))
             if idx >= 0 {
                 if ek == EXOTIC_ARRAY {
-                    if vm.realm.shapes.find_prop(shid, key) == None {
+                    if vm.realm.find_shape_prop_with_weak(shid, key) == None {
                         if idx < vm.realm.objects.as_slice()[oidx].elements.len() {
                             let elem = vm.realm.objects.as_slice()[oidx].elements.iter_get(idx)
                             if !elem.is_uninitialized() {
@@ -684,10 +684,10 @@ impl LangSemantics for TsSemantics {
         }
 
         if !is_symbol_prop_key(key) {
-            let idx = parse_array_index(vm.realm.atoms.resolve(key))
+            let idx = parse_array_index(vm.realm.resolve_prop_key_name(key))
             if idx >= 0 {
                 if ek == EXOTIC_ARRAY {
-                    if vm.realm.shapes.find_prop(shid, key) == None {
+                    if vm.realm.find_shape_prop_with_weak(shid, key) == None {
                         require_array_writable(flags)?
                         while vm.realm.objects.as_slice()[oidx].elements.len() <= idx {
                             vm.realm.objects.as_mut_slice()[oidx].elements.push(ScriptValue.uninitialized())
@@ -702,8 +702,8 @@ impl LangSemantics for TsSemantics {
             }
         }
 
-        // Own property check (including own setter!)
-        if let Some(prop) = vm.realm.shapes.find_prop(shid, key) {
+        // Own property check (including own setter and weak-keyed properties!)
+        if let Some(prop) = vm.realm.find_shape_prop_with_weak(shid, key) {
             if (prop.attrs & PROP_ACCESSOR) != 0 {
                 let acc_idx = vm.realm.objects.as_slice()[oidx].slots.iter_get(prop.slot as i64).payload
                 let setter = vm.realm.objects.as_slice()[oidx].accessors.iter_get(acc_idx).setter
@@ -778,8 +778,7 @@ impl LangSemantics for TsSemantics {
                     while cur >= 0 && steps < 64 {
                         let cek = vm.realm.objects.as_slice()[cur].exotic_kind
                         if cek == EXOTIC_PROXY {
-                            let key = vm.realm.atoms.intern(key_s)
-                            return self.get_prop_slow(mut vm, recv, key)
+                            return dispatch_proxy_get_key_str(mut vm, cur as u32, key_s, recv)
                         }
                         if cek == EXOTIC_ARRAY && i < vm.realm.objects.as_slice()[cur].elements.len() {
                             let elem = vm.realm.objects.as_slice()[cur].elements.iter_get(i)
@@ -841,8 +840,7 @@ impl LangSemantics for TsSemantics {
                     while cur >= 0 && steps < 64 {
                         let cek = vm.realm.objects.as_slice()[cur].exotic_kind
                         if cek == EXOTIC_PROXY {
-                            let key = vm.realm.atoms.intern(fmt_i64(idx))
-                            return vm.get_prop_fast_or_slow(recv, key, -1)
+                            return dispatch_proxy_get_key_str(mut vm, cur as u32, fmt_i64(idx), recv)
                         }
                         if cek == EXOTIC_ARRAY && idx < vm.realm.objects.as_slice()[cur].elements.len() {
                             let elem = vm.realm.objects.as_slice()[cur].elements.iter_get(idx)
@@ -937,12 +935,12 @@ impl LangSemantics for TsSemantics {
             }
             return self.delete_prop(mut vm, px.target, key)
         }
-        if let Some(prop) = vm.realm.shapes.find_prop(shid, key) {
+        if let Some((eff_key, prop)) = vm.realm.find_shape_prop_key_with_weak(shid, key) {
             if (prop.attrs & PROP_CONFIGURABLE) == 0 || (flags & OBJ_SEALED) != 0 {
                 return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot delete non-configurable property"))
             }
             let _ = vm.realm.objects.as_mut_slice()[oidx].slots.remove(prop.slot as i64)
-            let next_shape = vm.realm.shapes.fork_remove_prop(shid, key)
+            let next_shape = vm.realm.shapes.fork_remove_prop(shid, eff_key)
             // Re-number sequential slots on the forked shape!
             let plen = vm.realm.shapes.shapes.as_slice()[next_shape as i64].props.len()
             let mut si = 0
@@ -953,7 +951,7 @@ impl LangSemantics for TsSemantics {
             vm.realm.objects.as_mut_slice()[oidx].shape_id = next_shape
         }
         if ek == EXOTIC_ARRAY && !is_symbol_prop_key(key) {
-            let idx = parse_array_index(vm.realm.atoms.resolve(key))
+            let idx = parse_array_index(vm.realm.resolve_prop_key_name(key))
             if idx >= 0 && idx < vm.realm.objects.as_slice()[oidx].elements.len() {
                 if !vm.realm.objects.as_slice()[oidx].elements.iter_get(idx).is_uninitialized() {
                     if (flags & (OBJ_SEALED | OBJ_FROZEN)) != 0 {
@@ -1532,14 +1530,14 @@ fn has_property_js(mut vm: RegisterVm, oid: u32, key: u32) -> Result[bool, Scrip
         }
     }
     let ta_idx: i64 = if !is_symbol_prop_key(key) { parse_array_index(vm.realm.resolve_prop_key_name(key)) } else { -1 }
-    if ek == EXOTIC_TYPED_ARRAY && ta_idx >= 0 && ta_idx < typed_array_len(vm, oid) {
-        return Ok(true)
+    if ek == EXOTIC_TYPED_ARRAY && ta_idx >= 0 {
+        return Ok(ta_idx < typed_array_len(vm, oid))
     }
     let mut cur: i64 = oid as i64
     while cur >= 0 {
         let cek = vm.realm.objects.as_slice()[cur].exotic_kind
-        if cek == EXOTIC_TYPED_ARRAY && ta_idx >= 0 && ta_idx < typed_array_len(vm, cur as u32) {
-            return Ok(true)
+        if cek == EXOTIC_TYPED_ARRAY && ta_idx >= 0 {
+            return Ok(ta_idx < typed_array_len(vm, cur as u32))
         }
         let sid = vm.realm.objects.as_slice()[cur].shape_id
         if let Some(_) = vm.realm.find_shape_prop_with_weak(sid, key) {
@@ -1870,6 +1868,52 @@ fn has_own_index_no_intern(mut vm: RegisterVm, value: ScriptValue, index: i64) -
     return false
 }
 
+fn dispatch_proxy_get_key_str(mut vm: RegisterVm, proxy_oid: u32, key_s: String, recv: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    let px_idx = vm.realm.objects.as_slice()[proxy_oid as i64].exotic_idx as i64
+    let px = vm.realm.proxies.iter_get(px_idx)
+    if px.revoked {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot perform 'get' on a proxy that has been revoked"))
+    }
+    let get_atom = vm.realm.atoms.intern("get")
+    let trap = vm.get_prop_fast_or_slow(px.handler, get_atom, -1)?
+    if !trap.is_nullish() {
+        let key_val = vm.realm.alloc_heap_str(key_s)?
+        let _pin_k = vm.realm.pinned_roots.len()
+        defer { while vm.realm.pinned_roots.len() > _pin_k { let _ = vm.realm.pinned_roots.pop() } }
+        if key_val.is_heap_string() { vm.realm.pinned_roots.push(key_val) }
+        let mut targs = Vec[ScriptValue].with_capacity(3)
+        targs.push(px.target)
+        targs.push(key_val)
+        targs.push(recv)
+        return vm.call_value(trap, px.handler, targs)
+    }
+    if px.target.is_object() {
+        let t_oid = px.target.obj_id()
+        let t_ek = vm.realm.objects.as_slice()[t_oid as i64].exotic_kind
+        if t_ek == EXOTIC_PROXY {
+            return dispatch_proxy_get_key_str(mut vm, t_oid, key_s, recv)
+        }
+        let idx = parse_array_index(key_s)
+        if idx >= 0 {
+            if t_ek == EXOTIC_ARRAY && idx < vm.realm.objects.as_slice()[t_oid as i64].elements.len() {
+                let elem = vm.realm.objects.as_slice()[t_oid as i64].elements.iter_get(idx)
+                if !elem.is_uninitialized() { return Ok(elem) }
+            }
+            if t_ek == EXOTIC_TYPED_ARRAY {
+                return Ok(typed_array_read(mut vm, t_oid, idx))
+            }
+        }
+        let existing: Option[u32] = match vm.realm.atoms.map.get_copy(key_s) {
+            Some(k) => Some(k as u32),
+            None => vm.realm.lookup_weak_atom_key(key_s),
+        }
+        if let Some(ekey) = existing {
+            return vm.get_prop_fast_or_slow(px.target, ekey, -1)
+        }
+    }
+    return Ok(ScriptValue.undefined())
+}
+
 fn has_index_js_no_intern(mut vm: RegisterVm, oid: u32, index: i64) -> Result[bool, ScriptError] {
     if index < 0 { return Ok(false) }
     let mut cur: i64 = oid as i64
@@ -1885,8 +1929,8 @@ fn has_index_js_no_intern(mut vm: RegisterVm, oid: u32, index: i64) -> Result[bo
                 return Ok(true)
             }
         }
-        if ek == EXOTIC_TYPED_ARRAY && index < typed_array_len(vm, cur as u32) {
-            return Ok(true)
+        if ek == EXOTIC_TYPED_ARRAY {
+            return Ok(index < typed_array_len(vm, cur as u32))
         }
         cur = vm.realm.shapes.get_proto(vm.realm.objects.as_slice()[cur].shape_id)
         steps += 1
