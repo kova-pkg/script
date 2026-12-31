@@ -14,15 +14,15 @@ pub struct TokenCursor {
 }
 
 impl TokenCursor {
-    pub fn create(file: String, tokens: Vec[Token], line_map: LineMap) -> TokenCursor {
-        let p = Vec[i64].with_capacity(2)
+    pub fn create(file: String, move tokens: Vec[Token], move line_map: LineMap) -> TokenCursor {
+        let mut p = Vec[i64].with_capacity(2)
         p.push(0)
         p.push(0)
-        return TokenCursor { file: file, tokens: tokens, line_map: line_map, pos_cell: p }
+        return TokenCursor { file: "" + file, tokens: move tokens, line_map: move line_map, pos_cell: p }
     }
 
     pub fn pos(self) -> i64 { return self.pos_cell.iter_get(0) }
-    pub fn set_pos(self, idx: i64) -> void {
+    pub fn set_pos(mut self, idx: i64) -> void {
         let _ = self.pos_cell.set(0, idx)
         let _ = self.pos_cell.set(1, 0)
     }
@@ -31,7 +31,7 @@ impl TokenCursor {
         return ParseCheckpoint.save(self.pos(), 0, self.pos_cell.iter_get(1))
     }
 
-    pub fn restore(self, cp: ParseCheckpoint) -> void {
+    pub fn restore(mut self, cp: ParseCheckpoint) -> void {
         self.set_pos(cp.tok_pos)
         let _ = self.pos_cell.set(1, cp.aux_mark)
     }
@@ -68,19 +68,35 @@ impl TokenCursor {
     }
 
     fn token_at(self, p: i64) -> Token {
-        if p < 0 || p >= self.tokens.len() {
-            return self.tokens.last() ?? Token {
-                kind: TK_EOF, newline_before: false, is_int_lit: false,
-                offset: 0, text: "", aux_text: "", num_val: 0.0, int_val: 0,
+        let slice = self.tokens.as_slice()
+        let idx = if p < 0 || p >= slice.len() {
+            if slice.len() == 0 {
+                return Token {
+                    kind: TK_EOF, newline_before: false, is_int_lit: false,
+                    offset: 0, text: "", aux_text: "", num_val: 0.0, int_val: 0,
+                }
             }
+            slice.len() - 1
+        } else {
+            p
         }
-        return self.tokens.iter_get(p)
+        return Token {
+            kind: slice[idx].kind,
+            newline_before: slice[idx].newline_before,
+            is_int_lit: slice[idx].is_int_lit,
+            offset: slice[idx].offset,
+            text: "" + slice[idx].text,
+            aux_text: "" + slice[idx].aux_text,
+            num_val: slice[idx].num_val,
+            int_val: slice[idx].int_val,
+        }
     }
 
-    pub fn advance(self) -> Token {
+    pub fn advance(mut self) -> Token {
+        let p = self.pos()
         let tok = self.peek()
         if tok.kind != TK_EOF {
-            self.set_pos(self.pos() + 1)
+            self.set_pos(p + 1)
         }
         return tok
     }
@@ -89,12 +105,12 @@ impl TokenCursor {
         return self.peek().kind == kind
     }
 
-    pub fn at_ident(self, word: String) -> bool {
+    pub fn at_ident(mut self, word: String) -> bool {
         let t = self.peek()
         return t.kind == TK_IDENT && t.text == word
     }
 
-    pub fn eat_kind(self, kind: u16) -> bool {
+    pub fn eat_kind(mut self, kind: u16) -> bool {
         if self.peek().kind == kind {
             let _ = self.advance()
             return true
@@ -102,7 +118,7 @@ impl TokenCursor {
         return false
     }
 
-    pub fn eat_ident(self, word: String) -> bool {
+    pub fn eat_ident(mut self, word: String) -> bool {
         let t = self.peek()
         if t.kind == TK_IDENT && t.text == word {
             let _ = self.advance()
@@ -111,7 +127,7 @@ impl TokenCursor {
         return false
     }
 
-    pub fn expect_kind(self, kind: u16, expected: String) -> Result[Token, ScriptError] {
+    pub fn expect_kind(mut self, kind: u16, expected: String) -> Result[Token, ScriptError] {
         let t = self.peek()
         if t.kind == kind {
             return Ok(self.advance())
@@ -120,7 +136,7 @@ impl TokenCursor {
     }
 
     // Automatic Semicolon Insertion (ASI) check.
-    pub fn eat_semi_or_asi(self) -> bool {
+    pub fn eat_semi_or_asi(mut self) -> bool {
         if self.eat_kind(TK_SEMI) {
             return true
         }
@@ -131,14 +147,14 @@ impl TokenCursor {
         return false
     }
 
-    pub fn expect_semi(self) -> Result[void, ScriptError] {
+    pub fn expect_semi(mut self) -> Result[void, ScriptError] {
         if self.eat_semi_or_asi() {
             return Ok(void)
         }
         return Err(self.err_here("Expected ';' or newline"))
     }
 
-    pub fn err_here(self, msg: String) -> ScriptError {
+    pub fn err_here(mut self, msg: String) -> ScriptError {
         let t = self.peek()
         let loc = self.line_map.locate(t.offset as i64)
         return ScriptError.syntax(self.file, loc.line, loc.col, msg)
@@ -146,7 +162,7 @@ impl TokenCursor {
 
     // Skip balanced `< ... >` type parameter or type argument list.
     // Split closing operators virtually so a failed probe can restore the original tokens.
-    pub fn skip_angle_group(self) -> Result[void, ScriptError] {
+    pub fn skip_angle_group(mut self) -> Result[void, ScriptError] {
         if !self.eat_kind(TK_LT) {
             return Err(self.err_here("Expected '<'"))
         }
@@ -162,11 +178,11 @@ impl TokenCursor {
             } else if self.eat_angle_close() {
                 depth -= 1
             } else if t.kind == TK_LPAREN {
-                try self.skip_balanced_delim(TK_LPAREN, TK_RPAREN)
+                self.skip_balanced_delim(TK_LPAREN, TK_RPAREN)?
             } else if t.kind == TK_LBRACE {
-                try self.skip_balanced_delim(TK_LBRACE, TK_RBRACE)
+                self.skip_balanced_delim(TK_LBRACE, TK_RBRACE)?
             } else if t.kind == TK_LBRACKET {
-                try self.skip_balanced_delim(TK_LBRACKET, TK_RBRACKET)
+                self.skip_balanced_delim(TK_LBRACKET, TK_RBRACKET)?
             } else {
                 // Expressions with `;` at top level cannot appear inside valid type argument lists.
                 if t.kind == TK_SEMI {
@@ -178,7 +194,7 @@ impl TokenCursor {
         return Ok(void)
     }
 
-    fn eat_angle_close(self) -> bool {
+    fn eat_angle_close(mut self) -> bool {
         let kind = self.peek().kind
         if kind == TK_GT {
             let _ = self.advance()
@@ -191,8 +207,8 @@ impl TokenCursor {
         return false
     }
 
-    pub fn skip_balanced_delim(self, open_k: u16, close_k: u16) -> Result[void, ScriptError] {
-        let _ = try self.expect_kind(open_k, "opening delimiter")
+    pub fn skip_balanced_delim(mut self, open_k: u16, close_k: u16) -> Result[void, ScriptError] {
+        let _ = self.expect_kind(open_k, "opening delimiter")?
         let mut depth: i64 = 1
         while depth > 0 {
             let t = self.peek()
@@ -211,7 +227,7 @@ impl TokenCursor {
 
     // Skip a full TypeScript TypeExpression (`number | string[]`, `{ a: T }`, `(x: A) => B`, `x is T`, `T extends U ? X : Y`).
     // Stops cleanly before expression/statement terminators (`=`, `,`, `)`, `;`, `{` when starting a function/class body, `=>` in arrow fn).
-    pub fn skip_type_expr(self, allow_arrow_fn_type: bool) -> Result[void, ScriptError] {
+    pub fn skip_type_expr(mut self, allow_arrow_fn_type: bool) -> Result[void, ScriptError] {
         // Optional leading `|`, `&`, `asserts`
         let _ = self.eat_kind(TK_PIPE)
         let _ = self.eat_kind(TK_AMP)
@@ -226,7 +242,7 @@ impl TokenCursor {
             return Ok(void)
         }
 
-        try self.skip_single_type_atom(allow_arrow_fn_type)
+        self.skip_single_type_atom(allow_arrow_fn_type)?
 
         // Type predicate `x is Foo`
         if self.eat_ident("is") {
@@ -236,18 +252,18 @@ impl TokenCursor {
         while true {
             // Postfix array `[...]` or indexed access `T[K]` (provided no newline before `[` or valid type suffix)
             while self.at_kind(TK_LBRACKET) && !self.peek().newline_before {
-                try self.skip_balanced_delim(TK_LBRACKET, TK_RBRACKET)
+                self.skip_balanced_delim(TK_LBRACKET, TK_RBRACKET)?
             }
             if self.eat_kind(TK_PIPE) || self.eat_kind(TK_AMP) {
-                try self.skip_single_type_atom(allow_arrow_fn_type)
+                self.skip_single_type_atom(allow_arrow_fn_type)?
                 continue
             }
             if self.eat_ident("extends") {
-                try self.skip_type_expr(true)
+                self.skip_type_expr(true)?
                 if self.eat_kind(TK_QUESTION) {
-                    try self.skip_type_expr(true)
-                    let _ = try self.expect_kind(TK_COLON, "':' in conditional type")
-                    try self.skip_type_expr(allow_arrow_fn_type)
+                    self.skip_type_expr(true)?
+                    let _ = self.expect_kind(TK_COLON, "':' in conditional type")?
+                    self.skip_type_expr(allow_arrow_fn_type)?
                 }
                 continue
             }
@@ -256,7 +272,7 @@ impl TokenCursor {
         return Ok(void)
     }
 
-    fn skip_single_type_atom(self, allow_arrow_fn_type: bool) -> Result[void, ScriptError] {
+    fn skip_single_type_atom(mut self, allow_arrow_fn_type: bool) -> Result[void, ScriptError] {
         // Prefix type operators: `readonly`, `keyof`, `typeof`, `unique`, `infer`, `new`, `-`, `+`
         while self.at_ident("readonly") || self.at_ident("keyof") || self.at_ident("unique") ||
               self.at_ident("infer") || self.at_ident("abstract") {
@@ -264,7 +280,7 @@ impl TokenCursor {
         }
         if self.eat_ident("typeof") {
             if self.eat_ident("import") && self.at_kind(TK_LPAREN) {
-                try self.skip_balanced_delim(TK_LPAREN, TK_RPAREN)
+                self.skip_balanced_delim(TK_LPAREN, TK_RPAREN)?
             } else if self.peek().kind == TK_IDENT {
                 let _ = self.advance()
             }
@@ -281,12 +297,12 @@ impl TokenCursor {
         }
         let _ = self.eat_ident("new")
         if self.at_kind(TK_LT) {
-            try self.skip_angle_group()
+            self.skip_angle_group()?
         }
 
         let t = self.peek()
         if t.kind == TK_LPAREN {
-            try self.skip_balanced_delim(TK_LPAREN, TK_RPAREN)
+            self.skip_balanced_delim(TK_LPAREN, TK_RPAREN)?
             if allow_arrow_fn_type && self.eat_kind(TK_ARROW) {
                 return self.skip_type_expr(true)
             }
@@ -318,12 +334,12 @@ impl TokenCursor {
             return Ok(void)
         }
         if self.eat_ident("import") && self.at_kind(TK_LPAREN) {
-            try self.skip_balanced_delim(TK_LPAREN, TK_RPAREN)
+            self.skip_balanced_delim(TK_LPAREN, TK_RPAREN)?
             while self.eat_kind(TK_DOT) {
                 if self.peek().kind == TK_IDENT { let _ = self.advance() }
             }
             if self.at_kind(TK_LT) {
-                try self.skip_angle_group()
+                self.skip_angle_group()?
             }
             return Ok(void)
         }
@@ -344,7 +360,7 @@ impl TokenCursor {
     }
 
     // Speculatively test if `< ... >` at a call/new expression is generic type arguments followed by `(` or template literal.
-    pub fn try_skip_call_type_args(self) -> bool {
+    pub fn try_skip_call_type_args(mut self) -> bool {
         if !self.at_kind(TK_LT) { return false }
         let cp = self.save()
         if self.scan_call_type_args() {
@@ -357,7 +373,7 @@ impl TokenCursor {
         return false
     }
 
-    fn scan_call_type_args(self) -> bool {
+    fn scan_call_type_args(mut self) -> bool {
         let _ = self.advance() // '<'
         while true {
             if let Err(_) = self.skip_type_expr(true) { return false }
@@ -369,34 +385,34 @@ impl TokenCursor {
     }
 
     // Skip `interface Foo<T> extends Bar { ... }` declaration.
-    pub fn skip_interface_decl(self) -> Result[void, ScriptError] {
-        let _ = try self.expect_kind(TK_IDENT, "'interface'")
-        let _ = try self.expect_kind(TK_IDENT, "interface name")
+    pub fn skip_interface_decl(mut self) -> Result[void, ScriptError] {
+        let _ = self.expect_kind(TK_IDENT, "'interface'")?
+        let _ = self.expect_kind(TK_IDENT, "interface name")?
         if self.at_kind(TK_LT) {
-            try self.skip_angle_group()
+            self.skip_angle_group()?
         }
         if self.eat_ident("extends") {
-            try self.skip_type_expr(false)
+            self.skip_type_expr(false)?
             while self.eat_kind(TK_COMMA) {
-                try self.skip_type_expr(false)
+                self.skip_type_expr(false)?
             }
         }
         return self.skip_balanced_delim(TK_LBRACE, TK_RBRACE)
     }
 
     // Skip `type Alias<T> = ...;` declaration.
-    pub fn skip_type_alias_decl(self) -> Result[void, ScriptError] {
-        let _ = try self.expect_kind(TK_IDENT, "'type'")
-        let _ = try self.expect_kind(TK_IDENT, "type alias name")
+    pub fn skip_type_alias_decl(mut self) -> Result[void, ScriptError] {
+        let _ = self.expect_kind(TK_IDENT, "'type'")?
+        let _ = self.expect_kind(TK_IDENT, "type alias name")?
         if self.at_kind(TK_LT) {
-            try self.skip_angle_group()
+            self.skip_angle_group()?
         }
-        let _ = try self.expect_kind(TK_ASSIGN, "'=' in type alias")
-        try self.skip_type_expr(true)
+        let _ = self.expect_kind(TK_ASSIGN, "'=' in type alias")?
+        self.skip_type_expr(true)?
         return self.expect_semi()
     }
 
-    pub fn at_declare_stmt(self) -> bool {
+    pub fn at_declare_stmt(mut self) -> bool {
         let next = self.peek_at(1)
         if !self.at_ident("declare") || next.kind != TK_IDENT || next.newline_before {
             return false
@@ -408,41 +424,41 @@ impl TokenCursor {
     }
 
     // Skip ambient declarations without treating an object type as a body.
-    pub fn skip_declare_stmt(self) -> Result[void, ScriptError] {
-        let _ = try self.expect_kind(TK_IDENT, "'declare'")
+    pub fn skip_declare_stmt(mut self) -> Result[void, ScriptError] {
+        let _ = self.expect_kind(TK_IDENT, "'declare'")?
         if self.at_ident("interface") { return self.skip_interface_decl() }
         if self.at_ident("type") { return self.skip_type_alias_decl() }
         if self.eat_ident("const") || self.eat_ident("let") || self.eat_ident("var") {
             if self.eat_ident("enum") {
-                let _ = try self.expect_kind(TK_IDENT, "enum name")
+                let _ = self.expect_kind(TK_IDENT, "enum name")?
                 return self.skip_balanced_delim(TK_LBRACE, TK_RBRACE)
             }
             while true {
-                let _ = try self.expect_kind(TK_IDENT, "ambient binding")
+                let _ = self.expect_kind(TK_IDENT, "ambient binding")?
                 if self.eat_kind(TK_COLON) {
-                    try self.skip_type_expr(true)
+                    self.skip_type_expr(true)?
                 }
                 if !self.eat_kind(TK_COMMA) { break }
             }
             return self.expect_semi()
         }
         if self.eat_ident("function") {
-            let _ = try self.expect_kind(TK_IDENT, "ambient function name")
-            if self.at_kind(TK_LT) { try self.skip_angle_group() }
-            try self.skip_balanced_delim(TK_LPAREN, TK_RPAREN)
+            let _ = self.expect_kind(TK_IDENT, "ambient function name")?
+            if self.at_kind(TK_LT) { self.skip_angle_group()? }
+            self.skip_balanced_delim(TK_LPAREN, TK_RPAREN)?
             if self.eat_kind(TK_COLON) {
-                try self.skip_type_expr(true)
+                self.skip_type_expr(true)?
             }
             return self.expect_semi()
         }
         let _ = self.eat_ident("abstract")
         if self.eat_ident("class") {
-            let _ = try self.expect_kind(TK_IDENT, "ambient class name")
-            if self.at_kind(TK_LT) { try self.skip_angle_group() }
-            if self.eat_ident("extends") { try self.skip_type_expr(false) }
+            let _ = self.expect_kind(TK_IDENT, "ambient class name")?
+            if self.at_kind(TK_LT) { self.skip_angle_group()? }
+            if self.eat_ident("extends") { self.skip_type_expr(false)? }
             if self.eat_ident("implements") {
-                try self.skip_type_expr(false)
-                while self.eat_kind(TK_COMMA) { try self.skip_type_expr(false) }
+                self.skip_type_expr(false)?
+                while self.eat_kind(TK_COMMA) { self.skip_type_expr(false)? }
             }
         } else if !self.eat_ident("global") {
             if !(self.eat_ident("module") || self.eat_ident("namespace") || self.eat_ident("enum")) {
@@ -451,22 +467,13 @@ impl TokenCursor {
             if self.eat_kind(TK_STRING) {
                 if !self.at_kind(TK_LBRACE) { return self.expect_semi() }
             } else {
-                let _ = try self.expect_kind(TK_IDENT, "ambient declaration name")
+                let _ = self.expect_kind(TK_IDENT, "ambient declaration name")?
                 while self.eat_kind(TK_DOT) {
-                    let _ = try self.expect_kind(TK_IDENT, "namespace name")
+                    let _ = self.expect_kind(TK_IDENT, "namespace name")?
                 }
             }
         }
         return self.skip_balanced_delim(TK_LBRACE, TK_RBRACE)
-    }
-
-    pub fn destroy(self) -> void {
-        let tokens = self.tokens
-        let line_map = self.line_map
-        let pos_cell = self.pos_cell
-        tokens.destroy()
-        line_map.destroy()
-        pos_cell.destroy()
     }
 }
 

@@ -4,7 +4,7 @@ package x.script.ts
 
 import x.script.{ScriptError, LineMap, parse_f64_str, push_utf8_codepoint}
 import std.collections.{Vec}
-import std.internal.rt.{byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_str_byte_at, keel_str_byte_len}
+import x.script.{byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_str_byte_at, keel_str_byte_len}
 
 pub const TK_EOF: u16 = 0
 pub const TK_IDENT: u16 = 1
@@ -125,9 +125,8 @@ fn prev_allows_regex(prev_kind: u16, prev_text: String) -> bool {
 }
 
 pub fn tokenize_ts(file: String, source: String, line_map: LineMap) -> Result[Vec[Token], ScriptError] {
-    let tokens = Vec[Token].with_capacity(128)
-    let tmpl_brace_stack = Vec[i64].new()
-    defer tmpl_brace_stack.destroy()
+    let mut tokens = Vec[Token].with_capacity(128)
+    let mut tmpl_brace_stack = Vec[i64].new()
 
     let len = unsafe { keel_str_byte_len(source) }
     let mut pos: i64 = 0
@@ -173,7 +172,6 @@ pub fn tokenize_ts(file: String, source: String, line_map: LineMap) -> Result[Ve
                 }
                 if !closed {
                     let loc = line_map.locate(pos)
-                    tokens.destroy()
                     return Err(ScriptError.syntax(file, loc.line, loc.col, "Unterminated multi-line comment"))
                 }
             } else if ch == 0xef && pos + 2 < len &&
@@ -198,7 +196,7 @@ pub fn tokenize_ts(file: String, source: String, line_map: LineMap) -> Result[Ve
         let ch = unsafe { keel_str_byte_at(source, pos) }
 
         // Template continuation when matching closing `}` of `${ ... }`
-        if ch == 125 && tmpl_brace_stack.len() > 0 && (tmpl_brace_stack.last() ?? -1) == brace_depth {
+        if ch == 125 && tmpl_brace_stack.len() > 0 && (tmpl_brace_stack.get_copy(tmpl_brace_stack.len() - 1) ?? -1) == brace_depth {
             let _ = tmpl_brace_stack.pop()
             pos += 1
             match scan_template_chunk(file, source, len, pos, false, line_map) {
@@ -217,7 +215,6 @@ pub fn tokenize_ts(file: String, source: String, line_map: LineMap) -> Result[Ve
                     continue
                 },
                 Err(e) => {
-                    tokens.destroy()
                     return Err(e)
                 },
             }
@@ -242,7 +239,6 @@ pub fn tokenize_ts(file: String, source: String, line_map: LineMap) -> Result[Ve
                     continue
                 },
                 Err(e) => {
-                    tokens.destroy()
                     return Err(e)
                 },
             }
@@ -269,7 +265,6 @@ pub fn tokenize_ts(file: String, source: String, line_map: LineMap) -> Result[Ve
             pos += 1
             if pos >= len || !is_ident_start(unsafe { keel_str_byte_at(source, pos) }) {
                 let loc = line_map.locate(start)
-                tokens.destroy()
                 return Err(ScriptError.syntax(file, loc.line, loc.col, "Invalid private identifier"))
             }
             while pos < len && is_ident_part(unsafe { keel_str_byte_at(source, pos) }) {
@@ -299,7 +294,6 @@ pub fn tokenize_ts(file: String, source: String, line_map: LineMap) -> Result[Ve
                     continue
                 },
                 Err(e) => {
-                    tokens.destroy()
                     return Err(e)
                 },
             }
@@ -316,7 +310,6 @@ pub fn tokenize_ts(file: String, source: String, line_map: LineMap) -> Result[Ve
                     continue
                 },
                 Err(e) => {
-                    tokens.destroy()
                     return Err(e)
                 },
             }
@@ -334,7 +327,6 @@ pub fn tokenize_ts(file: String, source: String, line_map: LineMap) -> Result[Ve
                     continue
                 },
                 Err(e) => {
-                    tokens.destroy()
                     return Err(e)
                 },
             }
@@ -422,7 +414,6 @@ pub fn tokenize_ts(file: String, source: String, line_map: LineMap) -> Result[Ve
             else { kind = TK_GT }
         } else {
             let loc = line_map.locate(start)
-            tokens.destroy()
             return Err(ScriptError.syntax(file, loc.line, loc.col, "Unexpected character in TypeScript source"))
         }
 

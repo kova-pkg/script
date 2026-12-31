@@ -3,15 +3,12 @@
 package x.script
 
 import std.fmt.{fmt_i64}
-import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte}
-import std.math.{abs_f64, is_inf, is_nan}
-import std.mem.{__alloc_state, __free_state}
+import std.math.{is_inf, is_nan}
 
-extern "c" fn ilogb(value: f64) -> i32
-extern "c" fn scalbn(value: f64, exponent: i32) -> f64
-extern "c" fn copysign(magnitude: f64, sign: f64) -> f64
-extern "c" fn strtod(text: String, endptr: usize) -> f64
-extern "c" fn snprintf(buf: i64, size: usize, fmt: String, val: f64) -> i32
+extern "C" fn strtod(text: String, endptr: usize) -> f64
+extern "C" fn snprintf(buf: i64, size: usize, fmt: String, val: f64) -> i32
+extern "C" fn calloc(count: usize, size: usize) -> i64
+extern "C" fn free(ptr: i64) -> void
 
 pub const TAG_UNDEFINED: u8 = 0
 pub const TAG_NULL: u8 = 1
@@ -25,108 +22,69 @@ pub const TAG_OBJECT: u8 = 8
 pub const TAG_EXTERNAL: u8 = 9
 pub const TAG_UNINITIALIZED: u8 = 10
 
-// Pure-value IEEE-754 binary64 <-> i64 bit pattern conversion with zero heap allocation.
+// Pure-value IEEE-754 binary64 <-> i64 bit pattern conversion via native bitcast.
 pub fn f64_to_bits(value: f64) -> i64 {
-    if is_nan(value) {
-        return 0x7ff8000000000000
-    }
-    let neg = unsafe { copysign(1.0, value) } < 0.0
-    let sign_bit: u64 = if neg { (1 as u64) << 63 } else { 0 }
-    if value == 0.0 {
-        return sign_bit as i64
-    }
-    if is_inf(value) {
-        return (sign_bit | (0x7ff0000000000000 as u64)) as i64
-    }
-    let mag = abs_f64(value)
-    let exp = unsafe { ilogb(mag) }
-    if exp < -1022 {
-        let sub_mant = (unsafe { scalbn(mag, 1074) }) as u64
-        return (sign_bit | (sub_mant & 0x000fffffffffffff)) as i64
-    }
-    let scaled = unsafe { scalbn(mag, 52 - exp) }
-    let mant = (scaled as u64) & 0x000fffffffffffff
-    let exp_bits = ((exp + 1023) as u64) & 0x7ff
-    return (sign_bit | (exp_bits << 52) | mant) as i64
+    return builtin.bitcast[i64](builtin.bitcast[u64](value))
 }
 
 pub fn bits_to_f64(bits: i64) -> f64 {
-    let u = bits as u64
-    let sign = if (u >> 63) != 0 { -1.0 } else { 1.0 }
-    let exp_bits = ((u >> 52) & 0x7ff) as i32
-    let mant = u & 0x000fffffffffffff
-    if exp_bits == 0x7ff {
-        if mant != 0 {
-            return 0.0 / 0.0
-        }
-        return unsafe { copysign(1.0 / 0.0, sign) }
-    }
-    if exp_bits == 0 {
-        if mant == 0 {
-            return unsafe { copysign(0.0, sign) }
-        }
-        let mag = unsafe { scalbn(mant as f64, -1074) }
-        return unsafe { copysign(mag, sign) }
-    }
-    let full_mant = mant | ((1 as u64) << 52)
-    let mag = unsafe { scalbn(full_mant as f64, exp_bits - 1075) }
-    return unsafe { copysign(mag, sign) }
+    return builtin.bitcast[f64](builtin.bitcast[u64](bits))
 }
 
 // IEEE-754 binary16 (Float16) <-> binary64 conversion for ES2025 Float16Array.
 pub fn f64_to_f16_bits(value: f64) -> u16 {
-    if is_nan(value) {
-        return 0x7e00
-    }
-    let bits = f64_to_bits(value) as u64
-    let sign = ((bits >> 63) as u16) << 15
-    if value == 0.0 {
-        return sign
-    }
-    if is_inf(value) {
+    let bits = builtin.bitcast[u64](value)
+    let sign: u16 = builtin.truncate[u16](bits >> 63) << 15
+    let exp_bits = builtin.bitcast[i64]((bits >> 52) & 0x7ff)
+    let frac = bits & 0x000fffffffffffff
+    if exp_bits == 0x7ff {
+        if frac != 0 { return 0x7e00 }
         return sign | 0x7c00
     }
-    let mag = abs_f64(value)
-    let exp = unsafe { ilogb(mag) }
-    if exp > 15 {
-        return sign | 0x7c00
-    }
-    if exp < -24 {
-        return sign
+    if exp_bits == 0 { return sign }
+    let exp = exp_bits - 1023
+    if exp > 15 { return sign | 0x7c00 }
+    if exp < -25 { return sign }
+    let sig = frac | (1u64 << 52)
+    let shift: u64 = if exp < -14 { builtin.bitcast[u64](28 - exp) } else { 42 }
+    let half = 1u64 << (shift - 1)
+    let rem = sig & ((half << 1) - 1)
+    let mut rounded = sig >> shift
+    if rem > half || (rem == half && (rounded & 1) == 1) {
+        rounded += 1
     }
     if exp < -14 {
-        let sub = unsafe { scalbn(mag, 24) }
-        let rounded = (sub + 0.5) as u16
-        return sign | (rounded & 0x03ff)
+        return sign | builtin.truncate[u16](rounded)
     }
-    let sig = unsafe { scalbn(mag, 10 - exp) }
-    let mut mant = (sig + 0.5) as u32
-    let mut e16 = (exp + 15) as u32
-    if mant >= 2048 {
-        mant = mant >> 1
+    let mut e16 = builtin.bitcast[u64](exp + 15)
+    if rounded >= 2048 {
+        rounded = 0
         e16 += 1
-        if e16 >= 31 {
-            return sign | 0x7c00
-        }
+        if e16 >= 31 { return sign | 0x7c00 }
     }
-    return sign | (((e16 & 31) as u16) << 10) | ((mant & 0x3ff) as u16)
+    return sign | (builtin.truncate[u16](e16) << 10) | builtin.truncate[u16](rounded & 0x03ff)
 }
 
 pub fn f16_bits_to_f64(h: u16) -> f64 {
-    let sign = if (h & 0x8000) != 0 { -1.0 } else { 1.0 }
-    let exp = ((h >> 10) & 0x1f) as i32
-    let mant = (h & 0x03ff) as u32
+    let sign: u64 = (builtin.to[u64](h) & 0x8000) << 48
+    let exp = builtin.to[i64]((h >> 10) & 0x1f)
+    let mut mant = builtin.to[u64](h & 0x03ff)
     if exp == 31 {
-        if mant != 0 { return 0.0 / 0.0 }
-        return unsafe { copysign(1.0 / 0.0, sign) }
+        if mant != 0 { return builtin.bitcast[f64](0x7ff8000000000000u64) }
+        return builtin.bitcast[f64](sign | 0x7ff0000000000000u64)
     }
     if exp == 0 {
-        if mant == 0 { return unsafe { copysign(0.0, sign) } }
-        let mag = unsafe { scalbn(mant as f64, -24) }
-        return unsafe { copysign(mag, sign) }
+        if mant == 0 { return builtin.bitcast[f64](sign) }
+        let mut e: i64 = -14
+        while (mant & 0x0400) == 0 {
+            mant = mant << 1
+            e -= 1
+        }
+        let e64 = builtin.bitcast[u64](e + 1023)
+        return builtin.bitcast[f64](sign | (e64 << 52) | ((mant & 0x03ff) << 42))
     }
-    let mag = unsafe { scalbn((mant | 1024) as f64, exp - 25) }
-    return unsafe { copysign(mag, sign) }
+    let e64 = builtin.bitcast[u64](exp - 15 + 1023)
+    return builtin.bitcast[f64](sign | (e64 << 52) | (mant << 42))
 }
 
 pub fn parse_f64_str(s: String) -> f64 {
@@ -145,8 +103,8 @@ pub fn format_f64_js(v: f64) -> String {
             return fmt_i64(as_int)
         }
     }
-    let buf = __alloc_state(64)
-    defer __free_state(buf)
+    let buf = unsafe { calloc(64, 1) }
+    defer { unsafe { free(buf) } }
     let _ = unsafe { snprintf(buf, 64, "%.16g", v) }
     let out = unsafe { keel_buf_new() }
     defer { unsafe { keel_buf_free(out) } }
@@ -161,6 +119,7 @@ pub fn format_f64_js(v: f64) -> String {
 }
 
 // 16-byte universal value cell (ModeCrossing safe, zero heap allocation for scalars).
+@derive(BitwiseCopy)
 pub struct ScriptValue {
     pub tag: u8,
     pub flags: u8,
@@ -193,7 +152,7 @@ impl ScriptValue {
     pub fn from_f64(v: f64) -> ScriptValue {
         if !is_nan(v) && !is_inf(v) && v >= -2147483648.0 && v <= 2147483647.0 {
             let i = v as i64
-            if (i as f64) == v && !(i == 0 && (unsafe { copysign(1.0, v) } < 0.0)) {
+            if (i as f64) == v && !(i == 0 && (builtin.bitcast[u64](v) >> 63) != 0) {
                 return ScriptValue.from_i64(i)
             }
         }
@@ -295,7 +254,7 @@ impl ScriptValue {
                 return true
             }
             if a == 0.0 && b == 0.0 {
-                return (unsafe { copysign(1.0, a) } < 0.0) == (unsafe { copysign(1.0, b) } < 0.0)
+                return (builtin.bitcast[u64](a) >> 63) == (builtin.bitcast[u64](b) >> 63)
             }
             return a == b
         }

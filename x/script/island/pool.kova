@@ -7,9 +7,9 @@
 
 package x.script.island.pool
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.mem.{FrozenIsland}
-import std.sync.{ChannelOf}
+import std.sync.{Channel}
 
 import x.script.{SandboxLimits, ScriptErrKind, ScriptError, ScriptModule, ScriptValue, freeze_module}
 
@@ -56,14 +56,13 @@ impl CompiledBundle {
     }
 
     pub fn destroy(move self) -> void {
-        self.frozen.destroy()
     }
 
-    pub fn to_bytes(self) -> Result[ByteBuffer, ScriptError] {
+    pub fn to_bytes(self) -> Result[Bytes, ScriptError] {
         return Err(snapshot_unimplemented("CompiledBundle.to_bytes"))
     }
 
-    pub fn from_bytes_verified(input: ByteBuffer) -> Result[FrozenBundle, ScriptError] {
+    pub fn from_bytes_verified(input: Bytes) -> Result[FrozenBundle, ScriptError] {
         return Err(snapshot_unimplemented("CompiledBundle.from_bytes_verified"))
     }
 }
@@ -91,7 +90,6 @@ impl FrozenBundle {
     }
 
     pub fn destroy(move self) -> void {
-        self.frozen.destroy()
     }
 }
 
@@ -216,14 +214,13 @@ impl ScriptWorkerPool {
         recycle_every: i64,
         factory: PoolRealmFactory,
     ) -> Result[ScriptWorkerPool, ScriptError] {
-        bundle.destroy()
         return Err(pool_unimplemented("ScriptWorkerPool.new"))
     }
 
     pub fn submit_async(
         self,
         request: PoolRequest,
-    ) -> Result[ChannelOf[PoolReply], PoolError] {
+    ) -> Result[Channel[PoolReply], PoolError] {
         return Err(PoolError.Worker("ScriptWorkerPool.submit_async is not implemented in the preflight stub"))
     }
 
@@ -265,6 +262,5 @@ impl ScriptWorkerPool {
     fn destroy(self) -> void {}
 
     pub fn shutdown(move self) -> void {
-        self.destroy()
     }
 }

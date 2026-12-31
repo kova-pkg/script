@@ -93,11 +93,13 @@ pub const CNT_COUNT: i64 = 29
 
 pub struct ExternalResourceTag {}
 
+@derive(BitwiseCopy)
 pub struct AccessorPair {
     pub getter: ScriptValue,
     pub setter: ScriptValue,
 }
 
+@derive(BitwiseCopy)
 pub struct PropertyDescriptor {
     pub attrs: u8,
     pub attr_mask: u8,
@@ -131,6 +133,7 @@ pub struct ClosureCell {
     pub super_ctor: i64,
 }
 
+@derive(BitwiseCopy)
 pub struct NativeFnCell {
     pub name_atom: u32,
     pub builtin_id: i64,
@@ -141,12 +144,14 @@ pub struct NativeFnCell {
     pub aux_val: ScriptValue,
 }
 
+@derive(BitwiseCopy)
 pub struct UpvalueCell {
     pub is_open: bool,
     pub abs_reg: i64,
     pub closed: ScriptValue,
 }
 
+@derive(BitwiseCopy)
 pub struct PromiseReaction {
     pub on_fulfilled: ScriptValue,
     pub on_rejected: ScriptValue,
@@ -161,6 +166,7 @@ pub struct PromiseCell {
     pub reactions: Vec[PromiseReaction],
 }
 
+@derive(BitwiseCopy)
 pub struct UnwindJump {
     pub pc: i64,
     pub try_depth: i64,
@@ -174,6 +180,14 @@ pub enum FrameCompletion {
     Throw(ScriptError),
 }
 
+pub fn clone_completion(c: FrameCompletion) -> FrameCompletion {
+    return match c {
+        FrameCompletion.Return(v) => FrameCompletion.Return(v),
+        FrameCompletion.Jump(j) => FrameCompletion.Jump(j),
+        FrameCompletion.Throw(e) => FrameCompletion.Throw(e.clone()),
+    }
+}
+
 pub struct TryEntry {
     pub catch_pc: i64,
     pub finally_pc: i64,
@@ -184,6 +198,25 @@ pub struct TryEntry {
     pub pending: Option[FrameCompletion],
 }
 
+impl TryEntry {
+    pub fn clone(self) -> TryEntry {
+        let p = match self.pending {
+            Some(c) => Some(clone_completion(c)),
+            None => None,
+        }
+        return TryEntry {
+            catch_pc: self.catch_pc,
+            finally_pc: self.finally_pc,
+            catch_reg: self.catch_reg,
+            iterator_reg: self.iterator_reg,
+            iterator_is_async: self.iterator_is_async,
+            dispose_base: self.dispose_base,
+            pending: p,
+        }
+    }
+}
+
+@derive(BitwiseCopy)
 pub struct DisposeEntry {
     pub resource: ScriptValue,
     pub method: ScriptValue,
@@ -206,8 +239,39 @@ pub struct DisposeWork {
     pub has_awaited: bool,
 }
 
+impl DisposeWork {
+    pub fn clone(self) -> DisposeWork {
+        let a = match self.after {
+            DisposeAfter.Continue => DisposeAfter.Continue,
+            DisposeAfter.Complete(c) => DisposeAfter.Complete(clone_completion(c)),
+            DisposeAfter.CloseIterator(c) => DisposeAfter.CloseIterator(clone_completion(c)),
+            DisposeAfter.Handle(t) => DisposeAfter.Handle(t.clone()),
+            DisposeAfter.Propagate => DisposeAfter.Propagate,
+        }
+        let e = match self.error {
+            Some(err) => Some(err.clone()),
+            None => None,
+        }
+        return DisposeWork {
+            target: self.target,
+            after: a,
+            error: e,
+            has_awaited: self.has_awaited,
+        }
+    }
+}
+
+pub fn clone_try_stack(src: Vec[TryEntry]) -> Vec[TryEntry] {
+    let mut out = Vec[TryEntry].with_capacity(src.len())
+    let mut i = 0
+    while i < src.len() {
+        out.push(src.as_slice()[i].clone())
+        i += 1
+    }
+    return out
+}
+
 pub struct ActiveFrameRoots {
-    pub regs: Vec[ScriptValue],
     pub base: i64,
     pub count: i64,
     pub this_val: ScriptValue,
@@ -231,6 +295,7 @@ pub struct SuspendedCell {
     pub async_promise_obj: i64,
 }
 
+@derive(BitwiseCopy)
 pub struct MapPair {
     pub alive: bool,
     pub key: ScriptValue,
@@ -251,6 +316,7 @@ pub struct ArrayBufferCell {
     pub detached: bool,
 }
 
+@derive(BitwiseCopy)
 pub struct TypedViewCell {
     pub kind: u8,
     pub buffer_obj: u32,
@@ -286,12 +352,14 @@ pub struct RegExpCell {
     pub flags: String,
 }
 
+@derive(BitwiseCopy)
 pub struct ProxyCell {
     pub target: ScriptValue,
     pub handler: ScriptValue,
     pub revoked: bool,
 }
 
+@derive(BitwiseCopy)
 pub struct MicrotaskJob {
     pub handler: ScriptValue,
     pub arg: ScriptValue,
@@ -301,6 +369,7 @@ pub struct MicrotaskJob {
     pub resume_module: i64,
 }
 
+@derive(BitwiseCopy)
 pub struct ModuleBinding {
     pub mod_idx: u32,
     pub atom: u32,
@@ -346,11 +415,10 @@ impl SandboxLimits {
 }
 
 pub struct HostCallCtx {
-    pub realm: Realm,
     pub this_val: ScriptValue,
 }
 
-pub type HostCallback = fn(HostCallCtx, Vec[ScriptValue]) -> Result[ScriptValue, ScriptError]
+pub type HostCallback = @no_suspend fn(HostCallCtx, mut Realm, Vec[ScriptValue]) -> Result[ScriptValue, ScriptError]
 
 pub struct HostFnEntry {
     pub name: String,
@@ -392,7 +460,7 @@ pub struct Realm {
 
 impl Realm {
     pub fn create(limits: SandboxLimits) -> Realm {
-        let counters = Vec[i64].with_capacity(CNT_COUNT)
+        let mut counters = Vec[i64].with_capacity(CNT_COUNT)
         let mut i = 0
         while i < CNT_COUNT {
             counters.push(if i >= CNT_PROTO_OBJECT { -1 } else { 0 })
@@ -440,11 +508,11 @@ impl Realm {
         return self.counters.iter_get(idx)
     }
 
-    pub fn set_counter(self, idx: i64, val: i64) -> void {
+    pub fn set_counter(mut self, idx: i64, val: i64) -> void {
         let _ = self.counters.set(idx, val)
     }
 
-    pub fn set_fuel(self, fuel: i64) -> void {
+    pub fn set_fuel(mut self, fuel: i64) -> void {
         self.set_counter(CNT_FUEL, fuel)
     }
 
@@ -452,7 +520,7 @@ impl Realm {
         return self.counter(CNT_FUEL)
     }
 
-    pub fn consume_fuel(self, steps: i64) -> Result[void, ScriptError] {
+    pub fn consume_fuel(mut self, steps: i64) -> Result[void, ScriptError] {
         let cur = self.counter(CNT_FUEL)
         if cur < steps {
             self.set_counter(CNT_FUEL, 0)
@@ -484,7 +552,7 @@ impl Realm {
         return Ok(void)
     }
 
-    pub fn alloc_object_with_proto(self, proto_obj: i64, exotic_kind: u16, exotic_idx: u32) -> Result[u32, ScriptError] {
+    pub fn alloc_object_with_proto(mut self, proto_obj: i64, exotic_kind: u16, exotic_idx: u32) -> Result[u32, ScriptError] {
         let live = self.counter(CNT_LIVE_OBJECTS)
         let max_objs = self.counter(CNT_MAX_OBJECTS)
         if max_objs > 0 && live >= max_objs {
@@ -514,21 +582,21 @@ impl Realm {
         return Ok(id)
     }
 
-    pub fn alloc_ordinary(self) -> Result[u32, ScriptError] {
+    pub fn alloc_ordinary(mut self) -> Result[u32, ScriptError] {
         return self.alloc_object_with_proto(self.counter(CNT_PROTO_OBJECT), EXOTIC_ORDINARY, 0)
     }
 
-    pub fn alloc_array(self, cap: i64) -> Result[u32, ScriptError] {
-        let id = try self.alloc_object_with_proto(self.counter(CNT_PROTO_ARRAY), EXOTIC_ARRAY, 0)
+    pub fn alloc_array(mut self, cap: i64) -> Result[u32, ScriptError] {
+        let id = self.alloc_object_with_proto(self.counter(CNT_PROTO_ARRAY), EXOTIC_ARRAY, 0)?
         if cap > 0 {
-            self.objects.iter_get(id as i64).elements.reserve(cap)
+            self.objects.as_mut_slice()[id as i64].elements.reserve(cap)
         }
         return Ok(id)
     }
 
-    pub fn alloc_native_fn(self, name: String, builtin_id: i64, host_idx: i64) -> Result[u32, ScriptError] {
+    pub fn alloc_native_fn(mut self, name: String, builtin_id: i64, host_idx: i64) -> Result[u32, ScriptError] {
         let fn_idx = self.native_fns.len() as u32
-        let obj_id = try self.alloc_object_with_proto(self.counter(CNT_PROTO_FUNCTION), EXOTIC_NATIVE_FN, fn_idx)
+        let obj_id = self.alloc_object_with_proto(self.counter(CNT_PROTO_FUNCTION), EXOTIC_NATIVE_FN, fn_idx)?
         let name_atom = self.atoms.intern(name)
         self.native_fns.push(NativeFnCell {
             name_atom: name_atom,
@@ -542,106 +610,106 @@ impl Realm {
         return Ok(obj_id)
     }
 
-    pub fn alloc_error(self, err_name: String, msg: String, has_cause: bool, cause: ScriptValue) -> Result[u32, ScriptError] {
+    pub fn alloc_error(mut self, err_name: String, msg: String, has_cause: bool, cause: ScriptValue) -> Result[u32, ScriptError] {
         let idx = self.errors.len() as u32
         self.errors.push(ErrorCell {
-            error_name: err_name,
-            message: msg,
+            error_name: "" + err_name,
+            message: "" + msg,
             has_cause: has_cause,
             cause: cause,
             is_suppressed: false,
             primary_err: ScriptValue.undefined(),
             suppressed_err: ScriptValue.undefined(),
         })
-        let obj_id = try self.alloc_object_with_proto(self.counter(CNT_PROTO_ERROR), EXOTIC_ERROR, idx)
-        try self.define_own_prop(obj_id, ATOM_NAME, ScriptValue.from_atom(self.atoms.intern(err_name)), PROP_DEFAULT)
-        try self.define_own_prop(obj_id, ATOM_MESSAGE, ScriptValue.from_atom(self.atoms.intern(msg)), PROP_DEFAULT)
+        let obj_id = self.alloc_object_with_proto(self.counter(CNT_PROTO_ERROR), EXOTIC_ERROR, idx)?
+        let name_atom = self.atoms.intern(err_name)
+        let msg_atom = self.atoms.intern(msg)
+        self.define_own_prop(obj_id, ATOM_NAME, ScriptValue.from_atom(name_atom), PROP_DEFAULT)?
+        self.define_own_prop(obj_id, ATOM_MESSAGE, ScriptValue.from_atom(msg_atom), PROP_DEFAULT)?
         if has_cause {
-            try self.define_own_prop(obj_id, ATOM_CAUSE, cause, PROP_METHOD)
+            self.define_own_prop(obj_id, ATOM_CAUSE, cause, PROP_METHOD)?
         }
         return Ok(obj_id)
     }
 
-    pub fn alloc_suppressed_error(self, err_val: ScriptValue, suppressed_val: ScriptValue, msg: String) -> Result[u32, ScriptError] {
+    pub fn alloc_suppressed_error(mut self, err_val: ScriptValue, suppressed_val: ScriptValue, msg: String) -> Result[u32, ScriptError] {
         let idx = self.errors.len() as u32
         self.errors.push(ErrorCell {
             error_name: "SuppressedError",
-            message: msg,
+            message: "" + msg,
             has_cause: false,
             cause: ScriptValue.undefined(),
             is_suppressed: true,
             primary_err: err_val,
             suppressed_err: suppressed_val,
         })
-        let obj_id = try self.alloc_object_with_proto(self.counter(CNT_PROTO_ERROR), EXOTIC_ERROR, idx)
-        try self.define_own_prop(obj_id, ATOM_NAME, ScriptValue.from_atom(self.atoms.intern("SuppressedError")), PROP_DEFAULT)
-        try self.define_own_prop(obj_id, ATOM_MESSAGE, ScriptValue.from_atom(self.atoms.intern(msg)), PROP_DEFAULT)
-        try self.define_own_prop(obj_id, ATOM_ERROR, err_val, PROP_DEFAULT)
-        try self.define_own_prop(obj_id, ATOM_SUPPRESSED, suppressed_val, PROP_DEFAULT)
+        let obj_id = self.alloc_object_with_proto(self.counter(CNT_PROTO_ERROR), EXOTIC_ERROR, idx)?
+        let name_atom = self.atoms.intern("SuppressedError")
+        let msg_atom = self.atoms.intern(msg)
+        self.define_own_prop(obj_id, ATOM_NAME, ScriptValue.from_atom(name_atom), PROP_DEFAULT)?
+        self.define_own_prop(obj_id, ATOM_MESSAGE, ScriptValue.from_atom(msg_atom), PROP_DEFAULT)?
+        self.define_own_prop(obj_id, ATOM_ERROR, err_val, PROP_DEFAULT)?
+        self.define_own_prop(obj_id, ATOM_SUPPRESSED, suppressed_val, PROP_DEFAULT)?
         return Ok(obj_id)
     }
 
-    pub fn get_object(self, obj_id: u32) -> Option[HeapObject] {
-        if let Some(o) = self.objects.get(obj_id as i64) {
-            if o.alive != 0 {
-                return Some(o)
-            }
-        }
-        return None
+    pub fn is_object_alive(self, obj_id: u32) -> bool {
+        let idx = obj_id as i64
+        let objs = self.objects.as_slice()
+        return idx >= 0 && idx < objs.len() && objs[idx].alive != 0
     }
 
-    pub fn update_object(self, obj_id: u32, obj: HeapObject) -> void {
-        let _ = self.objects.set(obj_id as i64, obj)
-    }
-
-    pub fn define_own_prop(self, obj_id: u32, key: u32, val: ScriptValue, attrs: u8) -> Result[void, ScriptError] {
-        let mut obj = self.get_object(obj_id) ?? {
+    pub fn define_own_prop(mut self, obj_id: u32, key: u32, val: ScriptValue, attrs: u8) -> Result[void, ScriptError] {
+        if !self.is_object_alive(obj_id) {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid object handle"))
         }
-        if let Some(existing) = self.shapes.find_prop(obj.shape_id, key) {
-            let _ = obj.slots.set(existing.slot as i64, val)
+        let shape_id = self.objects.as_slice()[obj_id as i64].shape_id
+        let flags = self.objects.as_slice()[obj_id as i64].flags
+        if let Some(existing) = self.shapes.find_prop(shape_id, key) {
+            let _ = self.objects.as_mut_slice()[obj_id as i64].slots.set(existing.slot as i64, val)
             if existing.attrs != attrs {
-                obj.shape_id = self.shapes.fork_update_attrs(obj.shape_id, key, attrs)
-                self.update_object(obj_id, obj)
+                let next_shape = self.shapes.fork_update_attrs(shape_id, key, attrs)
+                self.objects.as_mut_slice()[obj_id as i64].shape_id = next_shape
             }
             return Ok(void)
         }
-        if (obj.flags & OBJ_EXTENSIBLE) == 0 {
+        if (flags & OBJ_EXTENSIBLE) == 0 {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot add property to non-extensible object"))
         }
-        let next_shape = self.shapes.transition_add(obj.shape_id, key, attrs)
-        obj.slots.push(val)
-        obj.shape_id = next_shape
-        self.update_object(obj_id, obj)
+        let next_shape = self.shapes.transition_add(shape_id, key, attrs)
+        self.objects.as_mut_slice()[obj_id as i64].slots.push(val)
+        self.objects.as_mut_slice()[obj_id as i64].shape_id = next_shape
         return Ok(void)
     }
 
-    pub fn define_accessor(self, obj_id: u32, key: u32, getter: ScriptValue, setter: ScriptValue) -> Result[void, ScriptError] {
-        let obj = self.get_object(obj_id) ?? {
+    pub fn define_accessor(mut self, obj_id: u32, key: u32, getter: ScriptValue, setter: ScriptValue) -> Result[void, ScriptError] {
+        if !self.is_object_alive(obj_id) {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid object handle"))
         }
-        if let Some(existing) = self.shapes.find_prop(obj.shape_id, key) {
+        let shape_id = self.objects.as_slice()[obj_id as i64].shape_id
+        if let Some(existing) = self.shapes.find_prop(shape_id, key) {
             if (existing.attrs & PROP_ACCESSOR) != 0 {
-                let acc_idx = obj.slots.iter_get(existing.slot as i64).payload
-                let cur = obj.accessors.iter_get(acc_idx)
+                let acc_idx = self.objects.as_slice()[obj_id as i64].slots.iter_get(existing.slot as i64).payload
+                let cur = self.objects.as_slice()[obj_id as i64].accessors.iter_get(acc_idx)
                 let next_get = if getter.is_undefined() { cur.getter } else { getter }
                 let next_set = if setter.is_undefined() { cur.setter } else { setter }
-                let _ = obj.accessors.set(acc_idx, AccessorPair { getter: next_get, setter: next_set })
+                let _ = self.objects.as_mut_slice()[obj_id as i64].accessors.set(acc_idx, AccessorPair { getter: next_get, setter: next_set })
                 return Ok(void)
             }
         }
-        return self.add_accessor(obj_id, obj, key, AccessorPair { getter: getter, setter: setter },
+        return self.add_accessor(obj_id, key, AccessorPair { getter: getter, setter: setter },
             PROP_ACCESSOR | PROP_ENUMERABLE | PROP_CONFIGURABLE)
     }
 
-    fn add_accessor(self, obj_id: u32, obj: HeapObject, key: u32, pair: AccessorPair, attrs: u8) -> Result[void, ScriptError] {
-        try self.define_own_prop(obj_id, key, ScriptValue.from_i64(obj.accessors.len()), attrs)
-        obj.accessors.push(pair)
+    fn add_accessor(mut self, obj_id: u32, key: u32, pair: AccessorPair, attrs: u8) -> Result[void, ScriptError] {
+        let idx = self.objects.as_slice()[obj_id as i64].accessors.len()
+        self.define_own_prop(obj_id, key, ScriptValue.from_i64(idx), attrs)?
+        self.objects.as_mut_slice()[obj_id as i64].accessors.push(pair)
         return Ok(void)
     }
 
-    pub fn define_property(self, obj_id: u32, key: u32, desc: PropertyDescriptor) -> Result[void, ScriptError] {
-        let obj = self.get_object(obj_id) ?? {
+    pub fn define_property(mut self, obj_id: u32, key: u32, desc: PropertyDescriptor) -> Result[void, ScriptError] {
+        if !self.is_object_alive(obj_id) {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid object handle"))
         }
         let mut accessor = false
@@ -652,13 +720,15 @@ impl Realm {
         if accessor && data {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot mix data and accessor descriptors"))
         }
-        let existing = self.shapes.find_prop(obj.shape_id, key)
+        let shape_id = self.objects.as_slice()[obj_id as i64].shape_id
+        let flags = self.objects.as_slice()[obj_id as i64].flags
+        let existing = self.shapes.find_prop(shape_id, key)
         let mut old_attrs: u8 = 0
         let mut old_value = ScriptValue.undefined()
         if let Some(prop) = existing {
             old_attrs = prop.attrs
-            if (obj.flags & OBJ_SEALED) != 0 { old_attrs &= ~PROP_CONFIGURABLE }
-            old_value = obj.slots.iter_get(prop.slot as i64)
+            if (flags & OBJ_SEALED) != 0 { old_attrs &= ~PROP_CONFIGURABLE }
+            old_value = self.objects.as_slice()[obj_id as i64].slots.iter_get(prop.slot as i64)
             if !accessor && !data { accessor = (old_attrs & PROP_ACCESSOR) != 0 }
         }
         let was_accessor = (old_attrs & PROP_ACCESSOR) != 0
@@ -672,7 +742,7 @@ impl Realm {
 
         if accessor {
             let mut pair = AccessorPair { getter: ScriptValue.undefined(), setter: ScriptValue.undefined() }
-            if was_accessor { pair = obj.accessors.iter_get(old_value.payload) }
+            if was_accessor { pair = self.objects.as_slice()[obj_id as i64].accessors.iter_get(old_value.payload) }
             let getter = desc.getter ?? pair.getter
             let setter = desc.setter ?? pair.setter
             if locked && (!pair.getter.same_value(getter) || !pair.setter.same_value(setter)) {
@@ -680,11 +750,11 @@ impl Realm {
             }
             pair = AccessorPair { getter: getter, setter: setter }
             if was_accessor {
-                try self.define_own_prop(obj_id, key, old_value, attrs)
-                let _ = obj.accessors.set(old_value.payload, pair)
+                self.define_own_prop(obj_id, key, old_value, attrs)?
+                let _ = self.objects.as_mut_slice()[obj_id as i64].accessors.set(old_value.payload, pair)
                 return Ok(void)
             }
-            return self.add_accessor(obj_id, obj, key, pair, attrs)
+            return self.add_accessor(obj_id, key, pair, attrs)
         }
 
         let value = desc.value ?? (if was_accessor { ScriptValue.undefined() } else { old_value })
@@ -695,15 +765,14 @@ impl Realm {
         return self.define_own_prop(obj_id, key, value, attrs)
     }
 
-    pub fn register_module_owned(self, module: ScriptModule, owns: bool) -> Result[u32, ScriptError] {
-        errdefer { if owns { module.destroy() } }
+    pub fn register_module_owned(mut self, move module: ScriptModule, owns: bool) -> Result[u32, ScriptError] {
         let idx = self.modules.len() as u32
-        let exports_obj = try self.alloc_object_with_proto(-1, EXOTIC_MODULE_NAMESPACE, idx)
-        let remap = Vec[u32].with_capacity(module.atoms.strings.len())
+        let exports_obj = self.alloc_object_with_proto(-1, EXOTIC_MODULE_NAMESPACE, idx)?
+        let mut remap = Vec[u32].with_capacity(module.atoms.strings.len())
         let mut i = 0
-        while i < module.atoms.strings.len() {
-            let s = module.atoms.strings.iter_get(i)
-            remap.push(self.atoms.intern(s))
+        let atom_strs = module.atoms.strings.as_slice()
+        while i < atom_strs.len() {
+            remap.push(self.atoms.intern(atom_strs[i]))
             i += 1
         }
         let ic_base = self.ics.len()
@@ -712,10 +781,10 @@ impl Realm {
             self.ics.push(InlineCache { shape_id: -1, slot: -1 })
             k += 1
         }
-        let mod_name = module.name
+        let mod_name = "" + module.name
         let isolated = module.is_module
         self.modules.push(LoadedModule {
-            module: module,
+            module: move module,
             owns_module: owns,
             atom_remap: remap,
             ic_base: ic_base,
@@ -746,11 +815,10 @@ impl Realm {
         if is_symbol_prop_key(local_key) {
             return local_key
         }
-        let m = self.modules.iter_get(mod_idx as i64)
-        return m.atom_remap.get(local_key as i64) ?? local_key
+        return self.modules.as_slice()[mod_idx as i64].atom_remap.get_copy(local_key as i64) ?? local_key
     }
 
-    pub fn register_external(self, raw_word: i64) -> ScriptValue {
+    pub fn register_external(mut self, raw_word: i64) -> ScriptValue {
         let h: Handle[ExternalResourceTag] = self.externals.insert(raw_word)
         return ScriptValue.from_external(h.idx, h.generation)
     }
@@ -760,10 +828,10 @@ impl Realm {
             return None
         }
         let h = Handle[ExternalResourceTag] { idx: val.payload as u32, generation: val.aux }
-        return self.externals.get(h)
+        return match self.externals.get(h) { Some(v) => Some(v[0]), None => None }
     }
 
-    pub fn release_external(self, val: ScriptValue) -> Option[i64] {
+    pub fn release_external(mut self, val: ScriptValue) -> Option[i64] {
         if !val.is_external() {
             return None
         }
@@ -771,7 +839,7 @@ impl Realm {
         return self.externals.remove(h)
     }
 
-    pub fn enqueue_microtask(self, job: MicrotaskJob) -> void {
+    pub fn enqueue_microtask(mut self, job: MicrotaskJob) -> void {
         self.microtasks.push(job)
     }
 
@@ -779,7 +847,7 @@ impl Realm {
         return self.counter(CNT_MICROTASK_HEAD) < self.microtasks.len()
     }
 
-    pub fn pop_microtask(self) -> Option[MicrotaskJob] {
+    pub fn pop_microtask(mut self) -> Option[MicrotaskJob] {
         let head = self.counter(CNT_MICROTASK_HEAD)
         if head >= self.microtasks.len() {
             return None
@@ -795,156 +863,170 @@ impl Realm {
         return Some(job)
     }
 
-    fn push_mark_val(self, worklist: Vec[u32], val: ScriptValue) -> void {
+    fn push_mark_val(mut self, mut worklist: Vec[u32], val: ScriptValue) -> void {
         if val.is_object() {
             let oid = val.obj_id()
-            if let Some(mut obj) = self.objects.get(oid as i64) {
-                if obj.alive != 0 && obj.gc_mark == 0 {
-                    obj.gc_mark = 1
-                    self.update_object(oid, obj)
+            let idx = oid as i64
+            if idx >= 0 && idx < self.objects.len() {
+                if self.objects.as_slice()[idx].alive != 0 && self.objects.as_slice()[idx].gc_mark == 0 {
+                    self.objects.as_mut_slice()[idx].gc_mark = 1
                     worklist.push(oid)
                 }
             }
         }
     }
 
-    fn trace_completion(self, work: Vec[u32], completion: FrameCompletion) -> void {
+    fn trace_completion(mut self, mut work: Vec[u32], completion: FrameCompletion) -> void {
         match completion {
-            FrameCompletion.Return(value) => { self.push_mark_val(work, value) },
-            FrameCompletion.Throw(err) => { self.push_mark_val(work, err.thrown) },
+            FrameCompletion.Return(value) => { self.push_mark_val(mut work, value) },
+            FrameCompletion.Throw(err) => { self.push_mark_val(mut work, err.thrown) },
             FrameCompletion.Jump(_) => {},
         }
     }
 
-    fn trace_try_stack(self, work: Vec[u32], stack: Vec[TryEntry]) -> void {
-        let mut i = 0
-        while i < stack.len() {
-            if let Some(completion) = stack.iter_get(i).pending {
-                self.trace_completion(work, completion)
-            }
-            i += 1
-        }
+    pub fn collect_gc(mut self, extra_roots: Vec[ScriptValue]) -> i64 {
+        let mut empty = Vec[ScriptValue].new()
+        return self.collect_gc_inner(extra_roots, empty, false)
     }
 
-    fn trace_dispose_stack(self, work: Vec[u32], stack: Vec[DisposeEntry]) -> void {
-        let mut i = 0
-        while i < stack.len() {
-            let entry = stack.iter_get(i)
-            self.push_mark_val(work, entry.resource)
-            self.push_mark_val(work, entry.method)
-            i += 1
-        }
+    pub fn collect_gc_with_regs(mut self, extra_roots: Vec[ScriptValue], reg_stack: Vec[ScriptValue]) -> i64 {
+        return self.collect_gc_inner(extra_roots, reg_stack, true)
     }
 
-    fn trace_active_frame(self, work: Vec[u32], frame: ActiveFrameRoots) -> void {
-        self.push_mark_val(work, frame.this_val)
-        if frame.susp_obj >= 0 {
-            self.push_mark_val(work, ScriptValue.from_object(frame.susp_obj as u32))
-        }
-        // Open upvalues point into these live register ranges.
-        let mut i = 0
-        while i < frame.count {
-            self.push_mark_val(work, frame.regs.iter_get(frame.base + i))
-            i += 1
-        }
-        i = 0
-        while i < frame.upvals.len() {
-            let uv = self.upvalues.iter_get(frame.upvals.iter_get(i) as i64)
-            if !uv.is_open { self.push_mark_val(work, uv.closed) }
-            i += 1
-        }
-        self.trace_try_stack(work, frame.try_stack)
-        self.trace_dispose_stack(work, frame.dispose_stack)
-    }
+    fn collect_gc_inner(mut self, extra_roots: Vec[ScriptValue], reg_stack: Vec[ScriptValue], has_regs: bool) -> i64 {
+        let mut work = Vec[u32].with_capacity(64)
 
-    // Exact tri-color bitmap + Ephemeron WeakMap/WeakSet mark-sweep garbage collector.
-    pub fn collect_gc(self, extra_roots: Vec[ScriptValue]) -> i64 {
-        let work = Vec[u32].with_capacity(64)
-        defer work.destroy()
-
-        // 1. Seed roots: prototypes, globals, modules, upvalues, microtasks, pinned & stack roots.
         let mut p = CNT_PROTO_OBJECT
         while p < CNT_COUNT {
             let pid = self.counter(p)
             if pid >= 0 {
-                self.push_mark_val(work, ScriptValue.from_object(pid as u32))
+                self.push_mark_val(mut work, ScriptValue.from_object(pid as u32))
             }
             p += 1
         }
         let gvals = self.globals.values()
-        defer gvals.destroy()
         let mut i = 0
         while i < gvals.len() {
-            self.push_mark_val(work, gvals.iter_get(i))
+            self.push_mark_val(mut work, gvals.iter_get(i))
             i += 1
         }
         i = 0
-        while i < self.modules.len() {
-            let lm = self.modules.iter_get(i)
-            self.push_mark_val(work, ScriptValue.from_object(lm.exports_obj))
-            if lm.evaluation_promise >= 0 {
-                self.push_mark_val(work, ScriptValue.from_object(lm.evaluation_promise as u32))
+        let mod_len = self.modules.len()
+        while i < mod_len {
+            let exp_obj = self.modules.as_slice()[i].exports_obj
+            let eval_prom = self.modules.as_slice()[i].evaluation_promise
+            let fail = self.modules.as_slice()[i].failure
+            let values = self.modules.as_slice()[i].bindings.values()
+            self.push_mark_val(mut work, ScriptValue.from_object(exp_obj))
+            if eval_prom >= 0 {
+                self.push_mark_val(mut work, ScriptValue.from_object(eval_prom as u32))
             }
-            if let Some(err) = lm.failure {
-                self.push_mark_val(work, err.thrown)
+            if let Some(err) = fail {
+                self.push_mark_val(mut work, err.thrown)
             }
-            let values = lm.bindings.values()
             let mut j = 0
             while j < values.len() {
-                self.push_mark_val(work, values.iter_get(j))
+                self.push_mark_val(mut work, values.iter_get(j))
                 j += 1
             }
-            values.destroy()
             i += 1
         }
         i = self.counter(CNT_MICROTASK_HEAD)
-        while i < self.microtasks.len() {
+        let mt_len = self.microtasks.len()
+        while i < mt_len {
             let job = self.microtasks.iter_get(i)
-            self.push_mark_val(work, job.handler)
-            self.push_mark_val(work, job.arg)
+            self.push_mark_val(mut work, job.handler)
+            self.push_mark_val(mut work, job.arg)
             if job.child_promise >= 0 {
-                self.push_mark_val(work, ScriptValue.from_object(job.child_promise as u32))
+                self.push_mark_val(mut work, ScriptValue.from_object(job.child_promise as u32))
             }
             if job.resume_susp_obj >= 0 {
-                self.push_mark_val(work, ScriptValue.from_object(job.resume_susp_obj as u32))
+                self.push_mark_val(mut work, ScriptValue.from_object(job.resume_susp_obj as u32))
             }
             i += 1
         }
         i = 0
-        while i < self.active_frames.len() {
-            self.trace_active_frame(work, self.active_frames.iter_get(i))
+        let af_len = self.active_frames.len()
+        while i < af_len {
+            let af_base = self.active_frames.as_slice()[i].base
+            let af_count = self.active_frames.as_slice()[i].count
+            let af_this = self.active_frames.as_slice()[i].this_val
+            let af_susp = self.active_frames.as_slice()[i].susp_obj
+            self.push_mark_val(mut work, af_this)
+            if af_susp >= 0 {
+                self.push_mark_val(mut work, ScriptValue.from_object(af_susp as u32))
+            }
+            let mut ri = 0
+            while has_regs && ri < af_count {
+                if af_base + ri < reg_stack.len() {
+                    self.push_mark_val(mut work, reg_stack.iter_get(af_base + ri))
+                }
+                ri += 1
+            }
+            let uv_len = self.active_frames.as_slice()[i].upvals.len()
+            let mut ui = 0
+            while ui < uv_len {
+                let uid = self.active_frames.as_slice()[i].upvals.iter_get(ui) as i64
+                let uv = self.upvalues.iter_get(uid)
+                if !uv.is_open {
+                    self.push_mark_val(mut work, uv.closed)
+                }
+                ui += 1
+            }
+            let ts_len = self.active_frames.as_slice()[i].try_stack.len()
+            let mut ti = 0
+            while ti < ts_len {
+                if let Some(comp) = self.active_frames.as_slice()[i].try_stack.as_slice()[ti].pending {
+                    self.trace_completion(mut work, comp)
+                }
+                ti += 1
+            }
+            let ds_len = self.active_frames.as_slice()[i].dispose_stack.len()
+            let mut di = 0
+            while di < ds_len {
+                let res_v = self.active_frames.as_slice()[i].dispose_stack.as_slice()[di].resource
+                let meth_v = self.active_frames.as_slice()[i].dispose_stack.as_slice()[di].method
+                self.push_mark_val(mut work, res_v)
+                self.push_mark_val(mut work, meth_v)
+                di += 1
+            }
             i += 1
         }
         i = 0
-        while i < self.pinned_roots.len() {
-            self.push_mark_val(work, self.pinned_roots.iter_get(i))
+        let pr_len = self.pinned_roots.len()
+        while i < pr_len {
+            let rv = self.pinned_roots.iter_get(i)
+            self.push_mark_val(mut work, rv)
             i += 1
         }
         i = 0
         while i < extra_roots.len() {
-            self.push_mark_val(work, extra_roots.iter_get(i))
+            self.push_mark_val(mut work, extra_roots.iter_get(i))
             i += 1
         }
 
-        // 2. Drain transitive mark stack + Ephemeron WeakMap fixpoint.
         let mut fixpoint = false
         while !fixpoint {
             while let Some(oid) = work.pop() {
-                self.trace_object_children(work, oid)
+                self.trace_object_children(mut work, oid)
             }
             fixpoint = true
             let mut obj_idx = 0
-            while obj_idx < self.objects.len() {
-                let obj = self.objects.iter_get(obj_idx)
-                if obj.alive != 0 && obj.gc_mark != 0 && obj.exotic_kind == EXOTIC_MAP {
-                    let mc = self.maps.iter_get(obj.exotic_idx as i64)
-                    if mc.is_weak {
+            let obj_len = self.objects.len()
+            while obj_idx < obj_len {
+                let alive = self.objects.as_slice()[obj_idx].alive
+                let mark = self.objects.as_slice()[obj_idx].gc_mark
+                let kind = self.objects.as_slice()[obj_idx].exotic_kind
+                let eidx = self.objects.as_slice()[obj_idx].exotic_idx as i64
+                if alive != 0 && mark != 0 && kind == EXOTIC_MAP {
+                    if self.maps.as_slice()[eidx].is_weak {
+                        let elen = self.maps.as_slice()[eidx].entries.len()
                         let mut ei = 0
-                        while ei < mc.entries.len() {
-                            let pair = mc.entries.iter_get(ei)
+                        while ei < elen {
+                            let pair = self.maps.as_slice()[eidx].entries.iter_get(ei)
                             if pair.alive && self.is_weak_key_marked(pair.key) {
                                 let before = work.len()
-                                self.push_mark_val(work, pair.val)
+                                self.push_mark_val(mut work, pair.val)
                                 if work.len() > before {
                                     fixpoint = false
                                 }
@@ -957,49 +1039,47 @@ impl Realm {
             }
         }
 
-        // 3. Prune dead keys in surviving WeakMaps/WeakSets before sweeping dead objects.
         i = 0
-        while i < self.objects.len() {
-            let obj = self.objects.iter_get(i)
-            if obj.alive != 0 && obj.gc_mark != 0 && obj.exotic_kind == EXOTIC_MAP {
-                let mut mc = self.maps.iter_get(obj.exotic_idx as i64)
-                if mc.is_weak {
+        let obj_len = self.objects.len()
+        while i < obj_len {
+            let alive = self.objects.as_slice()[i].alive
+            let mark = self.objects.as_slice()[i].gc_mark
+            let kind = self.objects.as_slice()[i].exotic_kind
+            let eidx = self.objects.as_slice()[i].exotic_idx as i64
+            if alive != 0 && mark != 0 && kind == EXOTIC_MAP {
+                if self.maps.as_slice()[eidx].is_weak {
+                    let elen = self.maps.as_slice()[eidx].entries.len()
                     let mut ei = 0
-                    while ei < mc.entries.len() {
-                        let pair = mc.entries.iter_get(ei)
+                    while ei < elen {
+                        let pair = self.maps.as_slice()[eidx].entries.iter_get(ei)
                         if pair.alive && !self.is_weak_key_marked(pair.key) {
-                            let _ = mc.entries.set(ei, MapPair {
+                            let _ = self.maps.as_mut_slice()[eidx].entries.set(ei, MapPair {
                                 alive: false,
                                 key: ScriptValue.undefined(),
                                 val: ScriptValue.undefined(),
                             })
-                            mc.live_len -= 1
+                            self.maps.as_mut_slice()[eidx].live_len -= 1
                         }
                         ei += 1
                     }
-                    let _ = self.maps.set(obj.exotic_idx as i64, mc)
                 }
             }
             i += 1
         }
 
-        // 4. Sweep unmarked objects onto freelist and clear marks on survivors.
         let mut reclaimed = 0
         i = 0
-        while i < self.objects.len() {
-            let mut obj = self.objects.iter_get(i)
-            if obj.alive != 0 {
-                if obj.gc_mark != 0 {
-                    obj.gc_mark = 0
-                    let _ = self.objects.set(i, obj)
+        while i < obj_len {
+            if self.objects.as_slice()[i].alive != 0 {
+                if self.objects.as_slice()[i].gc_mark != 0 {
+                    self.objects.as_mut_slice()[i].gc_mark = 0
                 } else {
-                    obj.slots.clear()
-                    obj.accessors.clear()
-                    obj.elements.clear()
-                    obj.private_keys.clear()
-                    obj.private_vals.clear()
-                    obj.alive = 0
-                    let _ = self.objects.set(i, obj)
+                    self.objects.as_mut_slice()[i].slots.clear()
+                    self.objects.as_mut_slice()[i].accessors.clear()
+                    self.objects.as_mut_slice()[i].elements.clear()
+                    self.objects.as_mut_slice()[i].private_keys.clear()
+                    self.objects.as_mut_slice()[i].private_vals.clear()
+                    self.objects.as_mut_slice()[i].alive = 0
                     self.free_objects.push(i as u32)
                     reclaimed += 1
                 }
@@ -1014,291 +1094,192 @@ impl Realm {
 
     fn is_weak_key_marked(self, key: ScriptValue) -> bool {
         if key.is_symbol() {
-            // Non-registered symbols stay valid while referenced; registered symbols are immortal.
             return true
         }
         if key.is_object() {
-            if let Some(ko) = self.objects.get(key.obj_id() as i64) {
-                return ko.alive != 0 && ko.gc_mark != 0
+            let idx = key.obj_id() as i64
+            let objs = self.objects.as_slice()
+            if idx >= 0 && idx < objs.len() {
+                return objs[idx].alive != 0 && objs[idx].gc_mark != 0
             }
         }
         return false
     }
 
-    fn trace_object_children(self, work: Vec[u32], oid: u32) -> void {
-        let obj = self.objects.iter_get(oid as i64)
-        let proto = self.shapes.get_proto(obj.shape_id)
+    fn trace_object_children(mut self, mut work: Vec[u32], oid: u32) -> void {
+        let idx = oid as i64
+        let shape_id = self.objects.as_slice()[idx].shape_id
+        let proto = self.shapes.get_proto(shape_id)
         if proto >= 0 {
-            self.push_mark_val(work, ScriptValue.from_object(proto as u32))
+            self.push_mark_val(mut work, ScriptValue.from_object(proto as u32))
         }
+        let slen = self.objects.as_slice()[idx].slots.len()
         let mut i = 0
-        while i < obj.slots.len() {
-            self.push_mark_val(work, obj.slots.iter_get(i))
+        while i < slen {
+            let v = self.objects.as_slice()[idx].slots.iter_get(i)
+            self.push_mark_val(mut work, v)
             i += 1
         }
+        let alen = self.objects.as_slice()[idx].accessors.len()
         i = 0
-        while i < obj.accessors.len() {
-            let acc = obj.accessors.iter_get(i)
-            self.push_mark_val(work, acc.getter)
-            self.push_mark_val(work, acc.setter)
+        while i < alen {
+            let acc = self.objects.as_slice()[idx].accessors.iter_get(i)
+            self.push_mark_val(mut work, acc.getter)
+            self.push_mark_val(mut work, acc.setter)
             i += 1
         }
+        let elen = self.objects.as_slice()[idx].elements.len()
         i = 0
-        while i < obj.elements.len() {
-            self.push_mark_val(work, obj.elements.iter_get(i))
+        while i < elen {
+            let v = self.objects.as_slice()[idx].elements.iter_get(i)
+            self.push_mark_val(mut work, v)
             i += 1
         }
+        let plen = self.objects.as_slice()[idx].private_vals.len()
         i = 0
-        while i < obj.private_vals.len() {
-            self.push_mark_val(work, obj.private_vals.iter_get(i))
+        while i < plen {
+            let v = self.objects.as_slice()[idx].private_vals.iter_get(i)
+            self.push_mark_val(mut work, v)
             i += 1
         }
-        let eidx = obj.exotic_idx as i64
-        if obj.exotic_kind == EXOTIC_CLOSURE {
-            let cl = self.closures.iter_get(eidx)
-            if cl.has_bound_this { self.push_mark_val(work, cl.bound_this) }
-            if cl.home_obj >= 0 { self.push_mark_val(work, ScriptValue.from_object(cl.home_obj as u32)) }
-            if cl.super_ctor >= 0 { self.push_mark_val(work, ScriptValue.from_object(cl.super_ctor as u32)) }
+        let kind = self.objects.as_slice()[idx].exotic_kind
+        let eidx = self.objects.as_slice()[idx].exotic_idx as i64
+        if kind == EXOTIC_CLOSURE {
+            let has_bt = self.closures.as_slice()[eidx].has_bound_this
+            let bt = self.closures.as_slice()[eidx].bound_this
+            let home = self.closures.as_slice()[eidx].home_obj
+            let sup = self.closures.as_slice()[eidx].super_ctor
+            if has_bt { self.push_mark_val(mut work, bt) }
+            if home >= 0 { self.push_mark_val(mut work, ScriptValue.from_object(home as u32)) }
+            if sup >= 0 { self.push_mark_val(mut work, ScriptValue.from_object(sup as u32)) }
+            let ulen = self.closures.as_slice()[eidx].upvals.len()
             let mut ui = 0
-            while ui < cl.upvals.len() {
-                let uv = self.upvalues.iter_get(cl.upvals.iter_get(ui) as i64)
-                if !uv.is_open { self.push_mark_val(work, uv.closed) }
+            while ui < ulen {
+                let uid = self.closures.as_slice()[eidx].upvals.iter_get(ui) as i64
+                let uv = self.upvalues.iter_get(uid)
+                if !uv.is_open { self.push_mark_val(mut work, uv.closed) }
                 ui += 1
             }
+            let blen = self.closures.as_slice()[eidx].bound_args.len()
             ui = 0
-            while ui < cl.bound_args.len() {
-                self.push_mark_val(work, cl.bound_args.iter_get(ui))
+            while ui < blen {
+                let bv = self.closures.as_slice()[eidx].bound_args.iter_get(ui)
+                self.push_mark_val(mut work, bv)
                 ui += 1
             }
-        } else if obj.exotic_kind == EXOTIC_NATIVE_FN {
+        } else if kind == EXOTIC_NATIVE_FN {
             let nf = self.native_fns.iter_get(eidx)
-            if nf.has_bound_recv { self.push_mark_val(work, nf.bound_recv) }
-            self.push_mark_val(work, nf.aux_val)
-        } else if obj.exotic_kind == EXOTIC_PROMISE {
-            let pr = self.promises.iter_get(eidx)
-            self.push_mark_val(work, pr.result)
+            if nf.has_bound_recv { self.push_mark_val(mut work, nf.bound_recv) }
+            self.push_mark_val(mut work, nf.aux_val)
+        } else if kind == EXOTIC_PROMISE {
+            let pv = self.promises.as_slice()[eidx].result
+            self.push_mark_val(mut work, pv)
+            let rlen = self.promises.as_slice()[eidx].reactions.len()
             let mut ri = 0
-            while ri < pr.reactions.len() {
-                let rx = pr.reactions.iter_get(ri)
-                self.push_mark_val(work, rx.on_fulfilled)
-                self.push_mark_val(work, rx.on_rejected)
+            while ri < rlen {
+                let rx = self.promises.as_slice()[eidx].reactions.iter_get(ri)
+                self.push_mark_val(mut work, rx.on_fulfilled)
+                self.push_mark_val(mut work, rx.on_rejected)
                 if rx.child_promise >= 0 {
-                    self.push_mark_val(work, ScriptValue.from_object(rx.child_promise as u32))
+                    self.push_mark_val(mut work, ScriptValue.from_object(rx.child_promise as u32))
                 }
                 if rx.resume_susp_obj >= 0 {
-                    self.push_mark_val(work, ScriptValue.from_object(rx.resume_susp_obj as u32))
+                    self.push_mark_val(mut work, ScriptValue.from_object(rx.resume_susp_obj as u32))
                 }
                 ri += 1
             }
-        } else if obj.exotic_kind == EXOTIC_SUSPENDED {
-            let sp = self.suspended.iter_get(eidx)
-            self.push_mark_val(work, sp.this_val)
-            if sp.async_promise_obj >= 0 {
-                self.push_mark_val(work, ScriptValue.from_object(sp.async_promise_obj as u32))
+        } else if kind == EXOTIC_SUSPENDED {
+            let sp_this = self.suspended.as_slice()[eidx].this_val
+            let sp_prom = self.suspended.as_slice()[eidx].async_promise_obj
+            self.push_mark_val(mut work, sp_this)
+            if sp_prom >= 0 {
+                self.push_mark_val(mut work, ScriptValue.from_object(sp_prom as u32))
             }
+            let rlen = self.suspended.as_slice()[eidx].regs.len()
             let mut ri = 0
-            while ri < sp.regs.len() {
-                self.push_mark_val(work, sp.regs.iter_get(ri))
+            while ri < rlen {
+                let rv = self.suspended.as_slice()[eidx].regs.iter_get(ri)
+                self.push_mark_val(mut work, rv)
                 ri += 1
             }
+            let ulen = self.suspended.as_slice()[eidx].upvals.len()
             ri = 0
-            while ri < sp.upvals.len() {
-                let uv = self.upvalues.iter_get(sp.upvals.iter_get(ri) as i64)
-                if !uv.is_open { self.push_mark_val(work, uv.closed) }
+            while ri < ulen {
+                let uid = self.suspended.as_slice()[eidx].upvals.iter_get(ri) as i64
+                let uv = self.upvalues.iter_get(uid)
+                if !uv.is_open { self.push_mark_val(mut work, uv.closed) }
                 ri += 1
             }
-            if let Some(disposal) = sp.dispose_work {
-                if let Some(err) = disposal.error { self.push_mark_val(work, err.thrown) }
+            if let Some(disposal) = self.suspended.as_slice()[eidx].dispose_work {
+                if let Some(err) = disposal.error { self.push_mark_val(mut work, err.thrown) }
                 match disposal.after {
-                    DisposeAfter.Complete(completion) => { self.trace_completion(work, completion) },
-                    DisposeAfter.CloseIterator(completion) => { self.trace_completion(work, completion) },
+                    DisposeAfter.Complete(completion) => { self.trace_completion(mut work, completion) },
+                    DisposeAfter.CloseIterator(completion) => { self.trace_completion(mut work, completion) },
                     _ => {},
                 }
             }
-            self.trace_try_stack(work, sp.try_stack)
-            self.trace_dispose_stack(work, sp.dispose_stack)
-        } else if obj.exotic_kind == EXOTIC_MAP {
-            let mc = self.maps.iter_get(eidx)
-            if !mc.is_weak {
+            let tlen = self.suspended.as_slice()[eidx].try_stack.len()
+            let mut ti = 0
+            while ti < tlen {
+                if let Some(comp) = self.suspended.as_slice()[eidx].try_stack.as_slice()[ti].pending {
+                    self.trace_completion(mut work, comp)
+                }
+                ti += 1
+            }
+            let dlen = self.suspended.as_slice()[eidx].dispose_stack.len()
+            let mut di = 0
+            while di < dlen {
+                let dr = self.suspended.as_slice()[eidx].dispose_stack.as_slice()[di].resource
+                let dm = self.suspended.as_slice()[eidx].dispose_stack.as_slice()[di].method
+                self.push_mark_val(mut work, dr)
+                self.push_mark_val(mut work, dm)
+                di += 1
+            }
+        } else if kind == EXOTIC_MAP {
+            if !self.maps.as_slice()[eidx].is_weak {
+                let mlen = self.maps.as_slice()[eidx].entries.len()
                 let mut mi = 0
-                while mi < mc.entries.len() {
-                    let pair = mc.entries.iter_get(mi)
+                while mi < mlen {
+                    let pair = self.maps.as_slice()[eidx].entries.iter_get(mi)
                     if pair.alive {
-                        self.push_mark_val(work, pair.key)
-                        self.push_mark_val(work, pair.val)
+                        self.push_mark_val(mut work, pair.key)
+                        self.push_mark_val(mut work, pair.val)
                     }
                     mi += 1
                 }
             }
-        } else if obj.exotic_kind == EXOTIC_TYPED_ARRAY {
-            let tv = self.views.iter_get(eidx)
-            self.push_mark_val(work, ScriptValue.from_object(tv.buffer_obj))
-        } else if obj.exotic_kind == EXOTIC_ITERATOR {
-            let it = self.iterators.iter_get(eidx)
-            self.push_mark_val(work, it.target)
-            self.push_mark_val(work, it.fn_val)
-            self.push_mark_val(work, it.inner_iter)
+        } else if kind == EXOTIC_TYPED_ARRAY {
+            let bobj = self.views.iter_get(eidx).buffer_obj
+            self.push_mark_val(mut work, ScriptValue.from_object(bobj))
+        } else if kind == EXOTIC_ITERATOR {
+            let t = self.iterators.as_slice()[eidx].target
+            let fv = self.iterators.as_slice()[eidx].fn_val
+            let ii = self.iterators.as_slice()[eidx].inner_iter
+            self.push_mark_val(mut work, t)
+            self.push_mark_val(mut work, fv)
+            self.push_mark_val(mut work, ii)
+            let sl = self.iterators.as_slice()[eidx].sources.len()
             let mut si = 0
-            while si < it.sources.len() {
-                self.push_mark_val(work, it.sources.iter_get(si))
+            while si < sl {
+                let sv = self.iterators.as_slice()[eidx].sources.iter_get(si)
+                self.push_mark_val(mut work, sv)
                 si += 1
             }
-        } else if obj.exotic_kind == EXOTIC_ERROR {
-            let ec = self.errors.iter_get(eidx)
-            if ec.has_cause { self.push_mark_val(work, ec.cause) }
-            if ec.is_suppressed {
-                self.push_mark_val(work, ec.primary_err)
-                self.push_mark_val(work, ec.suppressed_err)
+        } else if kind == EXOTIC_ERROR {
+            let has_c = self.errors.as_slice()[eidx].has_cause
+            let cv = self.errors.as_slice()[eidx].cause
+            let is_s = self.errors.as_slice()[eidx].is_suppressed
+            let pe = self.errors.as_slice()[eidx].primary_err
+            let se = self.errors.as_slice()[eidx].suppressed_err
+            if has_c { self.push_mark_val(mut work, cv) }
+            if is_s {
+                self.push_mark_val(mut work, pe)
+                self.push_mark_val(mut work, se)
             }
-        } else if obj.exotic_kind == EXOTIC_PROXY {
+        } else if kind == EXOTIC_PROXY {
             let px = self.proxies.iter_get(eidx)
-            self.push_mark_val(work, px.target)
-            self.push_mark_val(work, px.handler)
+            self.push_mark_val(mut work, px.target)
+            self.push_mark_val(mut work, px.handler)
         }
-    }
-
-    pub fn destroy(self) -> void {
-        let atoms = self.atoms
-        let shapes = self.shapes
-        let counters = self.counters
-        let objects = self.objects
-        let free_objects = self.free_objects
-        let closures = self.closures
-        let native_fns = self.native_fns
-        let upvalues = self.upvalues
-        let promises = self.promises
-        let suspended = self.suspended
-        let maps = self.maps
-        let buffers = self.buffers
-        let views = self.views
-        let iterators = self.iterators
-        let errors = self.errors
-        let regexps = self.regexps
-        let proxies = self.proxies
-        let raw_jsons = self.raw_jsons
-        let globals = self.globals
-        let const_globals = self.const_globals
-        let modules = self.modules
-        let module_by_name = self.module_by_name
-        let module_sources = self.module_sources
-        let ics = self.ics
-        let microtasks = self.microtasks
-        let host_fns = self.host_fns
-        let externals = self.externals
-        let pinned_roots = self.pinned_roots
-        let active_frames = self.active_frames
-
-        atoms.destroy()
-        shapes.destroy()
-        counters.destroy()
-        let mut i = 0
-        while i < objects.len() {
-            let obj = objects.iter_get(i)
-            let slots = obj.slots
-            let accessors = obj.accessors
-            let elements = obj.elements
-            let private_keys = obj.private_keys
-            let private_vals = obj.private_vals
-            slots.destroy()
-            accessors.destroy()
-            elements.destroy()
-            private_keys.destroy()
-            private_vals.destroy()
-            i += 1
-        }
-        objects.destroy()
-        free_objects.destroy()
-        i = 0
-        while i < closures.len() {
-            let cl = closures.iter_get(i)
-            let upvals = cl.upvals
-            let bound_args = cl.bound_args
-            upvals.destroy()
-            bound_args.destroy()
-            i += 1
-        }
-        closures.destroy()
-        native_fns.destroy()
-        upvalues.destroy()
-        i = 0
-        while i < promises.len() {
-            let reactions = promises.iter_get(i).reactions
-            reactions.destroy()
-            i += 1
-        }
-        promises.destroy()
-        i = 0
-        while i < suspended.len() {
-            let sp = suspended.iter_get(i)
-            let regs = sp.regs
-            let upvals = sp.upvals
-            let try_stack = sp.try_stack
-            let dispose_stack = sp.dispose_stack
-            regs.destroy()
-            upvals.destroy()
-            try_stack.destroy()
-            dispose_stack.destroy()
-            i += 1
-        }
-        suspended.destroy()
-        i = 0
-        while i < maps.len() {
-            let entries = maps.iter_get(i).entries
-            entries.destroy()
-            i += 1
-        }
-        maps.destroy()
-        i = 0
-        while i < buffers.len() {
-            let bytes = buffers.iter_get(i).bytes
-            bytes.destroy()
-            i += 1
-        }
-        buffers.destroy()
-        views.destroy()
-        i = 0
-        while i < iterators.len() {
-            let sources = iterators.iter_get(i).sources
-            sources.destroy()
-            i += 1
-        }
-        iterators.destroy()
-        errors.destroy()
-        regexps.destroy()
-        proxies.destroy()
-        raw_jsons.destroy()
-        globals.destroy()
-        const_globals.destroy()
-        i = 0
-        while i < modules.len() {
-            let lm = modules.iter_get(i)
-            let remap = lm.atom_remap
-            let owns = lm.owns_module
-            let m = lm.module
-            remap.destroy()
-            let bindings = lm.bindings
-            let const_bindings = lm.const_bindings
-            let import_links = lm.import_links
-            let dependencies = lm.dependencies
-            let star_exports = lm.star_exports
-            bindings.destroy()
-            const_bindings.destroy()
-            import_links.destroy()
-            dependencies.destroy()
-            star_exports.destroy()
-            if owns {
-                m.destroy()
-            }
-            i += 1
-        }
-        modules.destroy()
-        module_by_name.destroy()
-        module_sources.destroy()
-        ics.destroy()
-        microtasks.destroy()
-        host_fns.destroy()
-        externals.destroy()
-        pinned_roots.destroy()
-        active_frames.destroy()
     }
 }

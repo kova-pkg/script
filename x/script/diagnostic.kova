@@ -5,9 +5,9 @@ package x.script
 import value
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
-import std.internal.rt.{keel_str_byte_at, keel_str_byte_len}
 import std.text.{starts_with}
 
+@derive(PartialEq, Eq)
 pub enum ScriptErrKind {
     SyntaxError,
     TypeError,
@@ -19,6 +19,7 @@ pub enum ScriptErrKind {
     HostError,
 }
 
+@derive(PartialEq, Eq)
 pub enum ScriptErrPhase {
     Parse,
     Resolution,
@@ -36,7 +37,7 @@ pub struct LineMap {
 
 impl LineMap {
     pub fn build(source: String) -> LineMap {
-        let starts = Vec[i64].with_capacity(32)
+        let mut starts = Vec[i64].with_capacity(32)
         starts.push(0)
         let n = unsafe { keel_str_byte_len(source) }
         let mut i = 0
@@ -78,7 +79,6 @@ impl LineMap {
     }
 
     pub fn destroy(self) -> void {
-        self.line_starts.destroy()
     }
 }
 
@@ -94,6 +94,18 @@ pub struct ScriptError {
 }
 
 impl ScriptError {
+    pub fn clone(self) -> ScriptError {
+        return ScriptError {
+            kind: self.kind,
+            name: "" + self.name,
+            message: "" + self.message,
+            file: "" + self.file,
+            line: self.line,
+            col: self.col,
+            stack: "" + self.stack,
+            thrown: self.thrown,
+        }
+    }
     pub fn syntax(file: String, line: i64, col: i64, message: String) -> ScriptError {
         return ScriptError {
             kind: ScriptErrKind.SyntaxError,

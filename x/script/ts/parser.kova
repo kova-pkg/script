@@ -16,6 +16,12 @@ import x.script.{
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 
+fn discard_nodes_after[T](mut nodes: Vec[T], len: i64) -> void {
+    while nodes.len() > len {
+        let _ = nodes.pop()
+    }
+}
+
 pub struct TsParser {
     pub cur: TokenCursor,
     pub ast: AstArena,
@@ -24,42 +30,42 @@ pub struct TsParser {
 }
 
 impl TsParser {
-    pub fn create(cur: TokenCursor, ast: AstArena) -> TsParser {
-        let fd = Vec[i64].with_capacity(1)
+    pub fn create(move cur: TokenCursor, move ast: AstArena) -> TsParser {
+        let mut fd = Vec[i64].with_capacity(1)
         fd.push(0)
-        let typed_arrows = Vec[i64].with_capacity(1)
+        let mut typed_arrows = Vec[i64].with_capacity(1)
         typed_arrows.push(0)
-        return TsParser { cur: cur, ast: ast, func_depth: fd, typed_arrow_count: typed_arrows }
+        return TsParser { cur: move cur, ast: move ast, func_depth: fd, typed_arrow_count: typed_arrows }
     }
 
-    fn in_top_level(self) -> bool {
+    fn in_top_level(mut self) -> bool {
         return self.func_depth.iter_get(0) == 0
     }
 
-    fn enter_func(self) -> void {
+    fn enter_func(mut self) -> void {
         let _ = self.func_depth.set(0, self.func_depth.iter_get(0) + 1)
     }
 
-    fn leave_func(self) -> void {
+    fn leave_func(mut self) -> void {
         let _ = self.func_depth.set(0, self.func_depth.iter_get(0) - 1)
     }
 
-    pub fn parse_program(self) -> Result[void, ScriptError] {
+    pub fn parse_program(mut self) -> Result[void, ScriptError] {
         while !self.cur.at_kind(TK_EOF) {
             if self.cur.eat_kind(TK_SEMI) {
                 continue
             }
-            if let Some(stmt_id) = try self.parse_module_item() {
+            if let Some(stmt_id) = self.parse_module_item()? {
                 self.ast.root_stmts.push(stmt_id)
             }
         }
         return Ok(void)
     }
 
-    fn parse_module_item(self) -> Result[Option[i32], ScriptError] {
+    fn parse_module_item(mut self) -> Result[Option[i32], ScriptError] {
         if self.cur.at_ident("import") && self.cur.peek_at(1).kind != TK_LPAREN && self.cur.peek_at(1).kind != TK_DOT {
             let _ = self.ast.is_module.set(0, 1)
-            try self.parse_import_decl()
+            self.parse_import_decl()?
             return Ok(None)
         }
         if self.cur.at_ident("export") {
@@ -69,7 +75,7 @@ impl TsParser {
         return self.parse_stmt()
     }
 
-    fn parse_import_decl(self) -> Result[void, ScriptError] {
+    fn parse_import_decl(mut self) -> Result[void, ScriptError] {
         let _ = self.cur.advance() // `import`
         // `import type ...` — erase completely without loading target module!
         if self.cur.at_ident("type") && (self.cur.peek_at(1).kind == TK_LBRACE || self.cur.peek_at(1).kind == TK_STAR || self.cur.peek_at(1).kind == TK_IDENT) {
@@ -81,15 +87,15 @@ impl TsParser {
                     let _ = self.cur.eat_kind(TK_COMMA)
                 }
                 if self.cur.at_kind(TK_LBRACE) {
-                    try self.cur.skip_balanced_delim(TK_LBRACE, TK_RBRACE)
+                    self.cur.skip_balanced_delim(TK_LBRACE, TK_RBRACE)?
                 } else if self.cur.eat_kind(TK_STAR) {
-                    let _ = try self.expect_contextual("as")
-                    let _ = try self.cur.expect_kind(TK_IDENT, "namespace type binding")
+                    let _ = self.expect_contextual("as")?
+                    let _ = self.cur.expect_kind(TK_IDENT, "namespace type binding")?
                 }
-                let _ = try self.expect_contextual("from")
-                let _ = try self.cur.expect_kind(TK_STRING, "module specifier")
-                let _ = try self.parse_optional_import_attributes()
-                try self.cur.expect_semi()
+                let _ = self.expect_contextual("from")?
+                let _ = self.cur.expect_kind(TK_STRING, "module specifier")?
+                let _ = self.parse_optional_import_attributes()?
+                self.cur.expect_semi()?
                 return Ok(void)
             }
             self.cur.restore(cp)
@@ -98,14 +104,13 @@ impl TsParser {
         // Side-effect import `import "./poly.ts";`
         if self.cur.at_kind(TK_STRING) {
             let spec = self.cur.advance().text
-            let is_json = try self.parse_optional_import_attributes()
-            try self.cur.expect_semi()
+            let is_json = self.parse_optional_import_attributes()?
+            self.cur.expect_semi()?
             self.record_side_effect_import(spec, is_json)
             return Ok(void)
         }
 
-        let pending = Vec[ImportSpecAst].new()
-        defer pending.destroy()
+        let mut pending = Vec[ImportSpecAst].new()
         if self.cur.peek().kind == TK_IDENT {
             let def_local = self.cur.advance().text
             pending.push(ImportSpecAst {
@@ -116,8 +121,8 @@ impl TsParser {
 
         let mut has_named_imports = false
         if self.cur.eat_kind(TK_STAR) {
-            let _ = try self.expect_contextual("as")
-            let ns_local = (try self.cur.expect_kind(TK_IDENT, "namespace binding")).text
+            let _ = self.expect_contextual("as")?
+            let ns_local = (self.cur.expect_kind(TK_IDENT, "namespace binding")?).text
             pending.push(ImportSpecAst {
                 module_spec: "", imported_name: "*", local_name: ns_local, is_json: false, is_namespace: true,
             })
@@ -133,7 +138,7 @@ impl TsParser {
                 let imp_name = imp_tok.text
                 let mut loc_name = imp_name
                 if self.cur.eat_ident("as") {
-                    loc_name = (try self.cur.expect_kind(TK_IDENT, "local import alias")).text
+                    loc_name = (self.cur.expect_kind(TK_IDENT, "local import alias")?).text
                 }
                 if !is_type_only {
                     pending.push(ImportSpecAst {
@@ -142,13 +147,13 @@ impl TsParser {
                 }
                 if !self.cur.eat_kind(TK_COMMA) { break }
             }
-            let _ = try self.cur.expect_kind(TK_RBRACE, "'}' after import specifiers")
+            let _ = self.cur.expect_kind(TK_RBRACE, "'}' after import specifiers")?
         }
 
-        let _ = try self.expect_contextual("from")
-        let spec_str = (try self.cur.expect_kind(TK_STRING, "module specifier string")).text
-        let is_json = try self.parse_optional_import_attributes()
-        try self.cur.expect_semi()
+        let _ = self.expect_contextual("from")?
+        let spec_str = (self.cur.expect_kind(TK_STRING, "module specifier string")?).text
+        let is_json = self.parse_optional_import_attributes()?
+        self.cur.expect_semi()?
 
         if pending.len() == 0 {
             if !has_named_imports { return Err(self.cur.err_here("Expected import clause")) }
@@ -156,22 +161,26 @@ impl TsParser {
         }
         let mut i = 0
         while i < pending.len() {
-            let mut item = pending.iter_get(i)
-            item.module_spec = spec_str
-            item.is_json = is_json
-            self.ast.imports.push(item)
+            let pslice = pending.as_slice()
+            self.ast.imports.push(ImportSpecAst {
+                module_spec: "" + spec_str,
+                imported_name: "" + pslice[i].imported_name,
+                local_name: "" + pslice[i].local_name,
+                is_namespace: pslice[i].is_namespace,
+                is_json: is_json,
+            })
             i += 1
         }
         return Ok(void)
     }
 
-    fn record_side_effect_import(self, module_spec: String, is_json: bool) -> void {
+    fn record_side_effect_import(mut self, module_spec: String, is_json: bool) -> void {
         self.ast.imports.push(ImportSpecAst {
             module_spec: module_spec, imported_name: "", local_name: "", is_json: is_json, is_namespace: true,
         })
     }
 
-    fn is_type_only_specifier(self) -> bool {
+    fn is_type_only_specifier(mut self) -> bool {
         if !self.cur.at_ident("type") { return false }
         let next = self.cur.peek_at(1)
         if next.kind == TK_IDENT && next.text == "as" {
@@ -186,62 +195,62 @@ impl TsParser {
     }
 
     // ES2025 Import Attributes: `with { type: "json" }`
-    fn parse_optional_import_attributes(self) -> Result[bool, ScriptError] {
+    fn parse_optional_import_attributes(mut self) -> Result[bool, ScriptError] {
         if !self.cur.eat_ident("with") {
             return Ok(false)
         }
-        let _ = try self.cur.expect_kind(TK_LBRACE, "'{' after import 'with'")
+        let _ = self.cur.expect_kind(TK_LBRACE, "'{' after import 'with'")?
         let mut is_json = false
         while !self.cur.at_kind(TK_RBRACE) && !self.cur.at_kind(TK_EOF) {
             let k = self.cur.advance().text
-            let _ = try self.cur.expect_kind(TK_COLON, "':' in import attribute")
-            let v = (try self.cur.expect_kind(TK_STRING, "attribute string value")).text
+            let _ = self.cur.expect_kind(TK_COLON, "':' in import attribute")?
+            let v = (self.cur.expect_kind(TK_STRING, "attribute string value")?).text
             if k == "type" && v == "json" {
                 is_json = true
             }
             if !self.cur.eat_kind(TK_COMMA) { break }
         }
-        let _ = try self.cur.expect_kind(TK_RBRACE, "'}' after import attributes")
+        let _ = self.cur.expect_kind(TK_RBRACE, "'}' after import attributes")?
         return Ok(is_json)
     }
 
-    fn parse_export_decl(self) -> Result[Option[i32], ScriptError] {
+    fn parse_export_decl(mut self) -> Result[Option[i32], ScriptError] {
         let off = self.cur.peek().offset
         let _ = self.cur.advance() // `export`
 
         // `export type ...` or `export interface ...` or `export declare ...` -> pure erasure
         if self.cur.at_ident("type") && self.cur.peek_at(1).kind == TK_LBRACE {
             let _ = self.cur.advance()
-            try self.cur.skip_balanced_delim(TK_LBRACE, TK_RBRACE)
+            self.cur.skip_balanced_delim(TK_LBRACE, TK_RBRACE)?
             if self.cur.eat_ident("from") {
-                let _ = try self.cur.expect_kind(TK_STRING, "module specifier")
-                let _ = try self.parse_optional_import_attributes()
+                let _ = self.cur.expect_kind(TK_STRING, "module specifier")?
+                let _ = self.parse_optional_import_attributes()?
             }
-            try self.cur.expect_semi()
+            self.cur.expect_semi()?
             return Ok(None)
         }
         if self.cur.at_ident("type") && self.cur.peek_at(1).kind == TK_STAR {
             let _ = self.cur.advance()
             let _ = self.cur.advance()
             if self.cur.eat_ident("as") {
-                let _ = try self.cur.expect_kind(TK_IDENT, "namespace type export")
+                let _ = self.cur.expect_kind(TK_IDENT, "namespace type export")?
             }
-            let _ = try self.expect_contextual("from")
-            let _ = try self.cur.expect_kind(TK_STRING, "module specifier")
-            let _ = try self.parse_optional_import_attributes()
-            try self.cur.expect_semi()
+            let _ = self.expect_contextual("from")?
+            let _ = self.cur.expect_kind(TK_STRING, "module specifier")?
+            let _ = self.parse_optional_import_attributes()?
+            self.cur.expect_semi()?
             return Ok(None)
         }
         if self.cur.at_ident("type") && self.cur.peek_at(1).kind == TK_IDENT {
-            try self.cur.skip_type_alias_decl()
+            self.cur.skip_type_alias_decl()?
             return Ok(None)
         }
         if self.cur.at_ident("interface") && self.cur.peek_at(1).kind == TK_IDENT {
-            try self.cur.skip_interface_decl()
+            self.cur.skip_interface_decl()?
             return Ok(None)
         }
         if self.cur.at_ident("declare") {
-            try self.cur.skip_declare_stmt()
+            self.cur.skip_declare_stmt()?
             return Ok(None)
         }
 
@@ -252,9 +261,10 @@ impl TsParser {
                 if self.cur.peek_at(name_pos).kind == TK_STAR { name_pos += 1 }
                 if self.cur.peek_at(name_pos).kind == TK_IDENT {
                     if is_async { let _ = self.cur.advance() }
-                    return Ok(self.mark_default_export(try self.parse_func_stmt(is_async)))
+                    let fstmt = self.parse_func_stmt(is_async)?
+                    return Ok(self.mark_default_export(fstmt))
                 }
-                let expr_id = try self.parse_func_expr_or_decl(false)
+                let expr_id = self.parse_func_expr_or_decl(false)?
                 let mut st = StmtNode.create(ST_EXPORT_DEFAULT, off)
                 st.a = expr_id
                 return Ok(Some(self.ast.add_stmt(st)))
@@ -265,15 +275,16 @@ impl TsParser {
             if self.cur.at_ident("class") {
                 let name = self.cur.peek_at(1)
                 if name.kind == TK_IDENT && name.text != "extends" && name.text != "implements" {
-                    return Ok(self.mark_default_export(try self.parse_class_stmt()))
+                    let cstmt = self.parse_class_stmt()?
+                    return Ok(self.mark_default_export(cstmt))
                 }
-                let expr_id = try self.parse_class_expr_or_decl(false)
+                let expr_id = self.parse_class_expr_or_decl(false)?
                 let mut st = StmtNode.create(ST_EXPORT_DEFAULT, off)
                 st.a = expr_id
                 return Ok(Some(self.ast.add_stmt(st)))
             }
-            let expr_id = try self.parse_assign_expr(true)
-            try self.cur.expect_semi()
+            let expr_id = self.parse_assign_expr(true)?
+            self.cur.expect_semi()?
             let mut st = StmtNode.create(ST_EXPORT_DEFAULT, off)
             st.a = expr_id
             return Ok(Some(self.ast.add_stmt(st)))
@@ -281,10 +292,10 @@ impl TsParser {
 
         if self.cur.eat_kind(TK_STAR) {
             if !self.cur.eat_ident("as") {
-                let _ = try self.expect_contextual("from")
-                let module_spec = (try self.cur.expect_kind(TK_STRING, "module specifier")).text
-                let is_json = try self.parse_optional_import_attributes()
-                try self.cur.expect_semi()
+                let _ = self.expect_contextual("from")?
+                let module_spec = (self.cur.expect_kind(TK_STRING, "module specifier")?).text
+                let is_json = self.parse_optional_import_attributes()?
+                self.cur.expect_semi()?
                 self.ast.imports.push(ImportSpecAst {
                     module_spec: module_spec, imported_name: "*", local_name: "", is_json: is_json, is_namespace: true,
                 })
@@ -295,10 +306,10 @@ impl TsParser {
                 return Err(self.cur.err_here("Expected namespace export name"))
             }
             let _ = self.cur.advance()
-            let _ = try self.expect_contextual("from")
-            let module_spec = (try self.cur.expect_kind(TK_STRING, "module specifier")).text
-            let is_json = try self.parse_optional_import_attributes()
-            try self.cur.expect_semi()
+            let _ = self.expect_contextual("from")?
+            let module_spec = (self.cur.expect_kind(TK_STRING, "module specifier")?).text
+            let is_json = self.parse_optional_import_attributes()?
+            self.cur.expect_semi()?
             let local = self.reexport_binding(off, 0)
             self.ast.imports.push(ImportSpecAst {
                 module_spec: module_spec, imported_name: "*", local_name: local, is_json: is_json, is_namespace: true,
@@ -309,7 +320,7 @@ impl TsParser {
         }
 
         if self.cur.eat_kind(TK_LBRACE) {
-            let specs = Vec[ExportSpec].new()
+            let mut specs = Vec[ExportSpec].new()
             while !self.cur.at_kind(TK_RBRACE) && !self.cur.at_kind(TK_EOF) {
                 let mut is_type = false
                 if self.is_type_only_specifier() {
@@ -326,55 +337,52 @@ impl TsParser {
                 }
                 if !self.cur.eat_kind(TK_COMMA) { break }
             }
-            let _ = try self.cur.expect_kind(TK_RBRACE, "'}' after export list")
+            let _ = self.cur.expect_kind(TK_RBRACE, "'}' after export list")?
             if self.cur.eat_ident("from") {
-                let module_spec = (try self.cur.expect_kind(TK_STRING, "module specifier")).text
-                let is_json = try self.parse_optional_import_attributes()
+                let module_spec = (self.cur.expect_kind(TK_STRING, "module specifier")?).text
+                let is_json = self.parse_optional_import_attributes()?
                 if specs.len() == 0 {
                     self.record_side_effect_import(module_spec, is_json)
                 }
                 let mut si = 0
                 while si < specs.len() {
-                    let sp = specs.iter_get(si)
+                    let local_name = "" + specs.as_slice()[si].local_name
+                    let exp_name = "" + specs.as_slice()[si].exported_name
                     let local = self.reexport_binding(off, si)
                     self.ast.imports.push(ImportSpecAst {
-                        module_spec: module_spec, imported_name: sp.local_name, local_name: local,
+                        module_spec: "" + module_spec, imported_name: local_name, local_name: "" + local,
                         is_json: is_json, is_namespace: false,
                     })
-                    let _ = specs.set(si, ExportSpec { local_name: local, exported_name: sp.exported_name })
+                    let _ = specs.set(si, ExportSpec { local_name: local, exported_name: exp_name })
                     si += 1
                 }
             }
-            try self.cur.expect_semi()
+            self.cur.expect_semi()?
             let mut st = StmtNode.create(ST_EXPORT_NAMED, off)
             st.exports = specs
             return Ok(Some(self.ast.add_stmt(st)))
         }
 
-        if let Some(decl_id) = try self.parse_stmt() {
-            let mut st = self.ast.stmts.iter_get(decl_id as i64)
-            st.is_exported = true
-            let _ = self.ast.stmts.set(decl_id as i64, st)
+        if let Some(decl_id) = self.parse_stmt()? {
+            self.ast.stmts.as_mut_slice()[decl_id as i64].is_exported = true
             return Ok(Some(decl_id))
         }
         return Ok(None)
     }
 
-    fn mark_default_export(self, stmt_id: Option[i32]) -> Option[i32] {
+    fn mark_default_export(mut self, stmt_id: Option[i32]) -> Option[i32] {
         if let Some(id) = stmt_id {
-            let mut st = self.ast.stmts.iter_get(id as i64)
-            st.is_exported = true
-            st.is_default_export = true
-            let _ = self.ast.stmts.set(id as i64, st)
+            self.ast.stmts.as_mut_slice()[id as i64].is_exported = true
+            self.ast.stmts.as_mut_slice()[id as i64].is_default_export = true
         }
         return stmt_id
     }
 
-    fn reexport_binding(self, offset: i32, index: i64) -> String {
+    fn reexport_binding(mut self, offset: i32, index: i64) -> String {
         return "#reexport_" + self.cur.file + ":" + fmt_i64(offset as i64) + ":" + fmt_i64(index)
     }
 
-    fn expect_contextual(self, word: String) -> Result[Token, ScriptError] {
+    fn expect_contextual(mut self, word: String) -> Result[Token, ScriptError] {
         let t = self.cur.peek()
         if t.kind == TK_IDENT && t.text == word {
             return Ok(self.cur.advance())
@@ -382,29 +390,29 @@ impl TsParser {
         return Err(self.cur.err_here("Expected '" + word + "'"))
     }
 
-    fn parse_stmt(self) -> Result[Option[i32], ScriptError] {
+    fn parse_stmt(mut self) -> Result[Option[i32], ScriptError] {
         let t = self.cur.peek()
         if t.kind == TK_SEMI {
             let _ = self.cur.advance()
             return Ok(Some(self.ast.simple_stmt(ST_EMPTY, t.offset)))
         }
         if t.kind == TK_LBRACE {
-            let blk = try self.parse_block_stmt()
+            let blk = self.parse_block_stmt()?
             return Ok(Some(blk))
         }
 
         // Pure TypeScript erased statements (`interface`, `type`, `declare`)
         if t.kind == TK_IDENT {
             if t.text == "interface" && self.cur.peek_at(1).kind == TK_IDENT && !self.cur.peek_at(1).newline_before {
-                try self.cur.skip_interface_decl()
+                self.cur.skip_interface_decl()?
                 return Ok(None)
             }
             if t.text == "type" && self.cur.peek_at(1).kind == TK_IDENT && !self.cur.peek_at(1).newline_before {
-                try self.cur.skip_type_alias_decl()
+                self.cur.skip_type_alias_decl()?
                 return Ok(None)
             }
             if self.cur.at_declare_stmt() {
-                try self.cur.skip_declare_stmt()
+                self.cur.skip_declare_stmt()?
                 return Ok(None)
             }
             if t.text == "abstract" && self.cur.peek_at(1).text == "class" && !self.cur.peek_at(1).newline_before {
@@ -413,11 +421,11 @@ impl TsParser {
             }
             if t.text == "const" || t.text == "let" || t.text == "var" {
                 // Note: `const enum` check is intentionally omitted under pure Deno-style erasable syntax unless needed
-                let vd = try self.parse_var_stmt(if t.text == "const" { VAR_CONST } else if t.text == "let" { VAR_LET } else { VAR_VAR }, true)
+                let vd = self.parse_var_stmt(if t.text == "const" { VAR_CONST } else if t.text == "let" { VAR_LET } else { VAR_VAR }, true)?
                 return Ok(Some(vd))
             }
             if t.text == "using" && self.cur.peek_at(1).kind == TK_IDENT && !self.cur.peek_at(1).newline_before {
-                let vd = try self.parse_var_stmt(VAR_USING, true)
+                let vd = self.parse_var_stmt(VAR_USING, true)?
                 return Ok(Some(vd))
             }
             if t.text == "await" && self.cur.peek_at(1).text == "using" && self.cur.peek_at(2).kind == TK_IDENT && !self.cur.peek_at(1).newline_before {
@@ -425,7 +433,7 @@ impl TsParser {
                 if self.in_top_level() {
                     let _ = self.ast.has_top_level_await.set(0, 1)
                 }
-                let vd = try self.parse_var_stmt(VAR_AWAIT_USING, true)
+                let vd = self.parse_var_stmt(VAR_AWAIT_USING, true)?
                 return Ok(Some(vd))
             }
             if t.text == "function" {
@@ -439,31 +447,31 @@ impl TsParser {
                 return self.parse_class_stmt()
             }
             if t.text == "if" {
-                let s = try self.parse_if_stmt()
+                let s = self.parse_if_stmt()?
                 return Ok(Some(s))
             }
             if t.text == "while" {
-                let s = try self.parse_while_stmt()
+                let s = self.parse_while_stmt()?
                 return Ok(Some(s))
             }
             if t.text == "do" {
-                let s = try self.parse_do_while_stmt()
+                let s = self.parse_do_while_stmt()?
                 return Ok(Some(s))
             }
             if t.text == "for" {
-                let s = try self.parse_for_stmt()
+                let s = self.parse_for_stmt()?
                 return Ok(Some(s))
             }
             if t.text == "switch" {
-                let s = try self.parse_switch_stmt()
+                let s = self.parse_switch_stmt()?
                 return Ok(Some(s))
             }
             if t.text == "return" {
-                let s = try self.parse_return_stmt()
+                let s = self.parse_return_stmt()?
                 return Ok(Some(s))
             }
             if t.text == "throw" {
-                let s = try self.parse_throw_stmt()
+                let s = self.parse_throw_stmt()?
                 return Ok(Some(s))
             }
             if t.text == "break" || t.text == "continue" {
@@ -473,65 +481,63 @@ impl TsParser {
                 if !self.cur.peek().newline_before && self.cur.peek().kind == TK_IDENT {
                     lbl = self.cur.advance().text
                 }
-                try self.cur.expect_semi()
+                self.cur.expect_semi()?
                 let mut st = StmtNode.create(if is_brk { ST_BREAK } else { ST_CONTINUE }, t.offset)
                 st.label = lbl
                 return Ok(Some(self.ast.add_stmt(st)))
             }
             if t.text == "try" {
-                let s = try self.parse_try_stmt()
+                let s = self.parse_try_stmt()?
                 return Ok(Some(s))
             }
             // Labeled statement `label: stmt`
             if self.cur.peek_at(1).kind == TK_COLON {
                 let lbl = self.cur.advance().text
                 let _ = self.cur.advance()
-                if let Some(inner_id) = try self.parse_stmt() {
-                    let mut inner = self.ast.stmts.iter_get(inner_id as i64)
-                    inner.label = lbl
-                    let _ = self.ast.stmts.set(inner_id as i64, inner)
+                if let Some(inner_id) = self.parse_stmt()? {
+                    self.ast.stmts.as_mut_slice()[inner_id as i64].label = "" + lbl
                     return Ok(Some(inner_id))
                 }
                 return Ok(None)
             }
         }
 
-        let expr_id = try self.parse_expr(true)
-        try self.cur.expect_semi()
+        let expr_id = self.parse_expr(true)?
+        self.cur.expect_semi()?
         let mut st = StmtNode.create(ST_EXPR, t.offset)
         st.a = expr_id
         return Ok(Some(self.ast.add_stmt(st)))
     }
 
-    fn parse_block_stmt(self) -> Result[i32, ScriptError] {
-        let open = try self.cur.expect_kind(TK_LBRACE, "'{'")
-        let list = Vec[i32].new()
+    fn parse_block_stmt(mut self) -> Result[i32, ScriptError] {
+        let open = self.cur.expect_kind(TK_LBRACE, "'{'")?
+        let mut list = Vec[i32].new()
         while !self.cur.at_kind(TK_RBRACE) && !self.cur.at_kind(TK_EOF) {
-            if let Some(sid) = try self.parse_stmt() {
+            if let Some(sid) = self.parse_stmt()? {
                 list.push(sid)
             }
         }
-        let _ = try self.cur.expect_kind(TK_RBRACE, "'}'")
+        let _ = self.cur.expect_kind(TK_RBRACE, "'}'")?
         let mut st = StmtNode.create(ST_BLOCK, open.offset)
         st.stmts = list
         return Ok(self.ast.add_stmt(st))
     }
 
-    fn parse_var_stmt(self, vkind: u8, consume_semi: bool) -> Result[i32, ScriptError] {
+    fn parse_var_stmt(mut self, vkind: u8, consume_semi: bool) -> Result[i32, ScriptError] {
         let kw = self.cur.advance()
-        let decls = Vec[VarDeclarator].new()
+        let mut decls = Vec[VarDeclarator].new()
         while true {
-            let pat = try self.parse_binding_pattern()
+            let pat = self.parse_binding_pattern()?
             // Optional TS definite assignment `!` and `: Type`
             if !self.cur.peek().newline_before && self.cur.at_kind(TK_BANG) {
                 let _ = self.cur.advance()
             }
             if self.cur.eat_kind(TK_COLON) {
-                try self.cur.skip_type_expr(true)
+                self.cur.skip_type_expr(true)?
             }
             let mut init: i32 = -1
             if self.cur.eat_kind(TK_ASSIGN) {
-                init = try self.parse_assign_expr(consume_semi)
+                init = self.parse_assign_expr(consume_semi)?
             } else if vkind == VAR_USING || vkind == VAR_AWAIT_USING {
                 return Err(self.cur.err_here("using declaration requires an initializer"))
             }
@@ -541,7 +547,7 @@ impl TsParser {
             }
         }
         if consume_semi {
-            try self.cur.expect_semi()
+            self.cur.expect_semi()?
         }
         let mut st = StmtNode.create(ST_VAR, kw.offset)
         st.var_kind = vkind
@@ -549,26 +555,25 @@ impl TsParser {
         return Ok(self.ast.add_stmt(st))
     }
 
-    fn parse_func_stmt(self, is_async: bool) -> Result[Option[i32], ScriptError] {
+    fn parse_func_stmt(mut self, is_async: bool) -> Result[Option[i32], ScriptError] {
         let off = self.cur.peek().offset
         let _ = self.cur.advance() // `function`
         let is_gen = self.cur.eat_kind(TK_STAR)
         let name = if self.cur.peek().kind == TK_IDENT { self.cur.advance().text } else { "" }
         if self.cur.at_kind(TK_LT) {
-            try self.cur.skip_angle_group()
+            self.cur.skip_angle_group()?
         }
-        let params = try self.parse_param_list()
+        let params = self.parse_param_list()?
         if self.cur.eat_kind(TK_COLON) {
-            try self.cur.skip_type_expr(true)
+            self.cur.skip_type_expr(true)?
         }
         // Overload signature without `{` body -> erase!
         if !self.cur.at_kind(TK_LBRACE) {
-            params.destroy()
-            try self.cur.expect_semi()
+            self.cur.expect_semi()?
             return Ok(None)
         }
         self.enter_func()
-        let body = try self.parse_block_stmt()
+        let body = self.parse_block_stmt()?
         self.leave_func()
         let fid = self.ast.add_func(FuncDeclData {
             name: name, is_arrow: false, is_async: is_async, is_generator: is_gen,
@@ -580,24 +585,24 @@ impl TsParser {
         return Ok(Some(self.ast.add_stmt(st)))
     }
 
-    fn parse_func_expr_or_decl(self, is_async_already: bool) -> Result[i32, ScriptError] {
+    fn parse_func_expr_or_decl(mut self, is_async_already: bool) -> Result[i32, ScriptError] {
         let off = self.cur.peek().offset
         let mut is_async = is_async_already
         if !is_async && self.cur.eat_ident("async") {
             is_async = true
         }
-        let _ = try self.expect_contextual("function")
+        let _ = self.expect_contextual("function")?
         let is_gen = self.cur.eat_kind(TK_STAR)
         let name = if self.cur.peek().kind == TK_IDENT { self.cur.advance().text } else { "" }
         if self.cur.at_kind(TK_LT) {
-            try self.cur.skip_angle_group()
+            self.cur.skip_angle_group()?
         }
-        let params = try self.parse_param_list()
+        let params = self.parse_param_list()?
         if self.cur.eat_kind(TK_COLON) {
-            try self.cur.skip_type_expr(true)
+            self.cur.skip_type_expr(true)?
         }
         self.enter_func()
-        let body = try self.parse_block_stmt()
+        let body = self.parse_block_stmt()?
         self.leave_func()
         let fid = self.ast.add_func(FuncDeclData {
             name: name, is_arrow: false, is_async: is_async, is_generator: is_gen,
@@ -608,9 +613,9 @@ impl TsParser {
         return Ok(self.ast.add_expr(ex))
     }
 
-    fn parse_param_list(self) -> Result[Vec[FuncParam], ScriptError] {
-        let _ = try self.cur.expect_kind(TK_LPAREN, "'('")
-        let params = Vec[FuncParam].new()
+    fn parse_param_list(mut self) -> Result[Vec[FuncParam], ScriptError] {
+        let _ = self.cur.expect_kind(TK_LPAREN, "'('")?
+        let mut params = Vec[FuncParam].new()
         let mut idx = 0
         while !self.cur.at_kind(TK_RPAREN) && !self.cur.at_kind(TK_EOF) {
             // Strip optional TS parameter modifiers (`public`, `private`, `protected`, `readonly`, `override`)
@@ -621,20 +626,20 @@ impl TsParser {
             if idx == 0 && self.cur.at_ident("this") && self.cur.peek_at(1).kind == TK_COLON {
                 let _ = self.cur.advance()
                 let _ = self.cur.advance()
-                try self.cur.skip_type_expr(true)
+                self.cur.skip_type_expr(true)?
                 let _ = self.cur.eat_kind(TK_COMMA)
                 idx += 1
                 continue
             }
             let is_rest = self.cur.eat_kind(TK_ELLIPSIS)
-            let pat = try self.parse_binding_pattern()
+            let pat = self.parse_binding_pattern()?
             let _ = self.cur.eat_kind(TK_QUESTION) // optional parameter `x?: T`
             if self.cur.eat_kind(TK_COLON) {
-                try self.cur.skip_type_expr(true)
+                self.cur.skip_type_expr(true)?
             }
             let mut def_ex: i32 = -1
             if self.cur.eat_kind(TK_ASSIGN) {
-                def_ex = try self.parse_assign_expr(true)
+                def_ex = self.parse_assign_expr(true)?
             }
             params.push(FuncParam { pat: pat, default_expr: def_ex, is_rest: is_rest })
             idx += 1
@@ -642,67 +647,67 @@ impl TsParser {
                 break
             }
         }
-        let _ = try self.cur.expect_kind(TK_RPAREN, "')'")
+        let _ = self.cur.expect_kind(TK_RPAREN, "')'")?
         return Ok(params)
     }
 
-    fn modifier_has_member_name(self) -> bool {
+    fn modifier_has_member_name(mut self) -> bool {
         let next = self.cur.peek_at(1)
         return !next.newline_before && (next.kind == TK_IDENT || next.kind == TK_PRIVATE_IDENT ||
             next.kind == TK_STRING || next.kind == TK_NUMBER || next.kind == TK_LBRACKET || next.kind == TK_STAR)
     }
 
-    fn is_ts_member_modifier(self) -> bool {
+    fn is_ts_member_modifier(mut self) -> bool {
         if self.cur.peek().kind != TK_IDENT || !self.modifier_has_member_name() { return false }
         let w = self.cur.peek().text
         return w == "public" || w == "private" || w == "protected" || w == "readonly" || w == "override" || w == "abstract" || w == "declare"
     }
 
-    fn parse_class_stmt(self) -> Result[Option[i32], ScriptError] {
+    fn parse_class_stmt(mut self) -> Result[Option[i32], ScriptError] {
         let off = self.cur.peek().offset
-        let cid = try self.parse_class_common(true)
-        let cname = self.ast.classes.iter_get(cid as i64).name
+        let cid = self.parse_class_common(true)?
+        let cname = "" + self.ast.classes.as_slice()[cid as i64].name
         let mut st = StmtNode.create(ST_CLASS_DECL, off)
         st.a = cid
         st.label = cname
         return Ok(Some(self.ast.add_stmt(st)))
     }
 
-    fn parse_class_expr_or_decl(self, require_name: bool) -> Result[i32, ScriptError] {
+    fn parse_class_expr_or_decl(mut self, require_name: bool) -> Result[i32, ScriptError] {
         let off = self.cur.peek().offset
-        let cid = try self.parse_class_common(require_name)
+        let cid = self.parse_class_common(require_name)?
         let mut ex = ExprNode.create(EX_CLASS, off)
         ex.a = cid
         return Ok(self.ast.add_expr(ex))
     }
 
-    fn parse_class_common(self, require_name: bool) -> Result[i32, ScriptError] {
+    fn parse_class_common(mut self, require_name: bool) -> Result[i32, ScriptError] {
         let off = self.cur.peek().offset
-        let _ = try self.expect_contextual("class")
+        let _ = self.expect_contextual("class")?
         let mut name = ""
         if self.cur.peek().kind == TK_IDENT && self.cur.peek().text != "extends" && self.cur.peek().text != "implements" {
             name = self.cur.advance().text
         } else if require_name {
-            name = (try self.cur.expect_kind(TK_IDENT, "class name")).text
+            name = (self.cur.expect_kind(TK_IDENT, "class name")?).text
         }
         if self.cur.at_kind(TK_LT) {
-            try self.cur.skip_angle_group()
+            self.cur.skip_angle_group()?
         }
         let mut super_expr: i32 = -1
         if self.cur.eat_ident("extends") {
-            super_expr = try self.parse_lhs_expr()
+            super_expr = self.parse_lhs_expr()?
             if self.cur.at_kind(TK_LT) {
-                try self.cur.skip_angle_group()
+                self.cur.skip_angle_group()?
             }
         }
         if self.cur.eat_ident("implements") {
-            try self.cur.skip_type_expr(false)
+            self.cur.skip_type_expr(false)?
             while self.cur.eat_kind(TK_COMMA) {
-                try self.cur.skip_type_expr(false)
+                self.cur.skip_type_expr(false)?
             }
         }
-        let _ = try self.cur.expect_kind(TK_LBRACE, "'{' starting class body")
-        let members = Vec[ClassMember].new()
+        let _ = self.cur.expect_kind(TK_LBRACE, "'{' starting class body")?
+        let mut members = Vec[ClassMember].new()
         let mut ctor_fid: i32 = -1
 
         while !self.cur.at_kind(TK_RBRACE) && !self.cur.at_kind(TK_EOF) {
@@ -713,7 +718,7 @@ impl TsParser {
             if self.cur.at_ident("static") && self.cur.peek_at(1).kind == TK_LBRACE {
                 let _ = self.cur.advance()
                 self.enter_func()
-                let blk = try self.parse_block_stmt()
+                let blk = self.parse_block_stmt()?
                 self.leave_func()
                 members.push(ClassMember {
                     kind: CM_STATIC_BLOCK, is_static: true, is_private: false,
@@ -740,9 +745,9 @@ impl TsParser {
 
             // Index signature `[key: string]: ValueType;` inside class -> pure TS erasure!
             if self.cur.at_kind(TK_LBRACKET) && self.cur.peek_at(1).kind == TK_IDENT && self.cur.peek_at(2).kind == TK_COLON {
-                try self.cur.skip_balanced_delim(TK_LBRACKET, TK_RBRACKET)
+                self.cur.skip_balanced_delim(TK_LBRACKET, TK_RBRACKET)?
                 if self.cur.eat_kind(TK_COLON) {
-                    try self.cur.skip_type_expr(true)
+                    self.cur.skip_type_expr(true)?
                 }
                 let _ = self.cur.eat_semi_or_asi()
                 continue
@@ -770,8 +775,8 @@ impl TsParser {
                 is_priv = true
                 key_name = self.cur.advance().text
             } else if self.cur.eat_kind(TK_LBRACKET) {
-                key_expr = try self.parse_assign_expr(true)
-                let _ = try self.cur.expect_kind(TK_RBRACKET, "']'")
+                key_expr = self.parse_assign_expr(true)?
+                let _ = self.cur.expect_kind(TK_RBRACKET, "']'")?
             } else if self.cur.at_kind(TK_STRING) || self.cur.at_kind(TK_NUMBER) {
                 key_name = self.cur.advance().text
             } else {
@@ -784,20 +789,19 @@ impl TsParser {
             // Method or Constructor vs Field
             if self.cur.at_kind(TK_LT) || self.cur.at_kind(TK_LPAREN) {
                 if self.cur.at_kind(TK_LT) {
-                    try self.cur.skip_angle_group()
+                    self.cur.skip_angle_group()?
                 }
-                let params = try self.parse_param_list()
+                let params = self.parse_param_list()?
                 if self.cur.eat_kind(TK_COLON) {
-                    try self.cur.skip_type_expr(true)
+                    self.cur.skip_type_expr(true)?
                 }
                 // Overload or abstract method without `{` body -> erase!
                 if !self.cur.at_kind(TK_LBRACE) {
-                    params.destroy()
-                    try self.cur.expect_semi()
+                    self.cur.expect_semi()?
                     continue
                 }
                 self.enter_func()
-                let body = try self.parse_block_stmt()
+                let body = self.parse_block_stmt()?
                 self.leave_func()
                 let fid = self.ast.add_func(FuncDeclData {
                     name: key_name, is_arrow: false, is_async: is_async, is_generator: is_gen,
@@ -813,13 +817,13 @@ impl TsParser {
                 }
             } else {
                 if self.cur.eat_kind(TK_COLON) {
-                    try self.cur.skip_type_expr(true)
+                    self.cur.skip_type_expr(true)?
                 }
                 let mut init_ex: i32 = -1
                 if self.cur.eat_kind(TK_ASSIGN) {
-                    init_ex = try self.parse_assign_expr(true)
+                    init_ex = self.parse_assign_expr(true)?
                 }
-                try self.cur.expect_semi()
+                self.cur.expect_semi()?
                 if !is_declare_or_abstract {
                     members.push(ClassMember {
                         kind: CM_FIELD, is_static: is_static, is_private: is_priv,
@@ -828,7 +832,7 @@ impl TsParser {
                 }
             }
         }
-        let _ = try self.cur.expect_kind(TK_RBRACE, "'}' closing class body")
+        let _ = self.cur.expect_kind(TK_RBRACE, "'}' closing class body")?
         return Ok(self.ast.add_class(ClassDeclData {
             name: name,
             super_expr: super_expr,
@@ -840,15 +844,15 @@ impl TsParser {
         }))
     }
 
-    fn parse_if_stmt(self) -> Result[i32, ScriptError] {
+    fn parse_if_stmt(mut self) -> Result[i32, ScriptError] {
         let kw = self.cur.advance()
-        let _ = try self.cur.expect_kind(TK_LPAREN, "'(' after if")
-        let cond = try self.parse_expr(true)
-        let _ = try self.cur.expect_kind(TK_RPAREN, "')' after if condition")
-        let then_s = (try self.parse_stmt()) ?? self.ast.simple_stmt(ST_EMPTY, kw.offset)
+        let _ = self.cur.expect_kind(TK_LPAREN, "'(' after if")?
+        let cond = self.parse_expr(true)?
+        let _ = self.cur.expect_kind(TK_RPAREN, "')' after if condition")?
+        let then_s = (self.parse_stmt()?) ?? self.ast.simple_stmt(ST_EMPTY, kw.offset)
         let mut else_s: i32 = -1
         if self.cur.eat_ident("else") {
-            else_s = (try self.parse_stmt()) ?? self.ast.simple_stmt(ST_EMPTY, kw.offset)
+            else_s = (self.parse_stmt()?) ?? self.ast.simple_stmt(ST_EMPTY, kw.offset)
         }
         let mut st = StmtNode.create(ST_IF, kw.offset)
         st.a = cond
@@ -857,25 +861,25 @@ impl TsParser {
         return Ok(self.ast.add_stmt(st))
     }
 
-    fn parse_while_stmt(self) -> Result[i32, ScriptError] {
+    fn parse_while_stmt(mut self) -> Result[i32, ScriptError] {
         let kw = self.cur.advance()
-        let _ = try self.cur.expect_kind(TK_LPAREN, "'(' after while")
-        let cond = try self.parse_expr(true)
-        let _ = try self.cur.expect_kind(TK_RPAREN, "')' after while condition")
-        let body = (try self.parse_stmt()) ?? self.ast.simple_stmt(ST_EMPTY, kw.offset)
+        let _ = self.cur.expect_kind(TK_LPAREN, "'(' after while")?
+        let cond = self.parse_expr(true)?
+        let _ = self.cur.expect_kind(TK_RPAREN, "')' after while condition")?
+        let body = (self.parse_stmt()?) ?? self.ast.simple_stmt(ST_EMPTY, kw.offset)
         let mut st = StmtNode.create(ST_WHILE, kw.offset)
         st.a = cond
         st.b = body
         return Ok(self.ast.add_stmt(st))
     }
 
-    fn parse_do_while_stmt(self) -> Result[i32, ScriptError] {
+    fn parse_do_while_stmt(mut self) -> Result[i32, ScriptError] {
         let kw = self.cur.advance()
-        let body = (try self.parse_stmt()) ?? self.ast.simple_stmt(ST_EMPTY, kw.offset)
-        let _ = try self.expect_contextual("while")
-        let _ = try self.cur.expect_kind(TK_LPAREN, "'(' after do..while")
-        let cond = try self.parse_expr(true)
-        let _ = try self.cur.expect_kind(TK_RPAREN, "')'")
+        let body = (self.parse_stmt()?) ?? self.ast.simple_stmt(ST_EMPTY, kw.offset)
+        let _ = self.expect_contextual("while")?
+        let _ = self.cur.expect_kind(TK_LPAREN, "'(' after do..while")?
+        let cond = self.parse_expr(true)?
+        let _ = self.cur.expect_kind(TK_RPAREN, "')'")?
         let _ = self.cur.eat_kind(TK_SEMI)
         let mut st = StmtNode.create(ST_DO_WHILE, kw.offset)
         st.a = body
@@ -883,21 +887,21 @@ impl TsParser {
         return Ok(self.ast.add_stmt(st))
     }
 
-    fn parse_for_stmt(self) -> Result[i32, ScriptError] {
+    fn parse_for_stmt(mut self) -> Result[i32, ScriptError] {
         let kw = self.cur.advance() // `for`
         let is_await = self.cur.eat_ident("await")
         if is_await && self.in_top_level() {
             let _ = self.ast.has_top_level_await.set(0, 1)
         }
-        let _ = try self.cur.expect_kind(TK_LPAREN, "'(' after for")
+        let _ = self.cur.expect_kind(TK_LPAREN, "'(' after for")?
 
         if self.cur.eat_kind(TK_SEMI) {
             if is_await { return Err(self.cur.err_here("for await requires an of clause")) }
-            let cond = if self.cur.at_kind(TK_SEMI) { -1 as i32 } else { try self.parse_expr(true) }
-            let _ = try self.cur.expect_kind(TK_SEMI, "';' in for")
-            let step = if self.cur.at_kind(TK_RPAREN) { -1 as i32 } else { try self.parse_expr(true) }
-            let _ = try self.cur.expect_kind(TK_RPAREN, "')'")
-            let body = (try self.parse_stmt()) ?? self.ast.simple_stmt(ST_EMPTY, kw.offset)
+            let cond = if self.cur.at_kind(TK_SEMI) { -1 as i32 } else { self.parse_expr(true)? }
+            let _ = self.cur.expect_kind(TK_SEMI, "';' in for")?
+            let step = if self.cur.at_kind(TK_RPAREN) { -1 as i32 } else { self.parse_expr(true)? }
+            let _ = self.cur.expect_kind(TK_RPAREN, "')'")?
+            let body = (self.parse_stmt()?) ?? self.ast.simple_stmt(ST_EMPTY, kw.offset)
             let mut st = StmtNode.create(ST_FOR, kw.offset)
             st.a = -1
             st.b = cond
@@ -929,18 +933,18 @@ impl TsParser {
         if has_var_kw {
             let cp = self.cur.save()
             let _ = self.cur.advance()
-            let pat = try self.parse_binding_pattern()
+            let pat = self.parse_binding_pattern()?
             if self.cur.eat_kind(TK_COLON) {
-                try self.cur.skip_type_expr(true)
+                self.cur.skip_type_expr(true)?
             }
             if self.cur.eat_ident("of") || self.cur.eat_ident("in") {
                 let is_of = self.cur.peek_at(-1).text == "of"
                 if !is_of && (is_await || vkind == VAR_USING || vkind == VAR_AWAIT_USING) {
                     return Err(self.cur.err_here("for await and using bindings require an of clause"))
                 }
-                let rhs = if is_of { try self.parse_assign_expr(true) } else { try self.parse_expr(true) }
-                let _ = try self.cur.expect_kind(TK_RPAREN, "')' after for-of/in")
-                let body = (try self.parse_stmt()) ?? self.ast.simple_stmt(ST_EMPTY, kw.offset)
+                let rhs = if is_of { self.parse_assign_expr(true)? } else { self.parse_expr(true)? }
+                let _ = self.cur.expect_kind(TK_RPAREN, "')' after for-of/in")?
+                let body = (self.parse_stmt()?) ?? self.ast.simple_stmt(ST_EMPTY, kw.offset)
                 let mut st = StmtNode.create(if is_of { ST_FOR_OF } else { ST_FOR_IN }, kw.offset)
                 st.var_kind = vkind
                 st.is_for_await = is_await
@@ -952,13 +956,13 @@ impl TsParser {
             }
             if is_await { return Err(self.cur.err_here("for await requires an of clause")) }
             self.cur.restore(cp)
-            let init_stmt = try self.parse_var_stmt(vkind, false)
-            let _ = try self.cur.expect_kind(TK_SEMI, "';' after for initializer")
-            let cond = if self.cur.at_kind(TK_SEMI) { -1 as i32 } else { try self.parse_expr(true) }
-            let _ = try self.cur.expect_kind(TK_SEMI, "';' after for condition")
-            let step = if self.cur.at_kind(TK_RPAREN) { -1 as i32 } else { try self.parse_expr(true) }
-            let _ = try self.cur.expect_kind(TK_RPAREN, "')'")
-            let body = (try self.parse_stmt()) ?? self.ast.simple_stmt(ST_EMPTY, kw.offset)
+            let init_stmt = self.parse_var_stmt(vkind, false)?
+            let _ = self.cur.expect_kind(TK_SEMI, "';' after for initializer")?
+            let cond = if self.cur.at_kind(TK_SEMI) { -1 as i32 } else { self.parse_expr(true)? }
+            let _ = self.cur.expect_kind(TK_SEMI, "';' after for condition")?
+            let step = if self.cur.at_kind(TK_RPAREN) { -1 as i32 } else { self.parse_expr(true)? }
+            let _ = self.cur.expect_kind(TK_RPAREN, "')'")?
+            let body = (self.parse_stmt()?) ?? self.ast.simple_stmt(ST_EMPTY, kw.offset)
             let mut st = StmtNode.create(ST_FOR, kw.offset)
             st.a = init_stmt
             st.b = cond
@@ -967,14 +971,14 @@ impl TsParser {
             return Ok(self.ast.add_stmt(st))
         }
 
-        let init_expr = try self.parse_expr(false)
+        let init_expr = self.parse_expr(false)?
         if self.cur.eat_ident("of") || self.cur.eat_ident("in") {
             let is_of = self.cur.peek_at(-1).text == "of"
             if is_await && !is_of { return Err(self.cur.err_here("for await requires an of clause")) }
-            let pat = try self.expr_to_assign_pattern(init_expr)
-            let rhs = if is_of { try self.parse_assign_expr(true) } else { try self.parse_expr(true) }
-            let _ = try self.cur.expect_kind(TK_RPAREN, "')'")
-            let body = (try self.parse_stmt()) ?? self.ast.simple_stmt(ST_EMPTY, kw.offset)
+            let pat = self.expr_to_assign_pattern(init_expr)?
+            let rhs = if is_of { self.parse_assign_expr(true)? } else { self.parse_expr(true)? }
+            let _ = self.cur.expect_kind(TK_RPAREN, "')'")?
+            let body = (self.parse_stmt()?) ?? self.ast.simple_stmt(ST_EMPTY, kw.offset)
             let mut st = StmtNode.create(if is_of { ST_FOR_OF } else { ST_FOR_IN }, kw.offset)
             st.is_for_await = is_await
             st.a = pat
@@ -985,15 +989,15 @@ impl TsParser {
         }
 
         if is_await { return Err(self.cur.err_here("for await requires an of clause")) }
-        let _ = try self.cur.expect_kind(TK_SEMI, "';' after for init expression")
+        let _ = self.cur.expect_kind(TK_SEMI, "';' after for init expression")?
         let mut init_st = StmtNode.create(ST_EXPR, kw.offset)
         init_st.a = init_expr
         let init_sid = self.ast.add_stmt(init_st)
-        let cond = if self.cur.at_kind(TK_SEMI) { -1 as i32 } else { try self.parse_expr(true) }
-        let _ = try self.cur.expect_kind(TK_SEMI, "';' after for condition")
-        let step = if self.cur.at_kind(TK_RPAREN) { -1 as i32 } else { try self.parse_expr(true) }
-        let _ = try self.cur.expect_kind(TK_RPAREN, "')'")
-        let body = (try self.parse_stmt()) ?? self.ast.simple_stmt(ST_EMPTY, kw.offset)
+        let cond = if self.cur.at_kind(TK_SEMI) { -1 as i32 } else { self.parse_expr(true)? }
+        let _ = self.cur.expect_kind(TK_SEMI, "';' after for condition")?
+        let step = if self.cur.at_kind(TK_RPAREN) { -1 as i32 } else { self.parse_expr(true)? }
+        let _ = self.cur.expect_kind(TK_RPAREN, "')'")?
+        let body = (self.parse_stmt()?) ?? self.ast.simple_stmt(ST_EMPTY, kw.offset)
         let mut st = StmtNode.create(ST_FOR, kw.offset)
         st.a = init_sid
         st.b = cond
@@ -1002,81 +1006,81 @@ impl TsParser {
         return Ok(self.ast.add_stmt(st))
     }
 
-    fn parse_switch_stmt(self) -> Result[i32, ScriptError] {
+    fn parse_switch_stmt(mut self) -> Result[i32, ScriptError] {
         let kw = self.cur.advance()
-        let _ = try self.cur.expect_kind(TK_LPAREN, "'(' after switch")
-        let disc = try self.parse_expr(true)
-        let _ = try self.cur.expect_kind(TK_RPAREN, "')'")
-        let _ = try self.cur.expect_kind(TK_LBRACE, "'{' in switch")
-        let cases = Vec[SwitchCase].new()
+        let _ = self.cur.expect_kind(TK_LPAREN, "'(' after switch")?
+        let disc = self.parse_expr(true)?
+        let _ = self.cur.expect_kind(TK_RPAREN, "')'")?
+        let _ = self.cur.expect_kind(TK_LBRACE, "'{' in switch")?
+        let mut cases = Vec[SwitchCase].new()
         while !self.cur.at_kind(TK_RBRACE) && !self.cur.at_kind(TK_EOF) {
             let mut test_ex: i32 = -1
             if self.cur.eat_ident("case") {
-                test_ex = try self.parse_expr(true)
-                let _ = try self.cur.expect_kind(TK_COLON, "':' after case")
+                test_ex = self.parse_expr(true)?
+                let _ = self.cur.expect_kind(TK_COLON, "':' after case")?
             } else if self.cur.eat_ident("default") {
-                let _ = try self.cur.expect_kind(TK_COLON, "':' after default")
+                let _ = self.cur.expect_kind(TK_COLON, "':' after default")?
             } else {
                 return Err(self.cur.err_here("Expected 'case' or 'default' in switch"))
             }
-            let cstmts = Vec[i32].new()
+            let mut cstmts = Vec[i32].new()
             while !self.cur.at_kind(TK_RBRACE) && !self.cur.at_kind(TK_EOF) && !self.cur.at_ident("case") && !self.cur.at_ident("default") {
-                if let Some(sid) = try self.parse_stmt() {
+                if let Some(sid) = self.parse_stmt()? {
                     cstmts.push(sid)
                 }
             }
             cases.push(SwitchCase { test_expr: test_ex, stmts: cstmts })
         }
-        let _ = try self.cur.expect_kind(TK_RBRACE, "'}' closing switch")
+        let _ = self.cur.expect_kind(TK_RBRACE, "'}' closing switch")?
         let mut st = StmtNode.create(ST_SWITCH, kw.offset)
         st.a = disc
         st.cases = cases
         return Ok(self.ast.add_stmt(st))
     }
 
-    fn parse_return_stmt(self) -> Result[i32, ScriptError] {
+    fn parse_return_stmt(mut self) -> Result[i32, ScriptError] {
         let kw = self.cur.advance()
         let mut arg: i32 = -1
         if !self.cur.eat_semi_or_asi() {
-            arg = try self.parse_expr(true)
-            try self.cur.expect_semi()
+            arg = self.parse_expr(true)?
+            self.cur.expect_semi()?
         }
         let mut st = StmtNode.create(ST_RETURN, kw.offset)
         st.a = arg
         return Ok(self.ast.add_stmt(st))
     }
 
-    fn parse_throw_stmt(self) -> Result[i32, ScriptError] {
+    fn parse_throw_stmt(mut self) -> Result[i32, ScriptError] {
         let kw = self.cur.advance()
         if self.cur.peek().newline_before {
             return Err(self.cur.err_here("Illegal newline after throw"))
         }
-        let arg = try self.parse_expr(true)
-        try self.cur.expect_semi()
+        let arg = self.parse_expr(true)?
+        self.cur.expect_semi()?
         let mut st = StmtNode.create(ST_THROW, kw.offset)
         st.a = arg
         return Ok(self.ast.add_stmt(st))
     }
 
-    fn parse_try_stmt(self) -> Result[i32, ScriptError] {
+    fn parse_try_stmt(mut self) -> Result[i32, ScriptError] {
         let kw = self.cur.advance()
-        let try_blk = try self.parse_block_stmt()
+        let try_blk = self.parse_block_stmt()?
         let mut catch_pat: i32 = -1
         let mut catch_blk: i32 = -1
         let mut finally_blk: i32 = -1
 
         if self.cur.eat_ident("catch") {
             if self.cur.eat_kind(TK_LPAREN) {
-                catch_pat = try self.parse_binding_pattern()
+                catch_pat = self.parse_binding_pattern()?
                 if self.cur.eat_kind(TK_COLON) {
-                    try self.cur.skip_type_expr(true)
+                    self.cur.skip_type_expr(true)?
                 }
-                let _ = try self.cur.expect_kind(TK_RPAREN, "')' after catch binding")
+                let _ = self.cur.expect_kind(TK_RPAREN, "')' after catch binding")?
             }
-            catch_blk = try self.parse_block_stmt()
+            catch_blk = self.parse_block_stmt()?
         }
         if self.cur.eat_ident("finally") {
-            finally_blk = try self.parse_block_stmt()
+            finally_blk = self.parse_block_stmt()?
         }
         let mut st = StmtNode.create(ST_TRY, kw.offset)
         st.a = try_blk
@@ -1087,16 +1091,16 @@ impl TsParser {
     }
 
     // Binding patterns: identifier, `[a, b = 1, ...rest]`, `{ x, y: z = 2, ...rest }`
-    fn parse_binding_pattern(self) -> Result[i32, ScriptError] {
+    fn parse_binding_pattern(mut self) -> Result[i32, ScriptError] {
         if self.cur.eat_kind(TK_LBRACKET) {
-            let elems = Vec[i32].new()
+            let mut elems = Vec[i32].new()
             while !self.cur.at_kind(TK_RBRACKET) && !self.cur.at_kind(TK_EOF) {
                 if self.cur.eat_kind(TK_COMMA) {
                     elems.push(-1) // elision hole
                     continue
                 }
                 if self.cur.eat_kind(TK_ELLIPSIS) {
-                    let inner = try self.parse_binding_pattern()
+                    let inner = self.parse_binding_pattern()?
                     elems.push(self.ast.add_pat(PatternNode {
                         kind: PAT_REST, name: "", default_expr: -1, expr_target: inner,
                         elements: Vec[i32].new(), props: Vec[ObjPatProp].new(),
@@ -1104,29 +1108,27 @@ impl TsParser {
                     let _ = self.cur.eat_kind(TK_COMMA)
                     break
                 }
-                let elem_pat = try self.parse_binding_pattern()
+                let elem_pat = self.parse_binding_pattern()?
                 let mut wrapped = elem_pat
                 if self.cur.eat_kind(TK_ASSIGN) {
-                    let def_e = try self.parse_assign_expr(true)
-                    let mut pnode = self.ast.patterns.iter_get(elem_pat as i64)
-                    pnode.default_expr = def_e
-                    let _ = self.ast.patterns.set(elem_pat as i64, pnode)
+                    let def_e = self.parse_assign_expr(true)?
+                    self.ast.patterns.as_mut_slice()[elem_pat as i64].default_expr = def_e
                     wrapped = elem_pat
                 }
                 elems.push(wrapped)
                 if !self.cur.eat_kind(TK_COMMA) { break }
             }
-            let _ = try self.cur.expect_kind(TK_RBRACKET, "']' in array pattern")
+            let _ = self.cur.expect_kind(TK_RBRACKET, "']' in array pattern")?
             return Ok(self.ast.add_pat(PatternNode {
                 kind: PAT_ARRAY, name: "", default_expr: -1, expr_target: -1,
                 elements: elems, props: Vec[ObjPatProp].new(),
             }))
         }
         if self.cur.eat_kind(TK_LBRACE) {
-            let props = Vec[ObjPatProp].new()
+            let mut props = Vec[ObjPatProp].new()
             while !self.cur.at_kind(TK_RBRACE) && !self.cur.at_kind(TK_EOF) {
                 if self.cur.eat_kind(TK_ELLIPSIS) {
-                    let rest_pat = try self.parse_binding_pattern()
+                    let rest_pat = self.parse_binding_pattern()?
                     props.push(ObjPatProp {
                         key_name: "", key_expr: -1, target_pat: rest_pat, default_expr: -1, is_rest: true,
                     })
@@ -1136,16 +1138,16 @@ impl TsParser {
                 let mut key_name = ""
                 let mut key_expr: i32 = -1
                 if self.cur.eat_kind(TK_LBRACKET) {
-                    key_expr = try self.parse_assign_expr(true)
-                    let _ = try self.cur.expect_kind(TK_RBRACKET, "']'")
+                    key_expr = self.parse_assign_expr(true)?
+                    let _ = self.cur.expect_kind(TK_RBRACKET, "']'")?
                 } else if self.cur.at_kind(TK_STRING) || self.cur.at_kind(TK_NUMBER) {
                     key_name = self.cur.advance().text
                 } else {
-                    key_name = (try self.cur.expect_kind(TK_IDENT, "property identifier")).text
+                    key_name = (self.cur.expect_kind(TK_IDENT, "property identifier")?).text
                 }
                 let mut target_pat: i32 = -1
                 if self.cur.eat_kind(TK_COLON) {
-                    target_pat = try self.parse_binding_pattern()
+                    target_pat = self.parse_binding_pattern()?
                 } else {
                     target_pat = self.ast.add_pat(PatternNode {
                         kind: PAT_IDENT, name: key_name, default_expr: -1, expr_target: -1,
@@ -1154,20 +1156,20 @@ impl TsParser {
                 }
                 let mut def_e: i32 = -1
                 if self.cur.eat_kind(TK_ASSIGN) {
-                    def_e = try self.parse_assign_expr(true)
+                    def_e = self.parse_assign_expr(true)?
                 }
                 props.push(ObjPatProp {
                     key_name: key_name, key_expr: key_expr, target_pat: target_pat, default_expr: def_e, is_rest: false,
                 })
                 if !self.cur.eat_kind(TK_COMMA) { break }
             }
-            let _ = try self.cur.expect_kind(TK_RBRACE, "'}' in object pattern")
+            let _ = self.cur.expect_kind(TK_RBRACE, "'}' in object pattern")?
             return Ok(self.ast.add_pat(PatternNode {
                 kind: PAT_OBJECT, name: "", default_expr: -1, expr_target: -1,
                 elements: Vec[i32].new(), props: props,
             }))
         }
-        let id_tok = try self.cur.expect_kind(TK_IDENT, "binding identifier")
+        let id_tok = self.cur.expect_kind(TK_IDENT, "binding identifier")?
         return Ok(self.ast.add_pat(PatternNode {
             kind: PAT_IDENT, name: id_tok.text, default_expr: -1, expr_target: -1,
             elements: Vec[i32].new(), props: Vec[ObjPatProp].new(),
@@ -1175,47 +1177,51 @@ impl TsParser {
     }
 
     // Convert an already-parsed LHS expression (`[a, b = 1]` or `{ a, b: c }`) into a destructuring PatternNode.
-    fn expr_to_assign_pattern(self, expr_id: i32) -> Result[i32, ScriptError] {
-        let ex = self.ast.exprs.iter_get(expr_id as i64)
-        if ex.kind == EX_IDENT {
+    fn expr_to_assign_pattern(mut self, expr_id: i32) -> Result[i32, ScriptError] {
+        let ex_kind = self.ast.exprs.as_slice()[expr_id as i64].kind
+        let ex_op = self.ast.exprs.as_slice()[expr_id as i64].op
+        let ex_a = self.ast.exprs.as_slice()[expr_id as i64].a
+        let ex_b = self.ast.exprs.as_slice()[expr_id as i64].b
+        if ex_kind == EX_IDENT {
+            let name = "" + self.ast.exprs.as_slice()[expr_id as i64].text
             return Ok(self.ast.add_pat(PatternNode {
-                kind: PAT_IDENT, name: ex.text, default_expr: -1, expr_target: expr_id,
+                kind: PAT_IDENT, name: name, default_expr: -1, expr_target: expr_id,
                 elements: Vec[i32].new(), props: Vec[ObjPatProp].new(),
             }))
         }
-        if ex.kind == EX_MEMBER || ex.kind == EX_INDEX || ex.kind == EX_PRIVATE_MEMBER {
+        if ex_kind == EX_MEMBER || ex_kind == EX_INDEX || ex_kind == EX_PRIVATE_MEMBER {
             return Ok(self.ast.add_pat(PatternNode {
                 kind: PAT_ASSIGN_TARGET, name: "", default_expr: -1, expr_target: expr_id,
                 elements: Vec[i32].new(), props: Vec[ObjPatProp].new(),
             }))
         }
-        if ex.kind == EX_ASSIGN && ex.op == TK_ASSIGN {
-            let inner = try self.expr_to_assign_pattern(ex.a)
-            let mut pn = self.ast.patterns.iter_get(inner as i64)
-            pn.default_expr = ex.b
-            let _ = self.ast.patterns.set(inner as i64, pn)
+        if ex_kind == EX_ASSIGN && ex_op == TK_ASSIGN {
+            let inner = self.expr_to_assign_pattern(ex_a)?
+            self.ast.patterns.as_mut_slice()[inner as i64].default_expr = ex_b
             return Ok(inner)
         }
-        if ex.kind == EX_ARRAY {
-            let elems = Vec[i32].new()
+        if ex_kind == EX_ARRAY {
+            let list_len = self.ast.exprs.as_slice()[expr_id as i64].list.len()
+            let mut elems = Vec[i32].new()
             let mut i = 0
-            while i < ex.list.len() {
-                let item = ex.list.iter_get(i)
+            while i < list_len {
+                let item = self.ast.exprs.as_slice()[expr_id as i64].list.iter_get(i)
                 if item < 0 {
                     elems.push(-1)
                 } else {
-                    let ie = self.ast.exprs.iter_get(item as i64)
-                    if ie.kind == EX_SPREAD {
-                        if i + 1 < ex.list.len() {
+                    let ie_kind = self.ast.exprs.as_slice()[item as i64].kind
+                    let ie_a = self.ast.exprs.as_slice()[item as i64].a
+                    if ie_kind == EX_SPREAD {
+                        if i + 1 < list_len {
                             return Err(self.cur.err_here("Rest element must be last in array pattern"))
                         }
-                        let inner = try self.expr_to_assign_pattern(ie.a)
+                        let inner = self.expr_to_assign_pattern(ie_a)?
                         elems.push(self.ast.add_pat(PatternNode {
                             kind: PAT_REST, name: "", default_expr: -1, expr_target: inner,
                             elements: Vec[i32].new(), props: Vec[ObjPatProp].new(),
                         }))
                     } else {
-                        elems.push(try self.expr_to_assign_pattern(item))
+                        elems.push(self.expr_to_assign_pattern(item)?)
                     }
                 }
                 i += 1
@@ -1225,30 +1231,37 @@ impl TsParser {
                 elements: elems, props: Vec[ObjPatProp].new(),
             }))
         }
-        if ex.kind == EX_OBJECT {
-            let props = Vec[ObjPatProp].new()
+        if ex_kind == EX_OBJECT {
+            let prop_len = self.ast.exprs.as_slice()[expr_id as i64].obj_props.len()
+            let mut props = Vec[ObjPatProp].new()
             let mut i = 0
-            while i < ex.obj_props.len() {
-                let op = ex.obj_props.iter_get(i)
-                if op.kind == PROP_SPREAD {
-                    if i + 1 < ex.obj_props.len() {
+            while i < prop_len {
+                let op_kind = self.ast.exprs.as_slice()[expr_id as i64].obj_props.as_slice()[i].kind
+                let op_val_expr = self.ast.exprs.as_slice()[expr_id as i64].obj_props.as_slice()[i].val_expr
+                let op_key_name = "" + self.ast.exprs.as_slice()[expr_id as i64].obj_props.as_slice()[i].key_name
+                let op_key_expr = self.ast.exprs.as_slice()[expr_id as i64].obj_props.as_slice()[i].key_expr
+                if op_kind == PROP_SPREAD {
+                    if i + 1 < prop_len {
                         return Err(self.cur.err_here("Rest property must be last in object pattern"))
                     }
-                    let inner = try self.expr_to_assign_pattern(op.val_expr)
+                    let inner = self.expr_to_assign_pattern(op_val_expr)?
                     props.push(ObjPatProp {
                         key_name: "", key_expr: -1, target_pat: inner, default_expr: -1, is_rest: true,
                     })
                 } else {
-                    let mut target_ex = op.val_expr
+                    let mut target_ex = op_val_expr
                     let mut def_ex: i32 = -1
-                    let vex = self.ast.exprs.iter_get(target_ex as i64)
-                    if vex.kind == EX_ASSIGN && vex.op == TK_ASSIGN {
-                        target_ex = vex.a
-                        def_ex = vex.b
+                    let vex_kind = self.ast.exprs.as_slice()[target_ex as i64].kind
+                    let vex_op = self.ast.exprs.as_slice()[target_ex as i64].op
+                    if vex_kind == EX_ASSIGN && vex_op == TK_ASSIGN {
+                        let vex_a = self.ast.exprs.as_slice()[target_ex as i64].a
+                        let vex_b = self.ast.exprs.as_slice()[target_ex as i64].b
+                        target_ex = vex_a
+                        def_ex = vex_b
                     }
-                    let tpat = try self.expr_to_assign_pattern(target_ex)
+                    let tpat = self.expr_to_assign_pattern(target_ex)?
                     props.push(ObjPatProp {
-                        key_name: op.key_name, key_expr: op.key_expr, target_pat: tpat, default_expr: def_ex, is_rest: false,
+                        key_name: op_key_name, key_expr: op_key_expr, target_pat: tpat, default_expr: def_ex, is_rest: false,
                     })
                 }
                 i += 1
@@ -1262,11 +1275,11 @@ impl TsParser {
     }
 
     // Expressions
-    pub fn parse_expr(self, allow_in: bool) -> Result[i32, ScriptError] {
-        let mut left = try self.parse_assign_expr(allow_in)
+    pub fn parse_expr(mut self, allow_in: bool) -> Result[i32, ScriptError] {
+        let mut left = self.parse_assign_expr(allow_in)?
         while self.cur.eat_kind(TK_COMMA) {
             let off = self.cur.peek().offset
-            let right = try self.parse_assign_expr(allow_in)
+            let right = self.parse_assign_expr(allow_in)?
             let mut ex = ExprNode.create(EX_SEQ, off)
             ex.a = left
             ex.b = right
@@ -1275,11 +1288,11 @@ impl TsParser {
         return Ok(left)
     }
 
-    fn parse_assign_expr(self, allow_in: bool) -> Result[i32, ScriptError] {
+    fn parse_assign_expr(mut self, allow_in: bool) -> Result[i32, ScriptError] {
         return self.parse_assignment(allow_in, true)
     }
 
-    fn parse_assignment(self, allow_in: bool, allow_typed_arrow: bool) -> Result[i32, ScriptError] {
+    fn parse_assignment(mut self, allow_in: bool, allow_typed_arrow: bool) -> Result[i32, ScriptError] {
         // 1. `yield` / `yield*`
         if self.cur.at_ident("yield") {
             let kw = self.cur.advance()
@@ -1289,7 +1302,7 @@ impl TsParser {
                 is_del = self.cur.eat_kind(TK_STAR)
                 let pk = self.cur.peek().kind
                 if pk != TK_SEMI && pk != TK_RBRACE && pk != TK_RPAREN && pk != TK_RBRACKET && pk != TK_COMMA && pk != TK_COLON && pk != TK_EOF {
-                    arg = try self.parse_assignment(allow_in, allow_typed_arrow)
+                    arg = self.parse_assignment(allow_in, allow_typed_arrow)?
                 }
             }
             let mut ex = ExprNode.create(EX_YIELD, kw.offset)
@@ -1311,19 +1324,19 @@ impl TsParser {
         // 3. Speculative arrow function with `(...) =>`, `<T>(...) =>`, `async (...) =>`, or `async <T>(...) =>`
         if self.cur.at_kind(TK_LPAREN) || self.cur.at_kind(TK_LT) ||
            (self.cur.at_ident("async") && !self.cur.peek_at(1).newline_before && (self.cur.peek_at(1).kind == TK_LPAREN || self.cur.peek_at(1).kind == TK_LT)) {
-            if let Some(arrow_id) = try self.try_parse_arrow_fn(allow_in, allow_typed_arrow) {
+            if let Some(arrow_id) = self.try_parse_arrow_fn(allow_in, allow_typed_arrow)? {
                 return Ok(arrow_id)
             }
         }
 
-        let left = try self.parse_cond_expr(allow_in, allow_typed_arrow)
+        let left = self.parse_cond_expr(allow_in, allow_typed_arrow)?
         let k = self.cur.peek().kind
         if k >= TK_ASSIGN && k <= TK_NULLISH_EQ {
             let op_tok = self.cur.advance()
-            let rhs = try self.parse_assignment(allow_in, allow_typed_arrow)
-            let lex = self.ast.exprs.iter_get(left as i64)
-            if op_tok.kind == TK_ASSIGN && (lex.kind == EX_ARRAY || lex.kind == EX_OBJECT) {
-                let pat = try self.expr_to_assign_pattern(left)
+            let rhs = self.parse_assignment(allow_in, allow_typed_arrow)?
+            let lex_kind = self.ast.exprs.as_slice()[left as i64].kind
+            if op_tok.kind == TK_ASSIGN && (lex_kind == EX_ARRAY || lex_kind == EX_OBJECT) {
+                let pat = self.expr_to_assign_pattern(left)?
                 let mut pex = ExprNode.create(EX_PAT_ASSIGN, op_tok.offset)
                 pex.a = pat
                 pex.b = rhs
@@ -1338,19 +1351,19 @@ impl TsParser {
         return Ok(left)
     }
 
-    fn parse_single_param_arrow(self, is_async: bool, allow_in: bool, allow_typed_arrow: bool) -> Result[i32, ScriptError] {
+    fn parse_single_param_arrow(mut self, is_async: bool, allow_in: bool, allow_typed_arrow: bool) -> Result[i32, ScriptError] {
         let id_tok = self.cur.advance()
         let _ = self.cur.advance() // `=>`
         let pat = self.ast.add_pat(PatternNode {
             kind: PAT_IDENT, name: id_tok.text, default_expr: -1, expr_target: -1,
             elements: Vec[i32].new(), props: Vec[ObjPatProp].new(),
         })
-        let params = Vec[FuncParam].with_capacity(1)
+        let mut params = Vec[FuncParam].with_capacity(1)
         params.push(FuncParam { pat: pat, default_expr: -1, is_rest: false })
         return self.finish_arrow_body(id_tok.offset, is_async, params, allow_in, allow_typed_arrow)
     }
 
-    fn has_arrow_head(self, allow_typed_arrow: bool) -> bool {
+    fn has_arrow_head(mut self, allow_typed_arrow: bool) -> bool {
         let cp = self.cur.save()
         defer self.cur.restore(cp)
         let _ = self.cur.eat_ident("async")
@@ -1366,32 +1379,32 @@ impl TsParser {
         return !self.cur.peek().newline_before && self.cur.at_kind(TK_ARROW)
     }
 
-    fn try_parse_arrow_fn(self, allow_in: bool, allow_typed_arrow: bool) -> Result[Option[i32], ScriptError] {
+    fn try_parse_arrow_fn(mut self, allow_in: bool, allow_typed_arrow: bool) -> Result[Option[i32], ScriptError] {
         if !self.has_arrow_head(allow_typed_arrow) { return Ok(None) }
         let off = self.cur.peek().offset
         let is_async = self.cur.eat_ident("async")
         if self.cur.at_kind(TK_LT) {
-            try self.cur.skip_angle_group()
+            self.cur.skip_angle_group()?
         }
-        let params = try self.parse_param_list()
+        let params = self.parse_param_list()?
         if self.cur.eat_kind(TK_COLON) {
-            try self.cur.skip_type_expr(true)
+            self.cur.skip_type_expr(true)?
             let _ = self.typed_arrow_count.set(0, self.typed_arrow_count.iter_get(0) + 1)
         }
-        let _ = try self.cur.expect_kind(TK_ARROW, "'=>'")
-        return Ok(Some(try self.finish_arrow_body(off, is_async, params, allow_in, allow_typed_arrow)))
+        let _ = self.cur.expect_kind(TK_ARROW, "'=>'")?
+        return Ok(Some(self.finish_arrow_body(off, is_async, params, allow_in, allow_typed_arrow)?))
     }
 
-    fn finish_arrow_body(self, off: i32, is_async: bool, params: Vec[FuncParam], allow_in: bool, allow_typed_arrow: bool) -> Result[i32, ScriptError] {
+    fn finish_arrow_body(mut self, off: i32, is_async: bool, move params: Vec[FuncParam], allow_in: bool, allow_typed_arrow: bool) -> Result[i32, ScriptError] {
         self.enter_func()
         let mut is_expr = false
         let mut body_stmt: i32 = -1
         let mut body_expr: i32 = -1
         if self.cur.at_kind(TK_LBRACE) {
-            body_stmt = try self.parse_block_stmt()
+            body_stmt = self.parse_block_stmt()?
         } else {
             is_expr = true
-            body_expr = try self.parse_assignment(allow_in, allow_typed_arrow)
+            body_expr = self.parse_assignment(allow_in, allow_typed_arrow)?
         }
         self.leave_func()
         let fid = self.ast.add_func(FuncDeclData {
@@ -1403,13 +1416,13 @@ impl TsParser {
         return Ok(self.ast.add_expr(ex))
     }
 
-    fn parse_cond_expr(self, allow_in: bool, allow_typed_arrow: bool) -> Result[i32, ScriptError] {
-        let cond = try self.parse_coalesce_expr(allow_in)
+    fn parse_cond_expr(mut self, allow_in: bool, allow_typed_arrow: bool) -> Result[i32, ScriptError] {
+        let cond = self.parse_coalesce_expr(allow_in)?
         if self.cur.eat_kind(TK_QUESTION) {
             let off = self.cur.peek().offset
-            let then_e = try self.parse_conditional_consequent(allow_typed_arrow)
-            let _ = try self.cur.expect_kind(TK_COLON, "':' in conditional expression")
-            let else_e = try self.parse_assignment(allow_in, allow_typed_arrow)
+            let then_e = self.parse_conditional_consequent(allow_typed_arrow)?
+            let _ = self.cur.expect_kind(TK_COLON, "':' in conditional expression")?
+            let else_e = self.parse_assignment(allow_in, allow_typed_arrow)?
             let mut ex = ExprNode.create(EX_COND, off)
             ex.a = cond
             ex.b = then_e
@@ -1419,7 +1432,7 @@ impl TsParser {
         return Ok(cond)
     }
 
-    fn parse_conditional_consequent(self, allow_typed_arrow: bool) -> Result[i32, ScriptError] {
+    fn parse_conditional_consequent(mut self, allow_typed_arrow: bool) -> Result[i32, ScriptError] {
         if !allow_typed_arrow {
             return self.parse_assignment(true, false)
         }
@@ -1447,25 +1460,19 @@ impl TsParser {
         let _ = self.typed_arrow_count.set(0, arrow_count)
         let _ = self.func_depth.set(0, depth)
         let _ = self.ast.has_top_level_await.set(0, has_await)
-        self.discard_nodes_after(self.ast.patterns, pattern_len)
-        self.discard_nodes_after(self.ast.exprs, expr_len)
-        self.discard_nodes_after(self.ast.stmts, stmt_len)
-        self.discard_nodes_after(self.ast.funcs, func_len)
-        self.discard_nodes_after(self.ast.classes, class_len)
+        discard_nodes_after(mut self.ast.patterns, pattern_len)
+        discard_nodes_after(mut self.ast.exprs, expr_len)
+        discard_nodes_after(mut self.ast.stmts, stmt_len)
+        discard_nodes_after(mut self.ast.funcs, func_len)
+        discard_nodes_after(mut self.ast.classes, class_len)
         return self.parse_assignment(true, false)
     }
 
-    fn discard_nodes_after[T](self, nodes: Vec[T], len: i64) -> void {
-        while nodes.len() > len {
-            let _ = nodes.pop()
-        }
-    }
-
-    fn parse_coalesce_expr(self, allow_in: bool) -> Result[i32, ScriptError] {
-        let mut left = try self.parse_logical_or(allow_in)
+    fn parse_coalesce_expr(mut self, allow_in: bool) -> Result[i32, ScriptError] {
+        let mut left = self.parse_logical_or(allow_in)?
         while self.cur.at_kind(TK_NULLISH) {
             let tok = self.cur.advance()
-            let right = try self.parse_logical_or(allow_in)
+            let right = self.parse_logical_or(allow_in)?
             let mut ex = ExprNode.create(EX_LOGICAL, tok.offset)
             ex.op = TK_NULLISH
             ex.a = left
@@ -1475,11 +1482,11 @@ impl TsParser {
         return Ok(left)
     }
 
-    fn parse_logical_or(self, allow_in: bool) -> Result[i32, ScriptError] {
-        let mut left = try self.parse_logical_and(allow_in)
+    fn parse_logical_or(mut self, allow_in: bool) -> Result[i32, ScriptError] {
+        let mut left = self.parse_logical_and(allow_in)?
         while self.cur.at_kind(TK_OR_OR) {
             let tok = self.cur.advance()
-            let right = try self.parse_logical_and(allow_in)
+            let right = self.parse_logical_and(allow_in)?
             let mut ex = ExprNode.create(EX_LOGICAL, tok.offset)
             ex.op = TK_OR_OR
             ex.a = left
@@ -1489,11 +1496,11 @@ impl TsParser {
         return Ok(left)
     }
 
-    fn parse_logical_and(self, allow_in: bool) -> Result[i32, ScriptError] {
-        let mut left = try self.parse_bit_or(allow_in)
+    fn parse_logical_and(mut self, allow_in: bool) -> Result[i32, ScriptError] {
+        let mut left = self.parse_bit_or(allow_in)?
         while self.cur.at_kind(TK_AND_AND) {
             let tok = self.cur.advance()
-            let right = try self.parse_bit_or(allow_in)
+            let right = self.parse_bit_or(allow_in)?
             let mut ex = ExprNode.create(EX_LOGICAL, tok.offset)
             ex.op = TK_AND_AND
             ex.a = left
@@ -1503,43 +1510,43 @@ impl TsParser {
         return Ok(left)
     }
 
-    fn parse_bit_or(self, allow_in: bool) -> Result[i32, ScriptError] {
-        let mut left = try self.parse_bit_xor(allow_in)
+    fn parse_bit_or(mut self, allow_in: bool) -> Result[i32, ScriptError] {
+        let mut left = self.parse_bit_xor(allow_in)?
         while self.cur.at_kind(TK_PIPE) {
             let tok = self.cur.advance()
-            let right = try self.parse_bit_xor(allow_in)
+            let right = self.parse_bit_xor(allow_in)?
             left = self.make_bin(BIN_BIT_OR, left, right, tok.offset)
         }
         return Ok(left)
     }
 
-    fn parse_bit_xor(self, allow_in: bool) -> Result[i32, ScriptError] {
-        let mut left = try self.parse_bit_and(allow_in)
+    fn parse_bit_xor(mut self, allow_in: bool) -> Result[i32, ScriptError] {
+        let mut left = self.parse_bit_and(allow_in)?
         while self.cur.at_kind(TK_CARET) {
             let tok = self.cur.advance()
-            let right = try self.parse_bit_and(allow_in)
+            let right = self.parse_bit_and(allow_in)?
             left = self.make_bin(BIN_BIT_XOR, left, right, tok.offset)
         }
         return Ok(left)
     }
 
-    fn parse_bit_and(self, allow_in: bool) -> Result[i32, ScriptError] {
-        let mut left = try self.parse_equality(allow_in)
+    fn parse_bit_and(mut self, allow_in: bool) -> Result[i32, ScriptError] {
+        let mut left = self.parse_equality(allow_in)?
         while self.cur.at_kind(TK_AMP) {
             let tok = self.cur.advance()
-            let right = try self.parse_equality(allow_in)
+            let right = self.parse_equality(allow_in)?
             left = self.make_bin(BIN_BIT_AND, left, right, tok.offset)
         }
         return Ok(left)
     }
 
-    fn parse_equality(self, allow_in: bool) -> Result[i32, ScriptError] {
-        let mut left = try self.parse_relational(allow_in)
+    fn parse_equality(mut self, allow_in: bool) -> Result[i32, ScriptError] {
+        let mut left = self.parse_relational(allow_in)?
         while true {
             let k = self.cur.peek().kind
             if k == TK_EQ_EQ_EQ || k == TK_NE_EQ || k == TK_EQ_EQ || k == TK_NE {
                 let tok = self.cur.advance()
-                let right = try self.parse_relational(allow_in)
+                let right = self.parse_relational(allow_in)?
                 let bop = if k == TK_EQ_EQ_EQ { BIN_EQ_STRICT }
                           else if k == TK_NE_EQ { BIN_NE_STRICT }
                           else if k == TK_EQ_EQ { BIN_EQ_LOOSE }
@@ -1552,19 +1559,19 @@ impl TsParser {
         return Ok(left)
     }
 
-    fn parse_relational(self, allow_in: bool) -> Result[i32, ScriptError] {
+    fn parse_relational(mut self, allow_in: bool) -> Result[i32, ScriptError] {
         // ES2022 `#priv in expr` ergonomic brand check!
         if allow_in && self.cur.at_kind(TK_PRIVATE_IDENT) && self.cur.peek_at(1).text == "in" {
             let ptok = self.cur.advance()
             let _ = self.cur.advance() // `in`
-            let rhs = try self.parse_shift()
+            let rhs = self.parse_shift()?
             let mut ex = ExprNode.create(EX_PRIVATE_IN, ptok.offset)
             ex.text = ptok.text
             ex.a = rhs
             return Ok(self.ast.add_expr(ex))
         }
 
-        let mut left = try self.parse_shift()
+        let mut left = self.parse_shift()?
         while true {
             // TypeScript `as Type` / `satisfies Type` postfix operators bind at relational precedence!
             if !self.cur.peek().newline_before && (self.cur.at_ident("as") || self.cur.at_ident("satisfies")) {
@@ -1572,14 +1579,14 @@ impl TsParser {
                 if self.cur.at_ident("const") {
                     let _ = self.cur.advance()
                 } else {
-                    try self.cur.skip_type_expr(false)
+                    self.cur.skip_type_expr(false)?
                 }
                 continue
             }
             let t = self.cur.peek()
             if t.kind == TK_LT || t.kind == TK_LE || t.kind == TK_GT || t.kind == TK_GE {
                 let _ = self.cur.advance()
-                let right = try self.parse_shift()
+                let right = self.parse_shift()?
                 let bop = if t.kind == TK_LT { BIN_LT }
                           else if t.kind == TK_LE { BIN_LE }
                           else if t.kind == TK_GT { BIN_GT }
@@ -1587,11 +1594,11 @@ impl TsParser {
                 left = self.make_bin(bop, left, right, t.offset)
             } else if t.kind == TK_IDENT && t.text == "instanceof" {
                 let _ = self.cur.advance()
-                let right = try self.parse_shift()
+                let right = self.parse_shift()?
                 left = self.make_bin(BIN_INSTANCEOF, left, right, t.offset)
             } else if allow_in && t.kind == TK_IDENT && t.text == "in" {
                 let _ = self.cur.advance()
-                let right = try self.parse_shift()
+                let right = self.parse_shift()?
                 left = self.make_bin(BIN_IN, left, right, t.offset)
             } else {
                 break
@@ -1600,13 +1607,13 @@ impl TsParser {
         return Ok(left)
     }
 
-    fn parse_shift(self) -> Result[i32, ScriptError] {
-        let mut left = try self.parse_additive()
+    fn parse_shift(mut self) -> Result[i32, ScriptError] {
+        let mut left = self.parse_additive()?
         while true {
             let k = self.cur.peek().kind
             if k == TK_SHL || k == TK_SAR || k == TK_SHR {
                 let tok = self.cur.advance()
-                let right = try self.parse_additive()
+                let right = self.parse_additive()?
                 let bop = if k == TK_SHL { BIN_SHL } else if k == TK_SAR { BIN_SAR } else { BIN_SHR }
                 left = self.make_bin(bop, left, right, tok.offset)
             } else {
@@ -1616,38 +1623,38 @@ impl TsParser {
         return Ok(left)
     }
 
-    fn parse_additive(self) -> Result[i32, ScriptError] {
-        let mut left = try self.parse_multiplicative()
+    fn parse_additive(mut self) -> Result[i32, ScriptError] {
+        let mut left = self.parse_multiplicative()?
         while self.cur.at_kind(TK_PLUS) || self.cur.at_kind(TK_MINUS) {
             let tok = self.cur.advance()
-            let right = try self.parse_multiplicative()
+            let right = self.parse_multiplicative()?
             left = self.make_bin(if tok.kind == TK_PLUS { BIN_ADD } else { BIN_SUB }, left, right, tok.offset)
         }
         return Ok(left)
     }
 
-    fn parse_multiplicative(self) -> Result[i32, ScriptError] {
-        let mut left = try self.parse_exponentiation()
+    fn parse_multiplicative(mut self) -> Result[i32, ScriptError] {
+        let mut left = self.parse_exponentiation()?
         while self.cur.at_kind(TK_STAR) || self.cur.at_kind(TK_SLASH) || self.cur.at_kind(TK_PERCENT) {
             let tok = self.cur.advance()
-            let right = try self.parse_exponentiation()
+            let right = self.parse_exponentiation()?
             let bop = if tok.kind == TK_STAR { BIN_MUL } else if tok.kind == TK_SLASH { BIN_DIV } else { BIN_MOD }
             left = self.make_bin(bop, left, right, tok.offset)
         }
         return Ok(left)
     }
 
-    fn parse_exponentiation(self) -> Result[i32, ScriptError] {
-        let left = try self.parse_unary()
+    fn parse_exponentiation(mut self) -> Result[i32, ScriptError] {
+        let left = self.parse_unary()?
         if self.cur.at_kind(TK_POW) {
             let tok = self.cur.advance()
-            let right = try self.parse_exponentiation() // right-associative
+            let right = self.parse_exponentiation()? // right-associative
             return Ok(self.make_bin(BIN_POW, left, right, tok.offset))
         }
         return Ok(left)
     }
 
-    fn make_bin(self, bop: u16, left: i32, right: i32, off: i32) -> i32 {
+    fn make_bin(mut self, bop: u16, left: i32, right: i32, off: i32) -> i32 {
         let mut ex = ExprNode.create(EX_BINARY, off)
         ex.op = bop
         ex.a = left
@@ -1655,11 +1662,11 @@ impl TsParser {
         return self.ast.add_expr(ex)
     }
 
-    fn parse_unary(self) -> Result[i32, ScriptError] {
+    fn parse_unary(mut self) -> Result[i32, ScriptError] {
         let t = self.cur.peek()
         if t.kind == TK_INC || t.kind == TK_DEC {
             let _ = self.cur.advance()
-            let arg = try self.parse_unary()
+            let arg = self.parse_unary()?
             let mut ex = ExprNode.create(EX_UPDATE, t.offset)
             ex.op = t.kind
             ex.flags = 2 // prefix
@@ -1668,7 +1675,7 @@ impl TsParser {
         }
         if t.kind == TK_PLUS || t.kind == TK_MINUS || t.kind == TK_BANG || t.kind == TK_TILDE {
             let _ = self.cur.advance()
-            let arg = try self.parse_unary()
+            let arg = self.parse_unary()?
             let uop = if t.kind == TK_MINUS { UN_NEG }
                       else if t.kind == TK_PLUS { UN_POS }
                       else if t.kind == TK_BANG { UN_NOT }
@@ -1681,7 +1688,7 @@ impl TsParser {
         if t.kind == TK_IDENT {
             if t.text == "typeof" || t.text == "void" || t.text == "delete" {
                 let _ = self.cur.advance()
-                let arg = try self.parse_unary()
+                let arg = self.parse_unary()?
                 let uop = if t.text == "typeof" { UN_TYPEOF } else if t.text == "void" { UN_VOID } else { 99 as u16 }
                 let mut ex = ExprNode.create(EX_UNARY, t.offset)
                 ex.op = uop
@@ -1693,13 +1700,13 @@ impl TsParser {
                 if self.in_top_level() {
                     let _ = self.ast.has_top_level_await.set(0, 1)
                 }
-                let arg = try self.parse_unary()
+                let arg = self.parse_unary()?
                 let mut ex = ExprNode.create(EX_AWAIT, t.offset)
                 ex.a = arg
                 return Ok(self.ast.add_expr(ex))
             }
         }
-        let expr = try self.parse_lhs_expr()
+        let expr = self.parse_lhs_expr()?
         if !self.cur.peek().newline_before && (self.cur.at_kind(TK_INC) || self.cur.at_kind(TK_DEC)) {
             let up = self.cur.advance()
             let mut ex = ExprNode.create(EX_UPDATE, up.offset)
@@ -1711,34 +1718,34 @@ impl TsParser {
         return Ok(expr)
     }
 
-    fn parse_lhs_expr(self) -> Result[i32, ScriptError] {
+    fn parse_lhs_expr(mut self) -> Result[i32, ScriptError] {
         let mut expr: i32 = -1
         if self.cur.eat_ident("new") {
             let off = self.cur.peek().offset
             // `new.target` meta-property
             if self.cur.eat_kind(TK_DOT) {
-                let _ = try self.expect_contextual("target")
+                let _ = self.expect_contextual("target")?
                 expr = self.ast.simple_expr(EX_UNDEF, off)
             } else {
-                let callee = try self.parse_member_base()
+                let callee = self.parse_member_base()?
                 let _ = self.cur.try_skip_call_type_args()
-                let args = if self.cur.at_kind(TK_LPAREN) { try self.parse_arg_list() } else { Vec[i32].new() }
+                let args = if self.cur.at_kind(TK_LPAREN) { self.parse_arg_list()? } else { Vec[i32].new() }
                 let mut nex = ExprNode.create(EX_NEW, off)
                 nex.a = callee
                 nex.list = args
                 expr = self.ast.add_expr(nex)
             }
         } else {
-            expr = try self.parse_primary()
+            expr = self.parse_primary()?
         }
-        return self.parse_postfix_chain(expr)
+        return self.parse_postfix_chain(mut expr)
     }
 
-    fn parse_member_base(self) -> Result[i32, ScriptError] {
+    fn parse_member_base(mut self) -> Result[i32, ScriptError] {
         if self.cur.at_ident("new") {
             return self.parse_lhs_expr()
         }
-        let mut expr = try self.parse_primary()
+        let mut expr = self.parse_primary()?
         while true {
             if self.cur.eat_kind(TK_DOT) {
                 let ptok = self.cur.advance()
@@ -1748,8 +1755,8 @@ impl TsParser {
                 expr = self.ast.add_expr(mex)
             } else if self.cur.eat_kind(TK_LBRACKET) {
                 let off = self.cur.peek().offset
-                let idx = try self.parse_expr(true)
-                let _ = try self.cur.expect_kind(TK_RBRACKET, "']'")
+                let idx = self.parse_expr(true)?
+                let _ = self.cur.expect_kind(TK_RBRACKET, "']'")?
                 let mut iex = ExprNode.create(EX_INDEX, off)
                 iex.a = expr
                 iex.b = idx
@@ -1763,7 +1770,7 @@ impl TsParser {
         return Ok(expr)
     }
 
-    fn parse_postfix_chain(self, mut expr: i32) -> Result[i32, ScriptError] {
+    fn parse_postfix_chain(mut self, mut expr: i32) -> Result[i32, ScriptError] {
         let mut chain_start: i32 = -1
         while true {
             // TS postfix non-null assertion `expr!` (when no newline before `!`)
@@ -1784,7 +1791,7 @@ impl TsParser {
                 let _ = self.cur.try_skip_call_type_args()
                 if self.cur.at_kind(TK_LPAREN) {
                     let off = self.cur.peek().offset
-                    let args = try self.parse_arg_list()
+                    let args = self.parse_arg_list()?
                     let mut cex = ExprNode.create(EX_CALL, off)
                     cex.a = expr
                     cex.flags = 1
@@ -1794,8 +1801,8 @@ impl TsParser {
                 }
                 if self.cur.eat_kind(TK_LBRACKET) {
                     let off = self.cur.peek().offset
-                    let idx = try self.parse_expr(true)
-                    let _ = try self.cur.expect_kind(TK_RBRACKET, "']'")
+                    let idx = self.parse_expr(true)?
+                    let _ = self.cur.expect_kind(TK_RBRACKET, "']'")?
                     let mut iex = ExprNode.create(EX_INDEX, off)
                     iex.a = expr
                     iex.b = idx
@@ -1822,8 +1829,8 @@ impl TsParser {
             }
             if self.cur.eat_kind(TK_LBRACKET) {
                 let off = self.cur.peek().offset
-                let idx = try self.parse_expr(true)
-                let _ = try self.cur.expect_kind(TK_RBRACKET, "']'")
+                let idx = self.parse_expr(true)?
+                let _ = self.cur.expect_kind(TK_RBRACKET, "']'")?
                 let mut iex = ExprNode.create(EX_INDEX, off)
                 iex.a = expr
                 iex.b = idx
@@ -1832,7 +1839,7 @@ impl TsParser {
             }
             if self.cur.at_kind(TK_LPAREN) {
                 let off = self.cur.peek().offset
-                let args = try self.parse_arg_list()
+                let args = self.parse_arg_list()?
                 let mut cex = ExprNode.create(EX_CALL, off)
                 cex.a = expr
                 cex.list = args
@@ -1842,7 +1849,7 @@ impl TsParser {
             if self.cur.at_kind(TK_TMPL_NOSUB) || self.cur.at_kind(TK_TMPL_HEAD) {
                 let off = self.cur.peek().offset
                 if chain_start >= 0 { return Err(self.cur.err_here("Optional chain cannot be used as a template tag")) }
-                let tmpl_id = try self.parse_template_literal()
+                let tmpl_id = self.parse_template_literal()?
                 let mut tex = ExprNode.create(EX_TAGGED_TEMPLATE, off)
                 tex.a = expr
                 tex.b = tmpl_id
@@ -1859,26 +1866,26 @@ impl TsParser {
         return Ok(expr)
     }
 
-    fn parse_arg_list(self) -> Result[Vec[i32], ScriptError] {
-        let _ = try self.cur.expect_kind(TK_LPAREN, "'('")
-        let args = Vec[i32].new()
+    fn parse_arg_list(mut self) -> Result[Vec[i32], ScriptError] {
+        let _ = self.cur.expect_kind(TK_LPAREN, "'('")?
+        let mut args = Vec[i32].new()
         while !self.cur.at_kind(TK_RPAREN) && !self.cur.at_kind(TK_EOF) {
             if self.cur.eat_kind(TK_ELLIPSIS) {
                 let off = self.cur.peek().offset
-                let inner = try self.parse_assign_expr(true)
+                let inner = self.parse_assign_expr(true)?
                 let mut sp = ExprNode.create(EX_SPREAD, off)
                 sp.a = inner
                 args.push(self.ast.add_expr(sp))
             } else {
-                args.push(try self.parse_assign_expr(true))
+                args.push(self.parse_assign_expr(true)?)
             }
             if !self.cur.eat_kind(TK_COMMA) { break }
         }
-        let _ = try self.cur.expect_kind(TK_RPAREN, "')'")
+        let _ = self.cur.expect_kind(TK_RPAREN, "')'")?
         return Ok(args)
     }
 
-    fn parse_primary(self) -> Result[i32, ScriptError] {
+    fn parse_primary(mut self) -> Result[i32, ScriptError] {
         let t = self.cur.peek()
         if t.kind == TK_NUMBER {
             let _ = self.cur.advance()
@@ -1904,8 +1911,8 @@ impl TsParser {
             return Ok(self.ast.add_expr(ex))
         }
         if t.kind == TK_REGEXP {
-            try validate_regexp_flags(t.aux_text)
-            try validate_regexp_pattern(t.text, t.aux_text)
+            validate_regexp_flags(t.aux_text)?
+            validate_regexp_pattern(t.text, t.aux_text)?
             let _ = self.cur.advance()
             let mut ex = ExprNode.create(EX_REGEXP, t.offset)
             ex.text = t.text
@@ -1917,8 +1924,8 @@ impl TsParser {
         }
         if t.kind == TK_LPAREN {
             let _ = self.cur.advance()
-            let inner = try self.parse_expr(true)
-            let _ = try self.cur.expect_kind(TK_RPAREN, "')'")
+            let inner = self.parse_expr(true)?
+            let _ = self.cur.expect_kind(TK_RPAREN, "')'")?
             return Ok(inner)
         }
         if t.kind == TK_LBRACKET {
@@ -1949,12 +1956,12 @@ impl TsParser {
             if t.text == "super" {
                 let _ = self.cur.advance()
                 if self.cur.at_kind(TK_LPAREN) {
-                    let args = try self.parse_arg_list()
+                    let args = self.parse_arg_list()?
                     let mut sex = ExprNode.create(EX_SUPER_CALL, t.offset)
                     sex.list = args
                     return Ok(self.ast.add_expr(sex))
                 }
-                let _ = try self.cur.expect_kind(TK_DOT, "'.' or '(' after super")
+                let _ = self.cur.expect_kind(TK_DOT, "'.' or '(' after super")?
                 let prop = self.cur.advance().text
                 let mut pex = ExprNode.create(EX_SUPER_PROP, t.offset)
                 pex.text = prop
@@ -1978,16 +1985,16 @@ impl TsParser {
         return Err(self.cur.err_here("Unexpected token '" + t.text + "' in expression"))
     }
 
-    fn parse_template_literal(self) -> Result[i32, ScriptError] {
+    fn parse_template_literal(mut self) -> Result[i32, ScriptError] {
         let first = self.cur.advance()
-        let cooked = Vec[String].new()
-        let raw = Vec[String].new()
-        let exprs = Vec[i32].new()
+        let mut cooked = Vec[String].new()
+        let mut raw = Vec[String].new()
+        let mut exprs = Vec[i32].new()
         cooked.push(first.text)
         raw.push(first.aux_text)
         if first.kind == TK_TMPL_HEAD {
             while true {
-                exprs.push(try self.parse_expr(true))
+                exprs.push(self.parse_expr(true)?)
                 let next_tok = self.cur.advance()
                 if next_tok.kind != TK_TMPL_MIDDLE && next_tok.kind != TK_TMPL_TAIL {
                     return Err(self.cur.err_here("Malformed template literal continuation"))
@@ -2006,9 +2013,9 @@ impl TsParser {
         return Ok(self.ast.add_expr(ex))
     }
 
-    fn parse_array_literal(self) -> Result[i32, ScriptError] {
+    fn parse_array_literal(mut self) -> Result[i32, ScriptError] {
         let open = self.cur.advance() // `[`
-        let elems = Vec[i32].new()
+        let mut elems = Vec[i32].new()
         while !self.cur.at_kind(TK_RBRACKET) && !self.cur.at_kind(TK_EOF) {
             if self.cur.eat_kind(TK_COMMA) {
                 elems.push(-1)
@@ -2016,28 +2023,28 @@ impl TsParser {
             }
             if self.cur.eat_kind(TK_ELLIPSIS) {
                 let off = self.cur.peek().offset
-                let inner = try self.parse_assign_expr(true)
+                let inner = self.parse_assign_expr(true)?
                 let mut sp = ExprNode.create(EX_SPREAD, off)
                 sp.a = inner
                 elems.push(self.ast.add_expr(sp))
             } else {
-                elems.push(try self.parse_assign_expr(true))
+                elems.push(self.parse_assign_expr(true)?)
             }
             if !self.cur.eat_kind(TK_COMMA) { break }
         }
-        let _ = try self.cur.expect_kind(TK_RBRACKET, "']'")
+        let _ = self.cur.expect_kind(TK_RBRACKET, "']'")?
         let mut ex = ExprNode.create(EX_ARRAY, open.offset)
         ex.list = elems
         return Ok(self.ast.add_expr(ex))
     }
 
-    fn parse_object_literal(self) -> Result[i32, ScriptError] {
+    fn parse_object_literal(mut self) -> Result[i32, ScriptError] {
         let open = self.cur.advance() // `{`
-        let props = Vec[ObjLitProp].new()
+        let mut props = Vec[ObjLitProp].new()
         while !self.cur.at_kind(TK_RBRACE) && !self.cur.at_kind(TK_EOF) {
             let p_off = self.cur.peek().offset
             if self.cur.eat_kind(TK_ELLIPSIS) {
-                let inner = try self.parse_assign_expr(true)
+                let inner = self.parse_assign_expr(true)?
                 props.push(ObjLitProp { kind: PROP_SPREAD, key_name: "", key_expr: -1, val_expr: inner })
                 if !self.cur.eat_kind(TK_COMMA) { break }
                 continue
@@ -2061,8 +2068,8 @@ impl TsParser {
             let mut key_name = ""
             let mut key_expr: i32 = -1
             if self.cur.eat_kind(TK_LBRACKET) {
-                key_expr = try self.parse_assign_expr(true)
-                let _ = try self.cur.expect_kind(TK_RBRACKET, "']'")
+                key_expr = self.parse_assign_expr(true)?
+                let _ = self.cur.expect_kind(TK_RBRACKET, "']'")?
             } else if self.cur.at_kind(TK_STRING) || self.cur.at_kind(TK_NUMBER) {
                 key_name = self.cur.advance().text
             } else {
@@ -2071,14 +2078,14 @@ impl TsParser {
 
             if pkind == PROP_GET || pkind == PROP_SET || is_async || is_gen || self.cur.at_kind(TK_LPAREN) || self.cur.at_kind(TK_LT) {
                 if self.cur.at_kind(TK_LT) {
-                    try self.cur.skip_angle_group()
+                    self.cur.skip_angle_group()?
                 }
-                let params = try self.parse_param_list()
+                let params = self.parse_param_list()?
                 if self.cur.eat_kind(TK_COLON) {
-                    try self.cur.skip_type_expr(true)
+                    self.cur.skip_type_expr(true)?
                 }
                 self.enter_func()
-                let body = try self.parse_block_stmt()
+                let body = self.parse_block_stmt()?
                 self.leave_func()
                 let fid = self.ast.add_func(FuncDeclData {
                     name: key_name, is_arrow: false, is_async: is_async, is_generator: is_gen,
@@ -2090,7 +2097,7 @@ impl TsParser {
                 let final_kind = if pkind == PROP_INIT { PROP_METHOD } else { pkind }
                 props.push(ObjLitProp { kind: final_kind, key_name: key_name, key_expr: key_expr, val_expr: fn_expr_id })
             } else if self.cur.eat_kind(TK_COLON) {
-                let val_e = try self.parse_assign_expr(true)
+                let val_e = self.parse_assign_expr(true)?
                 props.push(ObjLitProp { kind: PROP_INIT, key_name: key_name, key_expr: key_expr, val_expr: val_e })
             } else {
                 // Shorthand `{ x }` or `{ x = 1 }` (for destructuring pattern conversion)
@@ -2098,7 +2105,7 @@ impl TsParser {
                 id_ex.text = key_name
                 let mut val_e = self.ast.add_expr(id_ex)
                 if self.cur.eat_kind(TK_ASSIGN) {
-                    let def_rhs = try self.parse_assign_expr(true)
+                    let def_rhs = self.parse_assign_expr(true)?
                     let mut aex = ExprNode.create(EX_ASSIGN, p_off)
                     aex.op = TK_ASSIGN
                     aex.a = val_e
@@ -2109,7 +2116,7 @@ impl TsParser {
             }
             if !self.cur.eat_kind(TK_COMMA) { break }
         }
-        let _ = try self.cur.expect_kind(TK_RBRACE, "'}'")
+        let _ = self.cur.expect_kind(TK_RBRACE, "'}'")?
         let mut ex = ExprNode.create(EX_OBJECT, open.offset)
         ex.obj_props = props
         return Ok(self.ast.add_expr(ex))

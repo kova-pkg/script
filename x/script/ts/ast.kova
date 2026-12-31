@@ -225,9 +225,9 @@ pub struct AstArena {
 
 impl AstArena {
     pub fn create() -> AstArena {
-        let tla = Vec[u8].with_capacity(1)
+        let mut tla = Vec[u8].with_capacity(1)
         tla.push(0)
-        let is_module = Vec[u8].with_capacity(1)
+        let mut is_module = Vec[u8].with_capacity(1)
         is_module.push(0)
         return AstArena {
             patterns: Vec[PatternNode].with_capacity(32),
@@ -242,41 +242,41 @@ impl AstArena {
         }
     }
 
-    pub fn add_pat(self, node: PatternNode) -> i32 {
+    pub fn add_pat(mut self, move node: PatternNode) -> i32 {
         let id = self.patterns.len() as i32
-        self.patterns.push(node)
+        self.patterns.push(move node)
         return id
     }
 
-    pub fn add_expr(self, node: ExprNode) -> i32 {
+    pub fn add_expr(mut self, move node: ExprNode) -> i32 {
         let id = self.exprs.len() as i32
-        self.exprs.push(node)
+        self.exprs.push(move node)
         return id
     }
 
-    pub fn add_stmt(self, node: StmtNode) -> i32 {
+    pub fn add_stmt(mut self, move node: StmtNode) -> i32 {
         let id = self.stmts.len() as i32
-        self.stmts.push(node)
+        self.stmts.push(move node)
         return id
     }
 
-    pub fn add_func(self, node: FuncDeclData) -> i32 {
+    pub fn add_func(mut self, move node: FuncDeclData) -> i32 {
         let id = self.funcs.len() as i32
-        self.funcs.push(node)
+        self.funcs.push(move node)
         return id
     }
 
-    pub fn add_class(self, node: ClassDeclData) -> i32 {
+    pub fn add_class(mut self, move node: ClassDeclData) -> i32 {
         let id = self.classes.len() as i32
-        self.classes.push(node)
+        self.classes.push(move node)
         return id
     }
 
-    pub fn simple_expr(self, kind: u8, offset: i32) -> i32 {
+    pub fn simple_expr(mut self, kind: u8, offset: i32) -> i32 {
         return self.add_expr(ExprNode.create(kind, offset))
     }
 
-    pub fn simple_stmt(self, kind: u8, offset: i32) -> i32 {
+    pub fn simple_stmt(mut self, kind: u8, offset: i32) -> i32 {
         return self.add_stmt(StmtNode.create(kind, offset))
     }
 }

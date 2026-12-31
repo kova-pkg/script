@@ -6,9 +6,10 @@ import builtins_collections
 import regexp_case
 import x.script.{RegisterVm, ScriptErrKind, ScriptError, Utf8Step, byte_slice_raw, check_is_ascii, push_utf8_codepoint, utf16_len, utf8_next}
 import std.collections.{Vec}
-import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_str_byte_at, keel_str_byte_len}
+import x.script.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_str_byte_at, keel_str_byte_len}
+import std.bytes.{ByteSize}
 import std.mem.{ArenaMgr}
-import std.regex.{RegexErr, RxRegex}
+import std.regex.{Regex, RegexErr}
 import std.text.{contains}
 
 // The fragment compiler follows std.regex's Thompson construction. ECMAScript
@@ -63,23 +64,24 @@ struct TaggedCompiler {
 
 impl TaggedCompiler {
     fn pos(self) -> i64 {
-        return self.cursor.get(0) ?? 0
+        return self.cursor.get_copy(0) ?? 0
     }
 
     fn group_count(self) -> i64 {
         return self.cursor.iter_get(1)
     }
 
-    fn set_group_count(self, count: i64) -> void {
+    fn set_group_count(mut self, count: i64) -> void {
         let _ = self.cursor.set(1, count)
     }
 
-    fn set_pos(self, value: i64) -> void {
+    fn set_pos(mut self, value: i64) -> void {
         let _ = self.cursor.set(0, value)
     }
 
-    fn advance(self, count: i64) -> void {
-        self.set_pos(self.pos() + count)
+    fn advance(mut self, count: i64) -> void {
+        let p = self.pos()
+        self.set_pos(p + count)
     }
 
     fn count(self) -> i64 {
@@ -87,14 +89,15 @@ impl TaggedCompiler {
     }
 
     fn peek(self) -> i64 {
-        return self.byte(self.pos())
+        let p = self.pos()
+        return self.byte(p)
     }
 
     fn byte(self, index: i64) -> i64 {
         return if index < self.length { unsafe { keel_str_byte_at(self.pattern, index) } } else { -1 }
     }
 
-    fn emit(self, op: i64, a: i64, b: i64) -> i64 {
+    fn emit(mut self, op: i64, a: i64, b: i64) -> i64 {
         let index = self.count()
         self.code.push(op)
         self.code.push(a)
@@ -102,28 +105,28 @@ impl TaggedCompiler {
         return index
     }
 
-    fn single(self, op: i64, operand: i64, repeatable: bool) -> TaggedFragment {
+    fn single(mut self, op: i64, operand: i64, repeatable: bool) -> TaggedFragment {
         let entry = self.emit(op, operand, 0)
         let edge = entry * 3 + 2
         return TaggedFragment { entry: entry, first: edge, repeatable: repeatable }
     }
 
-    fn patch(self, fragment: TaggedFragment, target: i64) -> void {
+    fn patch(mut self, fragment: TaggedFragment, target: i64) -> void {
         let mut edge = fragment.first
         while edge != 0 {
-            let next_edge = self.code.get(edge) ?? 0
+            let next_edge = self.code.get_copy(edge) ?? 0
             let _ = self.code.set(edge, target)
             edge = next_edge
         }
     }
 
-    fn append_pending(self, first: i64, second: i64) -> void {
+    fn append_pending(mut self, first: i64, second: i64) -> void {
         if first == 0 || second == 0 {
             return
         }
         let mut edge = first
         while true {
-            let next_edge = self.code.get(edge) ?? 0
+            let next_edge = self.code.get_copy(edge) ?? 0
             if next_edge == 0 {
                 break
             }
@@ -132,7 +135,7 @@ impl TaggedCompiler {
         let _ = self.code.set(edge, second)
     }
 
-    fn read_code(self) -> Result[i64, RegexErr] {
+    fn read_code(mut self) -> Result[i64, RegexErr] {
         if self.peek() != 92 {
             let scalar = regexp_code_point(self.pattern, self.pos(), self.length, self.unicode)
             self.advance(scalar.width)
@@ -174,7 +177,7 @@ impl TaggedCompiler {
         }
     }
 
-    fn read_class(self) -> Result[TaggedFragment, RegexErr] {
+    fn read_class(mut self) -> Result[TaggedFragment, RegexErr] {
         self.advance(1)
         let negated = self.peek() == 94
         if negated {
@@ -182,11 +185,11 @@ impl TaggedCompiler {
         }
         let first = self.count()
         while self.peek() >= 0 && self.peek() != 93 {
-            let low = try self.read_code()
+            let low = self.read_code()?
             let mut high = low
             if self.peek() == 45 && self.byte(self.pos() + 1) != 93 {
                 self.advance(1)
-                high = try self.read_code()
+                high = self.read_code()?
                 if low < 0 || high < 0 || high < low {
                     return Err(RegexErr.InvalidRange)
                 }
@@ -200,7 +203,7 @@ impl TaggedCompiler {
         return Ok(self.single(if negated { RX_OP_NOT_CLASS } else { RX_OP_CLASS }, first, true))
     }
 
-    fn atom(self, depth: i64) -> Result[TaggedFragment, RegexErr] {
+    fn atom(mut self, depth: i64) -> Result[TaggedFragment, RegexErr] {
         let token = self.peek()
         if token == 40 {
             if depth >= RX_MAX_GROUP_DEPTH {
@@ -218,7 +221,7 @@ impl TaggedCompiler {
                 if capture >= RX_MAX_GROUP_DEPTH { return Err(RegexErr.PatternTooComplex) }
                 self.set_group_count(capture + 1)
             }
-            let group = try self.alternation(depth + 1)
+            let group = self.alternation(depth + 1)?
             if self.peek() != 41 {
                 return Err(RegexErr.UnclosedGroup)
             }
@@ -243,11 +246,11 @@ impl TaggedCompiler {
         if token == 42 || token == 43 || token == 63 || token == 123 || token == 125 {
             return Err(RegexErr.InvalidQuantifier)
         }
-        let code = try self.read_code()
+        let code = self.read_code()?
         return Ok(self.single(RX_OP_LITERAL, code, true))
     }
 
-    fn read_number(self) -> Result[i64, RegexErr] {
+    fn read_number(mut self) -> Result[i64, RegexErr] {
         let start = self.pos()
         let mut value = 0
         while regex_digit(self.peek()) {
@@ -263,9 +266,9 @@ impl TaggedCompiler {
         return Ok(value)
     }
 
-    fn read_bounds(self) -> Result[RepeatBounds, RegexErr] {
+    fn read_bounds(mut self) -> Result[RepeatBounds, RegexErr] {
         self.advance(1)
-        let minimum = try self.read_number()
+        let minimum = self.read_number()?
         if self.peek() == 125 {
             self.advance(1)
             return Ok(RepeatBounds { minimum: minimum, maximum: minimum, unbounded: false })
@@ -278,7 +281,7 @@ impl TaggedCompiler {
             self.advance(1)
             return Ok(RepeatBounds { minimum: minimum, maximum: 0, unbounded: true })
         }
-        let maximum = try self.read_number()
+        let maximum = self.read_number()?
         if self.peek() != 125 || maximum < minimum {
             return Err(RegexErr.InvalidQuantifier)
         }
@@ -286,35 +289,35 @@ impl TaggedCompiler {
         return Ok(RepeatBounds { minimum: minimum, maximum: maximum, unbounded: false })
     }
 
-    fn empty_fragment(self) -> TaggedFragment {
+    fn empty_fragment(mut self) -> TaggedFragment {
         return self.single(RX_OP_JUMP, 0, true)
     }
 
-    fn copy_atom(self, source_start: i64, resume: i64, depth: i64, group_start: i64) -> Result[TaggedFragment, RegexErr] {
+    fn copy_atom(mut self, source_start: i64, resume: i64, depth: i64, group_start: i64) -> Result[TaggedFragment, RegexErr] {
         self.set_pos(source_start)
         let group_end = self.group_count()
         self.set_group_count(group_start)
-        let copy = try self.atom(depth)
+        let copy = self.atom(depth)?
         self.set_group_count(group_end)
         self.set_pos(resume)
         if self.count() > RX_MAX_INSTRUCTIONS { return Err(RegexErr.PatternTooComplex) }
         return Ok(copy)
     }
 
-    fn reset_groups(self, fragment: TaggedFragment, first: i64) -> TaggedFragment {
+    fn reset_groups(mut self, fragment: TaggedFragment, first: i64) -> TaggedFragment {
         let end = self.group_count()
         if first == end { return fragment }
         let entry = self.emit(RX_OP_CLEAR, (first << 8) | end, fragment.entry)
         return TaggedFragment { entry: entry, first: fragment.first, repeatable: true }
     }
 
-    fn repeat_branch(self, entry: i64, lazy: bool) -> TaggedFragment {
+    fn repeat_branch(mut self, entry: i64, lazy: bool) -> TaggedFragment {
         let fork = if lazy { self.emit(RX_OP_SPLIT, 0, entry) } else { self.emit(RX_OP_SPLIT, entry, 0) }
         let exit = fork * 3 + (if lazy { 1 } else { 2 })
         return TaggedFragment { entry: fork, first: exit, repeatable: true }
     }
 
-    fn build_repeat(self, atom: TaggedFragment, source_start: i64, resume: i64, depth: i64,
+    fn build_repeat(mut self, atom: TaggedFragment, source_start: i64, resume: i64, depth: i64,
         minimum: i64, maximum: i64, unbounded: bool, lazy: bool, group_start: i64) -> Result[TaggedFragment, RegexErr] {
         let copies = if unbounded { minimum + 1 } else { maximum }
         if copies > RX_MAX_REPEAT_COUNT { return Err(RegexErr.PatternTooComplex) }
@@ -322,7 +325,7 @@ impl TaggedCompiler {
         let mut result = self.empty_fragment()
         let mut made = 0
         while made < copies {
-            let copy = if made == 0 { atom } else { try self.copy_atom(source_start, resume, depth, group_start) }
+            let copy = if made == 0 { atom } else { self.copy_atom(source_start, resume, depth, group_start)? }
             let part = self.reset_groups(copy, group_start)
             let mut step = part
             if made >= minimum {
@@ -340,10 +343,10 @@ impl TaggedCompiler {
         return Ok(result)
     }
 
-    fn repeated(self, depth: i64) -> Result[TaggedFragment, RegexErr] {
+    fn repeated(mut self, depth: i64) -> Result[TaggedFragment, RegexErr] {
         let source_start = self.pos()
         let group_start = self.group_count()
-        let atom = try self.atom(depth)
+        let atom = self.atom(depth)?
         let token = self.peek()
         if token != 42 && token != 43 && token != 63 && token != 123 {
             return Ok(atom)
@@ -366,7 +369,7 @@ impl TaggedCompiler {
             self.advance(1)
             maximum = 1
         } else {
-            let bounds = try self.read_bounds()
+            let bounds = self.read_bounds()?
             minimum = bounds.minimum
             maximum = bounds.maximum
             unbounded = bounds.unbounded
@@ -376,13 +379,13 @@ impl TaggedCompiler {
         return self.build_repeat(atom, source_start, self.pos(), depth, minimum, maximum, unbounded, lazy, group_start)
     }
 
-    fn sequence(self, depth: i64) -> Result[TaggedFragment, RegexErr] {
+    fn sequence(mut self, depth: i64) -> Result[TaggedFragment, RegexErr] {
         if self.peek() < 0 || self.peek() == 41 || self.peek() == 124 {
             return Ok(self.empty_fragment())
         }
-        let mut sequence = try self.repeated(depth)
+        let mut sequence = self.repeated(depth)?
         while self.peek() >= 0 && self.peek() != 41 && self.peek() != 124 {
-            let tail = try self.repeated(depth)
+            let tail = self.repeated(depth)?
             self.patch(sequence, tail.entry)
             sequence = TaggedFragment {
                 entry: sequence.entry, first: tail.first, repeatable: true,
@@ -391,11 +394,11 @@ impl TaggedCompiler {
         return Ok(sequence)
     }
 
-    fn alternation(self, depth: i64) -> Result[TaggedFragment, RegexErr] {
-        let mut left = try self.sequence(depth)
+    fn alternation(mut self, depth: i64) -> Result[TaggedFragment, RegexErr] {
+        let mut left = self.sequence(depth)?
         while self.peek() == 124 {
             self.advance(1)
-            let right = try self.sequence(depth)
+            let right = self.sequence(depth)?
             let fork = self.emit(RX_OP_SPLIT, left.entry, right.entry)
             let first = if left.first == 0 {
                 right.first
@@ -433,7 +436,7 @@ struct TaggedRegex {
 }
 
 enum PreparedRegex {
-    Standard(RxRegex),
+    Standard(Regex),
     Tagged(TaggedRegex),
 }
 
@@ -485,44 +488,42 @@ fn compile_tagged(source: String, flags: String) -> Result[TaggedRegex, RegexErr
     let unicode = regexp_is_unicode(flags)
     let pattern = if unicode { source } else { legacy_pattern(source) }
     let length = unsafe { keel_str_byte_len(pattern) }
-    let cursor = Vec[i64].with_capacity(2)
-    defer cursor.destroy()
+    let mut cursor = Vec[i64].with_capacity(2)
     cursor.push(0)
     cursor.push(0)
-    let code = Vec[i64].with_capacity(length * 6 + 16)
-    errdefer code.destroy()
-    let compiler = TaggedCompiler { pattern: pattern, length: length, unicode: unicode, cursor: cursor, code: code }
-    let parsed = try compiler.alternation(0)
+    let mut code = Vec[i64].with_capacity(length * 6 + 16)
+    let mut compiler = TaggedCompiler { pattern: pattern, length: length, unicode: unicode, cursor: cursor, code: code }
+    let parsed = compiler.alternation(0)?
     if compiler.pos() != length { return Err(RegexErr.UnmatchedParen) }
     let accept = compiler.emit(RX_OP_MATCH, 0, 0)
     compiler.patch(parsed, accept)
     if compiler.count() > RX_MAX_INSTRUCTIONS { return Err(RegexErr.PatternTooComplex) }
+    let groups = compiler.group_count()
     return Ok(TaggedRegex {
-        code: code, entry: parsed.entry, groups: compiler.group_count(),
+        code: compiler.code, entry: parsed.entry, groups: groups,
         ignore_case: contains(flags, "i"), multiline: contains(flags, "m"), dot_all: contains(flags, "s"),
         unicode: unicode,
     })
 }
 
 fn prepare_regexp(pattern: String, flags: String, ascii_input: bool) -> Result[PreparedRegex, ScriptError] {
-    let backend = try regexp_backend_pattern(pattern)
+    let backend = regexp_backend_pattern(pattern)?
     // Use std.regex directly when ECMAScript's additional predicates and
     // capture bookkeeping do not change its result. Repeated global
     // searches need the tagged matcher's per-state fuel accounting.
     if ascii_input && backend != "" && check_is_ascii(backend) && !contains(flags, "g") && !contains(flags, "i") && !contains(flags, "m") && !contains(flags, "s") &&
         !contains(backend, "(") && !contains(backend, ".") && !contains(backend, "\\s") && !contains(backend, "\\S") &&
         !contains(backend, "?") && !contains(backend, "[]") {
-        if let Ok(regex) = RxRegex.compile(backend) { return Ok(PreparedRegex.Standard(regex)) }
+        if let Ok(regex) = Regex.compile(backend) { return Ok(PreparedRegex.Standard(move regex)) }
     }
     return match compile_tagged(backend, flags) {
-        Ok(regex) => Ok(PreparedRegex.Tagged(regex)),
+        Ok(regex) => Ok(PreparedRegex.Tagged(move regex)),
         Err(_) => Err(regex_syntax_error()),
     }
 }
 
 pub fn validate_regexp_pattern(pattern: String, flags: String) -> Result[void, ScriptError] {
-    let scratch = ArenaMgr.create(2 * 1024 * 1024)
-    defer scratch.destroy()
+    let scratch = ArenaMgr.create(ByteSize.b(2 * 1024 * 1024))
     let checked = with (mem: scratch) { prepare_regexp(pattern, flags, true) }
     return match checked {
         Ok(_) => Ok(void),
@@ -560,7 +561,7 @@ fn in_regex_range(code: i64, low: i64, high: i64, cases: RegexCase) -> bool {
 }
 
 impl TaggedRegex {
-    fn accepts(self, state: i64, scalar: i64, cases: RegexCase) -> bool {
+    fn accepts(mut self, state: i64, scalar: i64, cases: RegexCase) -> bool {
         let op = self.code.iter_get(state * 3)
         let operand = self.code.iter_get(state * 3 + 1)
         if op == RX_OP_LITERAL { return in_regex_range(scalar, operand, operand, cases) }
@@ -684,8 +685,8 @@ struct TaggedStates {
 
 impl TaggedStates {
     fn create(states: i64, width: i64) -> TaggedStates {
-        let seen = Vec[i64].with_capacity(states)
-        let tags = Vec[i64].with_capacity(states * width)
+        let mut seen = Vec[i64].with_capacity(states)
+        let mut tags = Vec[i64].with_capacity(states * width)
         let mut i = 0
         while i < states { seen.push(-1); i += 1 }
         i = 0
@@ -697,26 +698,13 @@ impl TaggedStates {
         }
     }
 
-    fn destroy(self) -> void {
-        let active = self.active
-        let origins = self.origins
-        let seen = self.seen
-        let tags = self.tags
-        let stack = self.stack
-        active.destroy()
-        origins.destroy()
-        seen.destroy()
-        tags.destroy()
-        stack.destroy()
-    }
-
-    fn schedule(self, state: i64, parent: i64) -> void {
+    fn schedule(mut self, state: i64, parent: i64) -> void {
         self.stack.push(RegexThread { state: state, parent: parent })
     }
 
     // At the same input position all paths reaching a state have the same
     // possible suffixes. Only the highest-priority path's tags can win.
-    fn add(self, code: Vec[i64], entry: i64, origin: i64, pos: MatchPosition, seed: Vec[i64], seed_state: i64) -> i64 {
+    fn add(mut self, code: Vec[i64], entry: i64, origin: i64, pos: MatchPosition, seed: []i64, seed_state: i64) -> i64 {
         let mut visited = 0
         self.schedule(entry, -1)
         while let Some(thread) = self.stack.pop() {
@@ -728,7 +716,7 @@ impl TaggedStates {
             let mut i = 0
             while i < self.width {
                 let tag = if thread.parent >= 0 { self.tags.iter_get(thread.parent * self.width + i) }
-                    else if seed_state >= 0 { seed.iter_get(seed_state * self.width + i) }
+                    else if seed_state >= 0 { seed[seed_state * self.width + i] }
                     else { -1 }
                 let _ = self.tags.set(row + i, tag)
                 i += 1
@@ -761,25 +749,23 @@ impl TaggedStates {
     }
 }
 
-fn tagged_find(vm: RegisterVm, regex: TaggedRegex, text: String, from: i64, sticky: bool,
-    groups: Vec[CaptureSpan]) -> Result[Option[RegExpMatch], ScriptError] {
+fn tagged_find(mut vm: RegisterVm, mut regex: TaggedRegex, text: String, from: i64, sticky: bool,
+    move in_groups: Vec[CaptureSpan]) -> Result[Option[RegExpMatch], ScriptError] {
+    let mut groups = move in_groups
     let states = regex.code.len() / 3
     let width = regex.groups * 2
-    let first = TaggedStates.create(states, width)
-    let second = TaggedStates.create(states, width)
-    defer first.destroy()
-    defer second.destroy()
-    let mut current = first
-    let mut next = second
+    let mut current = TaggedStates.create(states, width)
+    let mut next = TaggedStates.create(states, width)
     let length = unsafe { keel_str_byte_len(text) }
     let mut begin = -1
     let mut end = -1
     let mut character = match_character(text, from, length, regex.unicode)
     let mut pos = position_at(text, from, length, regex.multiline, character.code)
+    let empty_seed: Vec[i64] = Vec[i64].new()
     while (pos.offset >> 1) <= length {
         let mut cost = 1
         if begin < 0 && (!sticky || pos.offset == from) {
-            cost += current.add(regex.code, regex.entry, pos.offset, pos, current.tags, -1)
+            cost += current.add(regex.code, regex.entry, pos.offset, pos, empty_seed.as_slice(), -1)
         }
         cost += current.active.len()
         let scalar = character.code
@@ -811,51 +797,49 @@ fn tagged_find(vm: RegisterVm, regex: TaggedRegex, text: String, from: i64, stic
             }
             if scalar >= 0 && regex.accepts(state, scalar, cases) {
                 let target = regex.code.iter_get(state * 3 + 2)
-                cost += next.add(regex.code, target, origin, advance, current.tags, state)
+                cost += next.add(regex.code, target, origin, advance, current.tags.as_slice(), state)
             }
             i += 1
         }
-        try vm.realm.consume_fuel(cost)
+        vm.realm.consume_fuel(cost)?
         if scalar < 0 || (next.active.len() == 0 && (begin >= 0 || sticky)) { break }
-        let tmp = current
-        current = next
-        next = tmp
+        let tmp = move current
+        current = move next
+        next = move tmp
         pos = advance
     }
     if begin < 0 { return Ok(None) }
-    return Ok(Some(RegExpMatch { start: begin, end: end, groups: groups }))
+    return Ok(Some(RegExpMatch { start: begin, end: end, groups: move groups }))
 }
 
-fn find_prepared_regexp(vm: RegisterVm, pattern: String, flags: String, text: String,
-    from: i64, sticky: bool, groups: Vec[CaptureSpan]) -> Result[Option[RegExpMatch], ScriptError] {
+fn find_prepared_regexp(mut vm: RegisterVm, pattern: String, flags: String, text: String,
+    from: i64, sticky: bool, move groups: Vec[CaptureSpan]) -> Result[Option[RegExpMatch], ScriptError] {
     let ascii_input = !contains(flags, "g") && check_is_ascii(text)
-    match try prepare_regexp(pattern, flags, ascii_input) {
+    match prepare_regexp(pattern, flags, ascii_input)? {
         PreparedRegex.Standard(regex) => {
-            defer regex.destroy()
             if let Some(found) = regex.find_at(text, from >> 1) {
                 if !sticky || (found.start << 1) == from {
-                    return Ok(Some(RegExpMatch { start: found.start << 1, end: found.end << 1, groups: groups }))
+                    return Ok(Some(RegExpMatch { start: found.start << 1, end: found.end << 1, groups: move groups }))
                 }
             }
             return Ok(None)
         },
-        PreparedRegex.Tagged(regex) => {
-            let code = regex.code
-            defer code.destroy()
-            return tagged_find(vm, regex, text, from, sticky, groups)
+        PreparedRegex.Tagged(mut regex) => {
+            return tagged_find(mut vm, mut regex, text, from, sticky, move groups)
         },
     }
 }
 
-pub fn exec_regexp_match_first(vm: RegisterVm, pattern: String, flags: String, text: String,
-    from: i64, sticky: bool, groups: Vec[CaptureSpan]) -> Result[Option[RegExpMatch], ScriptError] {
+pub fn exec_regexp_match_first(mut vm: RegisterVm, pattern: String, flags: String, text: String,
+    from: i64, sticky: bool, move in_groups: Vec[CaptureSpan]) -> Result[Option[RegExpMatch], ScriptError] {
+    let mut groups = move in_groups
     // Capture spans contain offsets only. Their storage stays with the caller.
     groups.reserve(RX_MAX_GROUP_DEPTH)
-    let scratch = ArenaMgr.create(48 * 1024 * 1024)
-    defer scratch.destroy()
-    let matched = with (mem: scratch) { find_prepared_regexp(vm, pattern, flags, text, from, sticky, groups) }
+    let scratch = ArenaMgr.create(ByteSize.b(48 * 1024 * 1024))
+    let matched = with (mem: scratch) { find_prepared_regexp(mut vm, pattern, flags, text, from, sticky, move groups) }
     return match matched {
-        Ok(value) => Ok(value),
+        Ok(Some(m)) => Ok(Some(RegExpMatch { start: m.start, end: m.end, groups: m.groups.clone() })),
+        Ok(None) => Ok(None),
         Err(err) => Err(ScriptError.runtime(err.kind, err.name, "" + err.message)),
     }
 }

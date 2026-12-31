@@ -22,24 +22,24 @@ import x.script.{
 import std.collections.{HashMap, Vec}
 import std.fmt.{fmt_i64}
 import std.json.{JsonBuilder}
-import std.internal.rt.{byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_buf_push_str, keel_str_byte_at, keel_str_byte_len}
+import x.script.{byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_buf_push_str, keel_str_byte_at, keel_str_byte_len}
 import std.math.{abs_f64, is_inf, is_nan}
 import std.mem.{ArenaMgr}
 
-extern "c" fn copysign(magnitude: f64, sign: f64) -> f64
+extern "C" fn copysign(magnitude: f64, sign: f64) -> f64
 
 // ============================================================================
 // 1. Ordered Map / WeakMap / Set / WeakSet + ES2025 Set Algebra + ES2026 Upsert
 // ============================================================================
 
-pub fn alloc_map_like(vm: RegisterVm, is_set: bool, is_weak: bool, init_arg: ScriptValue) -> Result[ScriptValue, ScriptError] {
+pub fn alloc_map_like(mut vm: RegisterVm, is_set: bool, is_weak: bool, init_arg: ScriptValue) -> Result[ScriptValue, ScriptError] {
     let midx = vm.realm.maps.len() as u32
     let proto_slot = if is_set {
         if is_weak { CNT_PROTO_WEAKSET } else { CNT_PROTO_SET }
     } else {
         if is_weak { CNT_PROTO_WEAKMAP } else { CNT_PROTO_MAP }
     }
-    let oid = try vm.realm.alloc_object_with_proto(vm.realm.counter(proto_slot), EXOTIC_MAP, midx)
+    let oid = vm.realm.alloc_object_with_proto(vm.realm.counter(proto_slot), EXOTIC_MAP, midx)?
     vm.realm.maps.push(OrderedMapCell {
         is_set: is_set,
         is_weak: is_weak,
@@ -48,24 +48,26 @@ pub fn alloc_map_like(vm: RegisterVm, is_set: bool, is_weak: bool, init_arg: Scr
     })
     let map_val = ScriptValue.from_object(oid)
     if !init_arg.is_nullish() {
-        let iter_v = try vm.lang.get_iterator(vm, init_arg, false)
+        let lang = vm.lang
+        let iter_v = lang.get_iterator(mut vm, init_arg, false)?
         while true {
-            try vm.realm.consume_fuel(1)
-            let step = try vm.lang.iter_next(vm, iter_v)
+            vm.realm.consume_fuel(1)?
+            let step = lang.iter_next(mut vm, iter_v)?
             if step.done { break }
             if is_set {
-                try map_cell_put(vm, oid, step.value, step.value)
+                let mut sv = step.value
+                map_cell_put(mut vm, oid, mut sv, sv)?
             } else {
-                let k = try vm.lang.get_elem(vm, step.value, ScriptValue.from_i64(0))
-                let v = try vm.lang.get_elem(vm, step.value, ScriptValue.from_i64(1))
-                try map_cell_put(vm, oid, k, v)
+                let mut k = lang.get_elem(mut vm, step.value, ScriptValue.from_i64(0))?
+                let v = lang.get_elem(mut vm, step.value, ScriptValue.from_i64(1))?
+                map_cell_put(mut vm, oid, mut k, v)?
             }
         }
     }
     return Ok(map_val)
 }
 
-pub fn check_weak_key(vm: RegisterVm, key: ScriptValue) -> Result[void, ScriptError] {
+pub fn check_weak_key(mut vm: RegisterVm, key: ScriptValue) -> Result[void, ScriptError] {
     if key.is_object() { return Ok(void) }
     if key.is_symbol() {
         if let None = vm.realm.atoms.symbol_key_for(key.aux) { return Ok(void) }
@@ -85,53 +87,51 @@ pub fn map_find_index(mc: OrderedMapCell, key: ScriptValue) -> i64 {
     return -1
 }
 
-pub fn map_cell_put(vm: RegisterVm, obj_id: u32, mut key: ScriptValue, val: ScriptValue) -> Result[void, ScriptError] {
-    let obj = vm.realm.objects.iter_get(obj_id as i64)
-    if obj.exotic_kind != EXOTIC_MAP {
+pub fn map_cell_put(mut vm: RegisterVm, obj_id: u32, mut key: ScriptValue, val: ScriptValue) -> Result[void, ScriptError] {
+    let exotic_kind = vm.realm.objects.as_slice()[obj_id as i64].exotic_kind
+    let exotic_idx = vm.realm.objects.as_slice()[obj_id as i64].exotic_idx as i64
+    if exotic_kind != EXOTIC_MAP {
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Method requires a Map or Set receiver"))
     }
-    let mut mc = vm.realm.maps.iter_get(obj.exotic_idx as i64)
-    if mc.is_weak {
-        try check_weak_key(vm, key)
+    if vm.realm.maps.as_slice()[exotic_idx].is_weak {
+        check_weak_key(mut vm, key)?
     }
     // Canonicalize -0.0 to +0.0 per Map/Set specification.
     if key.is_number() && key.as_f64() == 0.0 {
         key = ScriptValue.from_i64(0)
     }
-    let idx = map_find_index(mc, key)
+    let idx = map_find_index(vm.realm.maps.as_slice()[exotic_idx], key)
     if idx >= 0 {
-        let existing = mc.entries.iter_get(idx)
-        let _ = mc.entries.set(idx, MapPair { alive: true, key: existing.key, val: val })
+        let existing_key = vm.realm.maps.as_slice()[exotic_idx].entries.as_slice()[idx].key
+        let _ = vm.realm.maps.as_mut_slice()[exotic_idx].entries.set(idx, MapPair { alive: true, key: existing_key, val: val })
     } else {
-        mc.entries.push(MapPair { alive: true, key: key, val: val })
-        mc.live_len += 1
+        vm.realm.maps.as_mut_slice()[exotic_idx].entries.push(MapPair { alive: true, key: key, val: val })
+        vm.realm.maps.as_mut_slice()[exotic_idx].live_len += 1
     }
-    let _ = vm.realm.maps.set(obj.exotic_idx as i64, mc)
     return Ok(void)
 }
 
-pub fn map_cell_get(vm: RegisterVm, obj_id: u32, key: ScriptValue) -> Result[Option[ScriptValue], ScriptError] {
-    let obj = vm.realm.objects.iter_get(obj_id as i64)
-    if obj.exotic_kind != EXOTIC_MAP {
+pub fn map_cell_get(mut vm: RegisterVm, obj_id: u32, key: ScriptValue) -> Result[Option[ScriptValue], ScriptError] {
+    let exotic_kind = vm.realm.objects.as_slice()[obj_id as i64].exotic_kind
+    let exotic_idx = vm.realm.objects.as_slice()[obj_id as i64].exotic_idx as i64
+    if exotic_kind != EXOTIC_MAP {
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Method requires a Map or Set receiver"))
     }
-    let mc = vm.realm.maps.iter_get(obj.exotic_idx as i64)
-    let idx = map_find_index(mc, key)
+    let idx = map_find_index(vm.realm.maps.as_slice()[exotic_idx], key)
     if idx < 0 { return Ok(None) }
-    return Ok(Some(mc.entries.iter_get(idx).val))
+    return Ok(Some(vm.realm.maps.as_slice()[exotic_idx].entries.as_slice()[idx].val))
 }
 
-pub fn map_cell_delete(vm: RegisterVm, obj_id: u32, key: ScriptValue) -> Result[bool, ScriptError] {
-    let obj = vm.realm.objects.iter_get(obj_id as i64)
-    if obj.exotic_kind != EXOTIC_MAP {
+pub fn map_cell_delete(mut vm: RegisterVm, obj_id: u32, key: ScriptValue) -> Result[bool, ScriptError] {
+    let exotic_kind = vm.realm.objects.as_slice()[obj_id as i64].exotic_kind
+    let exotic_idx = vm.realm.objects.as_slice()[obj_id as i64].exotic_idx as i64
+    if exotic_kind != EXOTIC_MAP {
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Method requires a Map or Set receiver"))
     }
-    let mut mc = vm.realm.maps.iter_get(obj.exotic_idx as i64)
-    let idx = map_find_index(mc, key)
+    let idx = map_find_index(vm.realm.maps.as_slice()[exotic_idx], key)
     if idx < 0 { return Ok(false) }
-    let _ = mc.entries.set(idx, MapPair { alive: false, key: ScriptValue.undefined(), val: ScriptValue.undefined() })
-    mc.live_len -= 1
-    let _ = vm.realm.maps.set(obj.exotic_idx as i64, mc)
+    let _ = vm.realm.maps.as_mut_slice()[exotic_idx].entries.set(idx, MapPair { alive: false, key: ScriptValue.undefined(), val: ScriptValue.undefined() })
+    vm.realm.maps.as_mut_slice()[exotic_idx].live_len -= 1
     return Ok(true)
 }
 
@@ -143,25 +143,23 @@ pub struct SetLike {
     pub keys: ScriptValue,
 }
 
-fn set_like_has(vm: RegisterVm, other: SetLike, value: ScriptValue) -> Result[bool, ScriptError] {
-    let args = Vec[ScriptValue].with_capacity(1)
-    defer args.destroy()
+fn set_like_has(mut vm: RegisterVm, other: SetLike, value: ScriptValue) -> Result[bool, ScriptError] {
+    let mut args = Vec[ScriptValue].with_capacity(1)
     args.push(value)
-    let result = try vm.call_value(other.has, other.object, args)
+    let result = vm.call_value(other.has, other.object, args)?
     return Ok(vm.lang.is_truthy(vm.realm, result))
 }
 
-fn set_like_keys(vm: RegisterVm, other: SetLike) -> Result[ScriptValue, ScriptError] {
-    let empty = Vec[ScriptValue].new()
-    defer empty.destroy()
-    let iter = try vm.call_value(other.keys, other.object, empty)
+fn set_like_keys(mut vm: RegisterVm, other: SetLike) -> Result[ScriptValue, ScriptError] {
+    let mut empty = Vec[ScriptValue].new()
+    let iter = vm.call_value(other.keys, other.object, empty)?
     if !iter.is_object() {
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Set-like keys() must return an iterator"))
     }
     return Ok(iter)
 }
 
-pub fn exec_set_algebra(vm: RegisterVm, bid: i64, set: OrderedMapCell, other: SetLike) -> Result[ScriptValue, ScriptError] {
+pub fn exec_set_algebra(mut vm: RegisterVm, bid: i64, set: OrderedMapCell, other: SetLike) -> Result[ScriptValue, ScriptError] {
     let smaller = (set.live_len as f64) <= other.size
     if (bid == BI_SET_IS_SUBSET_OF && !smaller) ||
         (bid == BI_SET_IS_SUPERSET_OF && (set.live_len as f64) < other.size) {
@@ -169,52 +167,56 @@ pub fn exec_set_algebra(vm: RegisterVm, bid: i64, set: OrderedMapCell, other: Se
     }
 
     let predicate = bid >= BI_SET_IS_SUBSET_OF
-    let output = if predicate { ScriptValue.undefined() } else { try alloc_map_like(vm, true, false, ScriptValue.undefined()) }
+    let output = if predicate { ScriptValue.undefined() } else { alloc_map_like(vm, true, false, ScriptValue.undefined())? }
     let scan_receiver = bid == BI_SET_IS_SUBSET_OF || (smaller && (bid == BI_SET_INTERSECTION ||
         bid == BI_SET_DIFFERENCE || bid == BI_SET_IS_DISJOINT_FROM))
 
     if scan_receiver {
         let mut i = 0
         while i < set.entries.len() {
-            try vm.realm.consume_fuel(1)
+            vm.realm.consume_fuel(1)?
             let entry = set.entries.iter_get(i)
             i += 1
             if !entry.alive { continue }
-            let present = try set_like_has(vm, other, entry.key)
+            let present = set_like_has(mut vm, other, entry.key)?
             if (bid == BI_SET_IS_SUBSET_OF && !present) || (bid == BI_SET_IS_DISJOINT_FROM && present) {
                 return Ok(ScriptValue.from_bool(false))
             }
             if (bid == BI_SET_INTERSECTION && present) || (bid == BI_SET_DIFFERENCE && !present) {
-                try map_cell_put(vm, output.obj_id(), entry.key, entry.key)
+                let mut ek = entry.key
+                map_cell_put(mut vm, output.obj_id(), mut ek, ek)?
             }
         }
     } else {
         if bid == BI_SET_UNION || bid == BI_SET_DIFFERENCE || bid == BI_SET_SYM_DIFFERENCE {
             let mut i = 0
             while i < set.entries.len() {
-                try vm.realm.consume_fuel(1)
+                vm.realm.consume_fuel(1)?
                 let entry = set.entries.iter_get(i)
-                if entry.alive { try map_cell_put(vm, output.obj_id(), entry.key, entry.key) }
+                if entry.alive {
+                    let mut ek = entry.key
+                    map_cell_put(mut vm, output.obj_id(), mut ek, ek)?
+                }
                 i += 1
             }
         }
-        let iter = try set_like_keys(vm, other)
-        let next = try vm.get_prop_fast_or_slow(iter, ATOM_NEXT, -1)
+        let iter = set_like_keys(mut vm, other)?
+        let next = vm.get_prop_fast_or_slow(iter, ATOM_NEXT, -1)?
         while true {
-            try vm.realm.consume_fuel(1)
-            let step = try step_script_iterator(vm, iter, next)
+            vm.realm.consume_fuel(1)?
+            let step = step_script_iterator(mut vm, iter, next)?
             if step.done { break }
-            let key = step.value
+            let mut key = step.value
             let present = map_find_index(set, key) >= 0
             if (bid == BI_SET_IS_SUPERSET_OF && !present) || (bid == BI_SET_IS_DISJOINT_FROM && present) {
-                try close_iterator(vm, iter)
+                close_iterator(mut vm, iter)?
                 return Ok(ScriptValue.from_bool(false))
             }
             if bid == BI_SET_UNION || (bid == BI_SET_INTERSECTION && present) ||
                 (bid == BI_SET_SYM_DIFFERENCE && !present) {
-                try map_cell_put(vm, output.obj_id(), key, key)
+                map_cell_put(mut vm, output.obj_id(), mut key, key)?
             } else if bid == BI_SET_DIFFERENCE || bid == BI_SET_SYM_DIFFERENCE {
-                let _ = try map_cell_delete(vm, output.obj_id(), key)
+                let _ = map_cell_delete(mut vm, output.obj_id(), key)?
             }
         }
     }
@@ -225,273 +227,252 @@ pub fn exec_set_algebra(vm: RegisterVm, bid: i64, set: OrderedMapCell, other: Se
 // 2. ES2025 Lazy Iterator Helpers & ES2026 Iterator.concat
 // ============================================================================
 
-pub fn alloc_iterator_obj(vm: RegisterVm, cell: IteratorCell) -> Result[ScriptValue, ScriptError] {
+pub fn alloc_iterator_obj(mut vm: RegisterVm, move cell: IteratorCell) -> Result[ScriptValue, ScriptError] {
     let idx = vm.realm.iterators.len() as u32
-    let sources = cell.sources
-    errdefer sources.destroy()
-    let oid = try vm.realm.alloc_object_with_proto(vm.realm.counter(CNT_PROTO_ITERATOR), EXOTIC_ITERATOR, idx)
-    vm.realm.iterators.push(cell)
+    let proto_id = vm.realm.counter(CNT_PROTO_ITERATOR)
+    let oid = vm.realm.alloc_object_with_proto(proto_id, EXOTIC_ITERATOR, idx)?
+    vm.realm.iterators.push(move cell)
     return Ok(ScriptValue.from_object(oid))
 }
 
-pub fn iterator_from_value(vm: RegisterVm, value: ScriptValue) -> Result[ScriptValue, ScriptError] {
+pub fn iterator_from_value(mut vm: RegisterVm, value: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    let lang = vm.lang
     if !value.is_object() {
-        return vm.lang.get_iterator(vm, value, false)
+        return lang.get_iterator(mut vm, value, false)
     }
-    let obj = vm.realm.objects.iter_get(value.obj_id() as i64)
-    if obj.exotic_kind == EXOTIC_ITERATOR {
+    let exotic_kind = vm.realm.objects.as_slice()[value.obj_id() as i64].exotic_kind
+    if exotic_kind == EXOTIC_ITERATOR {
         return Ok(value)
     }
-    let method = try vm.get_prop_fast_or_slow(value, symbol_to_prop_key(SYM_ITERATOR), -1)
+    let method = vm.get_prop_fast_or_slow(value, symbol_to_prop_key(SYM_ITERATOR), -1)?
     let iter = if !method.is_nullish() {
-        let empty = Vec[ScriptValue].new()
-        defer empty.destroy()
-        try vm.call_value(method, value, empty)
-    } else if obj.exotic_kind == EXOTIC_TYPED_ARRAY {
-        try vm.lang.get_iterator(vm, value, false)
+        let mut empty = Vec[ScriptValue].new()
+        vm.call_value(method, value, empty)?
+    } else if exotic_kind == EXOTIC_TYPED_ARRAY {
+        lang.get_iterator(mut vm, value, false)?
     } else {
         value
     }
     if !iter.is_object() {
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Iterator is not an object"))
     }
-    if vm.realm.objects.iter_get(iter.obj_id() as i64).exotic_kind == EXOTIC_ITERATOR {
+    if vm.realm.objects.as_slice()[iter.obj_id() as i64].exotic_kind == EXOTIC_ITERATOR {
         return Ok(iter)
     }
-    let next = try vm.get_prop_fast_or_slow(iter, ATOM_NEXT, -1)
-    return alloc_iterator_obj(vm, IteratorCell {
+    let next = vm.get_prop_fast_or_slow(iter, ATOM_NEXT, -1)?
+    return alloc_iterator_obj(mut vm, IteratorCell {
         kind: ITER_WRAPPED, done: false, index: 0, step_count: 0, limit: 0,
         target: iter, fn_val: next, inner_iter: ScriptValue.undefined(), sources: Vec[ScriptValue].new(),
     })
 }
 
-pub fn step_script_iterator(vm: RegisterVm, iter: ScriptValue, next: ScriptValue) -> Result[IterStepResult, ScriptError] {
-    let empty = Vec[ScriptValue].new()
-    defer empty.destroy()
-    return vm.unpack_iterator_result(try vm.call_value(next, iter, empty))
+pub fn step_script_iterator(mut vm: RegisterVm, iter: ScriptValue, next: ScriptValue) -> Result[IterStepResult, ScriptError] {
+    let mut empty = Vec[ScriptValue].new()
+    let step_val = vm.call_value(next, iter, empty)?
+    return vm.unpack_iterator_result(step_val)
 }
 
-pub fn close_iterator(vm: RegisterVm, iter: ScriptValue) -> Result[void, ScriptError] {
+pub fn close_iterator(mut vm: RegisterVm, iter: ScriptValue) -> Result[void, ScriptError] {
     return vm.close_iterator(iter)
 }
 
-pub fn step_exotic_iterator(vm: RegisterVm, iter_oid: u32) -> Result[IterStepResult, ScriptError] {
-    let obj = vm.realm.objects.iter_get(iter_oid as i64)
-    let mut it = vm.realm.iterators.iter_get(obj.exotic_idx as i64)
-    if it.done {
+pub fn step_exotic_iterator(mut vm: RegisterVm, iter_oid: u32) -> Result[IterStepResult, ScriptError] {
+    let it_idx = vm.realm.objects.as_slice()[iter_oid as i64].exotic_idx as i64
+    let it_done = vm.realm.iterators.as_slice()[it_idx].done
+    if it_done {
         return Ok(IterStepResult { value: ScriptValue.undefined(), done: true })
     }
+    let it_kind = vm.realm.iterators.as_slice()[it_idx].kind
+    let it_target = vm.realm.iterators.as_slice()[it_idx].target
+    let it_fn = vm.realm.iterators.as_slice()[it_idx].fn_val
 
-    if it.kind == ITER_GENERATOR {
-        return vm.step_generator(it.target.obj_id(), ScriptValue.undefined(), 0)
+    if it_kind == ITER_GENERATOR {
+        return vm.step_generator(it_target.obj_id(), ScriptValue.undefined(), 0)
     }
-    if it.kind == ITER_WRAPPED {
-        return step_script_iterator(vm, it.target, it.fn_val)
+    if it_kind == ITER_WRAPPED {
+        return step_script_iterator(mut vm, it_target, it_fn)
     }
 
-    if it.kind == ITER_ARRAY_VALUES || it.kind == ITER_ARRAY_KEYS || it.kind == ITER_ARRAY_ENTRIES {
-        let arr_obj = vm.realm.objects.iter_get(it.target.obj_id() as i64)
-        let idx = it.index
-        if idx >= arr_obj.elements.len() {
-            it.done = true
-            let _ = vm.realm.iterators.set(obj.exotic_idx as i64, it)
+    if it_kind == ITER_ARRAY_VALUES || it_kind == ITER_ARRAY_KEYS || it_kind == ITER_ARRAY_ENTRIES {
+        let arr_id = it_target.obj_id() as i64
+        let idx = vm.realm.iterators.as_slice()[it_idx].index
+        if idx >= vm.realm.objects.as_slice()[arr_id].elements.len() {
+            vm.realm.iterators.as_mut_slice()[it_idx].done = true
             return Ok(IterStepResult { value: ScriptValue.undefined(), done: true })
         }
-        it.index = idx + 1
-        let _ = vm.realm.iterators.set(obj.exotic_idx as i64, it)
-        let elem = arr_obj.elements.iter_get(idx)
-        if it.kind == ITER_ARRAY_VALUES {
+        vm.realm.iterators.as_mut_slice()[it_idx].index = idx + 1
+        let elem = vm.realm.objects.as_slice()[arr_id].elements.iter_get(idx)
+        if it_kind == ITER_ARRAY_VALUES {
             return Ok(IterStepResult { value: elem, done: false })
         }
-        if it.kind == ITER_ARRAY_KEYS {
+        if it_kind == ITER_ARRAY_KEYS {
             return Ok(IterStepResult { value: ScriptValue.from_i64(idx), done: false })
         }
-        let pair_id = try vm.realm.alloc_array(2)
-        let mut pobj = vm.realm.objects.iter_get(pair_id as i64)
-        pobj.elements.push(ScriptValue.from_i64(idx))
-        pobj.elements.push(elem)
-        vm.realm.update_object(pair_id, pobj)
+        let pair_id = vm.realm.alloc_array(2)?
+        vm.realm.objects.as_mut_slice()[pair_id as i64].elements.push(ScriptValue.from_i64(idx))
+        vm.realm.objects.as_mut_slice()[pair_id as i64].elements.push(elem)
         return Ok(IterStepResult { value: ScriptValue.from_object(pair_id), done: false })
     }
 
-    if it.kind == ITER_STRING_CHARS {
-        let s = vm.realm.atoms.resolve(it.target.atom_id())
+    if it_kind == ITER_STRING_CHARS {
+        let s = vm.realm.atoms.resolve(it_target.atom_id())
         let slen = unsafe { keel_str_byte_len(s) }
-        if it.index >= slen {
-            it.done = true
-            let _ = vm.realm.iterators.set(obj.exotic_idx as i64, it)
+        let cur_idx = vm.realm.iterators.as_slice()[it_idx].index
+        if cur_idx >= slen {
+            vm.realm.iterators.as_mut_slice()[it_idx].done = true
             return Ok(IterStepResult { value: ScriptValue.undefined(), done: true })
         }
-        let step = utf8_next(s, it.index, slen)
-        let ch_str = byte_slice_raw(s, it.index, it.index + step.width)
-        it.index += step.width
-        let _ = vm.realm.iterators.set(obj.exotic_idx as i64, it)
-        return Ok(IterStepResult { value: ScriptValue.from_atom(vm.realm.atoms.intern(ch_str)), done: false })
+        let step = utf8_next(s, cur_idx, slen)
+        let ch_str = byte_slice_raw(s, cur_idx, cur_idx + step.width)
+        vm.realm.iterators.as_mut_slice()[it_idx].index = cur_idx + step.width
+        let ch_atom = vm.realm.atoms.intern(ch_str)
+        return Ok(IterStepResult { value: ScriptValue.from_atom(ch_atom), done: false })
     }
 
-    if it.kind == ITER_MAP_ENTRIES || it.kind == ITER_MAP_KEYS || it.kind == ITER_MAP_VALUES || it.kind == ITER_SET_VALUES {
-        let mobj = vm.realm.objects.iter_get(it.target.obj_id() as i64)
-        let mc = vm.realm.maps.iter_get(mobj.exotic_idx as i64)
-        let mut idx = it.index
-        while idx < mc.entries.len() {
-            let p = mc.entries.iter_get(idx)
+    if it_kind == ITER_MAP_ENTRIES || it_kind == ITER_MAP_KEYS || it_kind == ITER_MAP_VALUES || it_kind == ITER_SET_VALUES {
+        let midx = vm.realm.objects.as_slice()[it_target.obj_id() as i64].exotic_idx as i64
+        let entries_len = vm.realm.maps.as_slice()[midx].entries.len()
+        let mut idx = vm.realm.iterators.as_slice()[it_idx].index
+        while idx < entries_len {
+            let p = vm.realm.maps.as_slice()[midx].entries.iter_get(idx)
             idx += 1
             if p.alive {
-                it.index = idx
-                let _ = vm.realm.iterators.set(obj.exotic_idx as i64, it)
-                if it.kind == ITER_MAP_KEYS || it.kind == ITER_SET_VALUES {
+                vm.realm.iterators.as_mut_slice()[it_idx].index = idx
+                if it_kind == ITER_MAP_KEYS || it_kind == ITER_SET_VALUES {
                     return Ok(IterStepResult { value: p.key, done: false })
                 }
-                if it.kind == ITER_MAP_VALUES {
+                if it_kind == ITER_MAP_VALUES {
                     return Ok(IterStepResult { value: p.val, done: false })
                 }
-                let pair_id = try vm.realm.alloc_array(2)
-                let mut pobj = vm.realm.objects.iter_get(pair_id as i64)
-                pobj.elements.push(p.key)
-                pobj.elements.push(p.val)
-                vm.realm.update_object(pair_id, pobj)
+                let pair_id = vm.realm.alloc_array(2)?
+                vm.realm.objects.as_mut_slice()[pair_id as i64].elements.push(p.key)
+                vm.realm.objects.as_mut_slice()[pair_id as i64].elements.push(p.val)
                 return Ok(IterStepResult { value: ScriptValue.from_object(pair_id), done: false })
             }
         }
-        it.done = true
-        let _ = vm.realm.iterators.set(obj.exotic_idx as i64, it)
+        vm.realm.iterators.as_mut_slice()[it_idx].done = true
         return Ok(IterStepResult { value: ScriptValue.undefined(), done: true })
     }
 
-    if it.kind == ITER_HELPER_MAP {
-        let step = try vm.lang.iter_next(vm, it.target)
+    let lang = vm.lang
+    if it_kind == ITER_HELPER_MAP {
+        let step = lang.iter_next(mut vm, it_target)?
         if step.done {
-            let mut cur = vm.realm.iterators.iter_get(obj.exotic_idx as i64)
-            cur.done = true
-            let _ = vm.realm.iterators.set(obj.exotic_idx as i64, cur)
+            vm.realm.iterators.as_mut_slice()[it_idx].done = true
             return Ok(step)
         }
-        let cnt = it.step_count
-        it.step_count = cnt + 1
-        let _ = vm.realm.iterators.set(obj.exotic_idx as i64, it)
-        let cargs = Vec[ScriptValue].with_capacity(2)
-        defer cargs.destroy()
+        let cnt = vm.realm.iterators.as_slice()[it_idx].step_count
+        vm.realm.iterators.as_mut_slice()[it_idx].step_count = cnt + 1
+        let mut cargs = Vec[ScriptValue].with_capacity(2)
         cargs.push(step.value)
         cargs.push(ScriptValue.from_i64(cnt))
-        let mapped = try vm.call_value(it.fn_val, ScriptValue.undefined(), cargs)
+        let mapped = vm.call_value(it_fn, ScriptValue.undefined(), cargs)?
         return Ok(IterStepResult { value: mapped, done: false })
     }
 
-    if it.kind == ITER_HELPER_FILTER {
+    if it_kind == ITER_HELPER_FILTER {
         while true {
-            let cur_it = vm.realm.iterators.iter_get(obj.exotic_idx as i64)
-            let step = try vm.lang.iter_next(vm, cur_it.target)
-            let mut upd = vm.realm.iterators.iter_get(obj.exotic_idx as i64)
+            let cur_target = vm.realm.iterators.as_slice()[it_idx].target
+            let step = lang.iter_next(mut vm, cur_target)?
             if step.done {
-                upd.done = true
-                let _ = vm.realm.iterators.set(obj.exotic_idx as i64, upd)
+                vm.realm.iterators.as_mut_slice()[it_idx].done = true
                 return Ok(step)
             }
-            let cnt = upd.step_count
-            upd.step_count = cnt + 1
-            let _ = vm.realm.iterators.set(obj.exotic_idx as i64, upd)
-            let cargs = Vec[ScriptValue].with_capacity(2)
-            defer cargs.destroy()
+            let cnt = vm.realm.iterators.as_slice()[it_idx].step_count
+            vm.realm.iterators.as_mut_slice()[it_idx].step_count = cnt + 1
+            let fn_val = vm.realm.iterators.as_slice()[it_idx].fn_val
+            let mut cargs = Vec[ScriptValue].with_capacity(2)
             cargs.push(step.value)
             cargs.push(ScriptValue.from_i64(cnt))
-            let keep = try vm.call_value(upd.fn_val, ScriptValue.undefined(), cargs)
-            if vm.lang.is_truthy(vm.realm, keep) {
+            let keep = vm.call_value(fn_val, ScriptValue.undefined(), cargs)?
+            if lang.is_truthy(vm.realm, keep) {
                 return Ok(IterStepResult { value: step.value, done: false })
             }
         }
     }
 
-    if it.kind == ITER_HELPER_TAKE {
-        if it.step_count >= it.limit {
-            it.done = true
-            let _ = vm.realm.iterators.set(obj.exotic_idx as i64, it)
-            try close_iterator(vm, it.target)
+    if it_kind == ITER_HELPER_TAKE {
+        let step_count = vm.realm.iterators.as_slice()[it_idx].step_count
+        let limit = vm.realm.iterators.as_slice()[it_idx].limit
+        if step_count >= limit {
+            vm.realm.iterators.as_mut_slice()[it_idx].done = true
+            close_iterator(mut vm, it_target)?
             return Ok(IterStepResult { value: ScriptValue.undefined(), done: true })
         }
-        it.step_count += 1
-        let _ = vm.realm.iterators.set(obj.exotic_idx as i64, it)
-        let step = try vm.lang.iter_next(vm, it.target)
+        vm.realm.iterators.as_mut_slice()[it_idx].step_count = step_count + 1
+        let step = lang.iter_next(mut vm, it_target)?
         if step.done {
-            it.done = true
-            let _ = vm.realm.iterators.set(obj.exotic_idx as i64, it)
+            vm.realm.iterators.as_mut_slice()[it_idx].done = true
         }
         return Ok(step)
     }
 
-    if it.kind == ITER_HELPER_DROP {
-        while vm.realm.iterators.iter_get(obj.exotic_idx as i64).step_count < it.limit {
-            let mut cur = vm.realm.iterators.iter_get(obj.exotic_idx as i64)
-            cur.step_count += 1
-            let _ = vm.realm.iterators.set(obj.exotic_idx as i64, cur)
-            let dropped = try vm.lang.iter_next(vm, cur.target)
+    if it_kind == ITER_HELPER_DROP {
+        let limit = vm.realm.iterators.as_slice()[it_idx].limit
+        while vm.realm.iterators.as_slice()[it_idx].step_count < limit {
+            vm.realm.iterators.as_mut_slice()[it_idx].step_count += 1
+            let cur_target = vm.realm.iterators.as_slice()[it_idx].target
+            let dropped = lang.iter_next(mut vm, cur_target)?
             if dropped.done {
-                let mut done_it = vm.realm.iterators.iter_get(obj.exotic_idx as i64)
-                done_it.done = true
-                let _ = vm.realm.iterators.set(obj.exotic_idx as i64, done_it)
+                vm.realm.iterators.as_mut_slice()[it_idx].done = true
                 return Ok(dropped)
             }
         }
-        let step = try vm.lang.iter_next(vm, it.target)
+        let step = lang.iter_next(mut vm, it_target)?
         if step.done {
-            let mut cur = vm.realm.iterators.iter_get(obj.exotic_idx as i64)
-            cur.done = true
-            let _ = vm.realm.iterators.set(obj.exotic_idx as i64, cur)
+            vm.realm.iterators.as_mut_slice()[it_idx].done = true
         }
         return Ok(step)
     }
 
-    if it.kind == ITER_HELPER_FLAT_MAP || it.kind == ITER_HELPER_CONCAT {
+    if it_kind == ITER_HELPER_FLAT_MAP || it_kind == ITER_HELPER_CONCAT {
         while true {
-            let mut cur = vm.realm.iterators.iter_get(obj.exotic_idx as i64)
-            if cur.inner_iter.is_undefined() {
-                let opened = if cur.kind == ITER_HELPER_FLAT_MAP {
-                    let step = try vm.lang.iter_next(vm, cur.target)
+            let inner = vm.realm.iterators.as_slice()[it_idx].inner_iter
+            if inner.is_undefined() {
+                let cur_kind = vm.realm.iterators.as_slice()[it_idx].kind
+                let opened = if cur_kind == ITER_HELPER_FLAT_MAP {
+                    let cur_target = vm.realm.iterators.as_slice()[it_idx].target
+                    let step = lang.iter_next(mut vm, cur_target)?
                     if step.done {
-                        cur.done = true
-                        let _ = vm.realm.iterators.set(obj.exotic_idx as i64, cur)
+                        vm.realm.iterators.as_mut_slice()[it_idx].done = true
                         return Ok(step)
                     }
-                    let cargs = Vec[ScriptValue].with_capacity(2)
-                    defer cargs.destroy()
+                    let cnt = vm.realm.iterators.as_slice()[it_idx].step_count
+                    vm.realm.iterators.as_mut_slice()[it_idx].step_count = cnt + 1
+                    let fn_val = vm.realm.iterators.as_slice()[it_idx].fn_val
+                    let mut cargs = Vec[ScriptValue].with_capacity(2)
                     cargs.push(step.value)
-                    cargs.push(ScriptValue.from_i64(cur.step_count))
-                    cur.step_count += 1
-                    let _ = vm.realm.iterators.set(obj.exotic_idx as i64, cur)
-                    let mapped = try vm.call_value(cur.fn_val, ScriptValue.undefined(), cargs)
+                    cargs.push(ScriptValue.from_i64(cnt))
+                    let mapped = vm.call_value(fn_val, ScriptValue.undefined(), cargs)?
                     if !mapped.is_object() {
                         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Iterator.flatMap callback must return an iterable or iterator object"))
                     }
-                    try iterator_from_value(vm, mapped)
+                    iterator_from_value(mut vm, mapped)?
                 } else {
-                    if cur.index >= cur.sources.len() {
-                        cur.done = true
-                        let _ = vm.realm.iterators.set(obj.exotic_idx as i64, cur)
+                    let cidx = vm.realm.iterators.as_slice()[it_idx].index
+                    let slen = vm.realm.iterators.as_slice()[it_idx].sources.len()
+                    if cidx >= slen {
+                        vm.realm.iterators.as_mut_slice()[it_idx].done = true
                         return Ok(IterStepResult { value: ScriptValue.undefined(), done: true })
                     }
-                    let src = cur.sources.iter_get(cur.index)
-                    let method = cur.sources.iter_get(cur.index + 1)
-                    cur.index += 2
-                    let _ = vm.realm.iterators.set(obj.exotic_idx as i64, cur)
+                    let src = vm.realm.iterators.as_slice()[it_idx].sources.iter_get(cidx)
+                    let method = vm.realm.iterators.as_slice()[it_idx].sources.iter_get(cidx + 1)
+                    vm.realm.iterators.as_mut_slice()[it_idx].index = cidx + 2
                     if method.is_nullish() {
-                        try vm.lang.get_iterator(vm, src, false)
+                        lang.get_iterator(mut vm, src, false)?
                     } else {
-                        let empty = Vec[ScriptValue].new()
-                        defer empty.destroy()
-                        try vm.call_value(method, src, empty)
+                        let mut empty = Vec[ScriptValue].new()
+                        vm.call_value(method, src, empty)?
                     }
                 }
-                let mut cur2 = vm.realm.iterators.iter_get(obj.exotic_idx as i64)
-                cur2.inner_iter = opened
-                let _ = vm.realm.iterators.set(obj.exotic_idx as i64, cur2)
+                vm.realm.iterators.as_mut_slice()[it_idx].inner_iter = opened
             }
-            let active_inner = vm.realm.iterators.iter_get(obj.exotic_idx as i64).inner_iter
-            let step = try vm.lang.iter_next(vm, active_inner)
+            let active_inner = vm.realm.iterators.as_slice()[it_idx].inner_iter
+            let step = lang.iter_next(mut vm, active_inner)?
             if !step.done {
                 return Ok(step)
             }
-            let mut cur3 = vm.realm.iterators.iter_get(obj.exotic_idx as i64)
-            cur3.inner_iter = ScriptValue.undefined()
-            let _ = vm.realm.iterators.set(obj.exotic_idx as i64, cur3)
+            vm.realm.iterators.as_mut_slice()[it_idx].inner_iter = ScriptValue.undefined()
         }
     }
 
@@ -536,10 +517,10 @@ fn round_sum_partials(partials: Vec[f64], carry: i128, unit: f64) -> f64 {
     return total / scale
 }
 
-pub fn exec_math_sum_precise(vm: RegisterVm, iterable: ScriptValue) -> Result[ScriptValue, ScriptError] {
-    let iter = try vm.lang.get_iterator(vm, iterable, false)
-    let partials = Vec[f64].with_capacity(16)
-    defer partials.destroy()
+pub fn exec_math_sum_precise(mut vm: RegisterVm, iterable: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    let lang = vm.lang
+    let iter = lang.get_iterator(mut vm, iterable, false)?
+    let mut partials = Vec[f64].with_capacity(16)
 
     let mut saw_nan = false
     let mut saw_pos_inf = false
@@ -550,11 +531,11 @@ pub fn exec_math_sum_precise(vm: RegisterVm, iterable: ScriptValue) -> Result[Sc
     let unit = bits_to_f64(0x7fd0000000000000)
     let mut carry: i128 = 0
     while true {
-        try vm.realm.consume_fuel(1)
-        let step = try vm.lang.iter_next(vm, iter)
+        vm.realm.consume_fuel(1)?
+        let step = lang.iter_next(mut vm, iter)?
         if step.done { break }
         if !step.value.is_number() {
-            try close_iterator(vm, iter)
+            close_iterator(mut vm, iter)?
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Math.sumPrecise requires an iterable of numbers"))
         }
         let mut x = step.value.as_f64()
@@ -611,15 +592,15 @@ pub fn exec_math_sum_precise(vm: RegisterVm, iterable: ScriptValue) -> Result[Sc
 // 4. ArrayBuffer, ES2026 Uint8Array (Base64 / Hex), and ES2025 Float16Array
 // ============================================================================
 
-pub fn alloc_array_buffer(vm: RegisterVm, byte_len: i64, max_len: i64, resizable: bool) -> Result[u32, ScriptError] {
+pub fn alloc_array_buffer(mut vm: RegisterVm, byte_len: i64, max_len: i64, resizable: bool) -> Result[u32, ScriptError] {
     if byte_len < 0 || (resizable && max_len < byte_len) {
         return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid ArrayBuffer length"))
     }
-    try vm.realm.reserve_arena_bytes(byte_len)
-    try vm.realm.consume_fuel(1 + byte_len / 4096)
+    vm.realm.reserve_arena_bytes(byte_len)?
+    vm.realm.consume_fuel(1 + byte_len / 4096)?
     let bidx = vm.realm.buffers.len() as u32
-    let oid = try vm.realm.alloc_object_with_proto(vm.realm.counter(CNT_PROTO_ARRAYBUFFER), EXOTIC_ARRAY_BUFFER, bidx)
-    let bytes = Vec[u8].with_capacity(byte_len)
+    let oid = vm.realm.alloc_object_with_proto(vm.realm.counter(CNT_PROTO_ARRAYBUFFER), EXOTIC_ARRAY_BUFFER, bidx)?
+    let mut bytes = Vec[u8].with_capacity(byte_len)
     let mut i = 0
     while i < byte_len {
         bytes.push(0)
@@ -634,25 +615,29 @@ pub fn alloc_array_buffer(vm: RegisterVm, byte_len: i64, max_len: i64, resizable
     return Ok(oid)
 }
 
-pub fn alloc_typed_array_view(vm: RegisterVm, kind: u8, buffer: u32, offset: i64, length: i64) -> Result[ScriptValue, ScriptError] {
+pub fn alloc_typed_array_view(mut vm: RegisterVm, kind: u8, buffer: u32, offset: i64, length: i64) -> Result[ScriptValue, ScriptError] {
     let elem_size: i64 = if kind == TYPED_FLOAT16 { 2 } else { 1 }
-    let bobj = vm.realm.objects.iter_get(buffer as i64)
-    if bobj.exotic_kind != EXOTIC_ARRAY_BUFFER || offset < 0 {
+    let bobj_kind = vm.realm.objects.as_slice()[buffer as i64].exotic_kind
+    let bobj_idx = vm.realm.objects.as_slice()[buffer as i64].exotic_idx as i64
+    if bobj_kind != EXOTIC_ARRAY_BUFFER || offset < 0 {
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "TypedArray view requires a buffer and a valid offset"))
     }
-    let bytes = vm.realm.buffers.iter_get(bobj.exotic_idx as i64)
-    if bytes.detached {
+    let detached = vm.realm.buffers.as_slice()[bobj_idx].detached
+    let blen = vm.realm.buffers.as_slice()[bobj_idx].bytes.len()
+    let resizable = vm.realm.buffers.as_slice()[bobj_idx].resizable
+    if detached {
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot construct TypedArray on detached ArrayBuffer"))
     }
-    let remaining = bytes.bytes.len() - offset
-    let auto_len = length < 0 && bytes.resizable
+    let remaining = blen - offset
+    let auto_len = length < 0 && resizable
     if offset % elem_size != 0 || remaining < 0 || length > remaining / elem_size ||
         (length < 0 && !auto_len && remaining % elem_size != 0) {
         return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid TypedArray view"))
     }
     let vidx = vm.realm.views.len() as u32
     let proto = if kind == TYPED_FLOAT16 { CNT_PROTO_FLOAT16ARRAY } else { CNT_PROTO_UINT8ARRAY }
-    let oid = try vm.realm.alloc_object_with_proto(vm.realm.counter(proto), EXOTIC_TYPED_ARRAY, vidx)
+    let proto_id = vm.realm.counter(proto)
+    let oid = vm.realm.alloc_object_with_proto(proto_id, EXOTIC_TYPED_ARRAY, vidx)?
     vm.realm.views.push(TypedViewCell {
         kind: kind, buffer_obj: buffer, byte_offset: offset,
         elem_len: if length < 0 { remaining / elem_size } else { length }, auto_len: auto_len,
@@ -660,34 +645,35 @@ pub fn alloc_typed_array_view(vm: RegisterVm, kind: u8, buffer: u32, offset: i64
     return Ok(ScriptValue.from_object(oid))
 }
 
-pub fn alloc_typed_array(vm: RegisterVm, kind: u8, length: i64) -> Result[ScriptValue, ScriptError] {
+pub fn alloc_typed_array(mut vm: RegisterVm, kind: u8, length: i64) -> Result[ScriptValue, ScriptError] {
     let elem_size: i64 = if kind == TYPED_FLOAT16 { 2 } else { 1 }
     let bytes = length.checked_mul(elem_size) ?? {
         return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid TypedArray length"))
     }
-    let buffer = try alloc_array_buffer(vm, bytes, bytes, false)
-    return alloc_typed_array_view(vm, kind, buffer, 0, length)
+    let buffer = alloc_array_buffer(mut vm, bytes, bytes, false)?
+    return alloc_typed_array_view(mut vm, kind, buffer, 0, length)
 }
 
-pub fn typed_array_in_bounds(vm: RegisterVm, view_oid: u32) -> bool {
-    let obj = vm.realm.objects.iter_get(view_oid as i64)
-    let tv = vm.realm.views.iter_get(obj.exotic_idx as i64)
-    let bobj = vm.realm.objects.iter_get(tv.buffer_obj as i64)
-    let ab = vm.realm.buffers.iter_get(bobj.exotic_idx as i64)
+pub fn typed_array_in_bounds(mut vm: RegisterVm, view_oid: u32) -> bool {
+    let vidx = vm.realm.objects.as_slice()[view_oid as i64].exotic_idx as i64
+    let tv = vm.realm.views.iter_get(vidx)
+    let bidx = vm.realm.objects.as_slice()[tv.buffer_obj as i64].exotic_idx as i64
+    let blen = vm.realm.buffers.as_slice()[bidx].bytes.len()
+    let detached = vm.realm.buffers.as_slice()[bidx].detached
     let esz: i64 = if tv.kind == TYPED_FLOAT16 { 2 } else { 1 }
-    let remaining = ab.bytes.len() - tv.byte_offset
-    return !ab.detached && remaining >= 0 && (tv.auto_len || tv.elem_len <= remaining / esz)
+    let remaining = blen - tv.byte_offset
+    return !detached && remaining >= 0 && (tv.auto_len || tv.elem_len <= remaining / esz)
 }
 
-pub fn typed_array_len(vm: RegisterVm, view_oid: u32) -> i64 {
-    if !typed_array_in_bounds(vm, view_oid) { return 0 }
-    let obj = vm.realm.objects.iter_get(view_oid as i64)
-    let tv = vm.realm.views.iter_get(obj.exotic_idx as i64)
+pub fn typed_array_len(mut vm: RegisterVm, view_oid: u32) -> i64 {
+    if !typed_array_in_bounds(mut vm, view_oid) { return 0 }
+    let vidx = vm.realm.objects.as_slice()[view_oid as i64].exotic_idx as i64
+    let tv = vm.realm.views.iter_get(vidx)
     if !tv.auto_len { return tv.elem_len }
-    let bobj = vm.realm.objects.iter_get(tv.buffer_obj as i64)
-    let ab = vm.realm.buffers.iter_get(bobj.exotic_idx as i64)
+    let bidx = vm.realm.objects.as_slice()[tv.buffer_obj as i64].exotic_idx as i64
+    let blen = vm.realm.buffers.as_slice()[bidx].bytes.len()
     let esz: i64 = if tv.kind == TYPED_FLOAT16 { 2 } else { 1 }
-    return (ab.bytes.len() - tv.byte_offset) / esz
+    return (blen - tv.byte_offset) / esz
 }
 
 fn round_to_float16(value: f64) -> u16 {
@@ -710,42 +696,40 @@ fn round_to_float16(value: f64) -> u16 {
     return sign | (base + (rounded as u16))
 }
 
-pub fn typed_array_read(vm: RegisterVm, view_oid: u32, index: i64) -> ScriptValue {
-    let len = typed_array_len(vm, view_oid)
+pub fn typed_array_read(mut vm: RegisterVm, view_oid: u32, index: i64) -> ScriptValue {
+    let len = typed_array_len(mut vm, view_oid)
     if index < 0 || index >= len {
         return ScriptValue.undefined()
     }
-    let obj = vm.realm.objects.iter_get(view_oid as i64)
-    let tv = vm.realm.views.iter_get(obj.exotic_idx as i64)
-    let bobj = vm.realm.objects.iter_get(tv.buffer_obj as i64)
-    let ab = vm.realm.buffers.iter_get(bobj.exotic_idx as i64)
+    let vidx = vm.realm.objects.as_slice()[view_oid as i64].exotic_idx as i64
+    let tv = vm.realm.views.iter_get(vidx)
+    let bidx = vm.realm.objects.as_slice()[tv.buffer_obj as i64].exotic_idx as i64
     if tv.kind == TYPED_UINT8 {
-        return ScriptValue.from_i64(ab.bytes.iter_get(tv.byte_offset + index) as i64)
+        return ScriptValue.from_i64(vm.realm.buffers.as_slice()[bidx].bytes.iter_get(tv.byte_offset + index) as i64)
     }
     let off = tv.byte_offset + index * 2
-    let lo = ab.bytes.iter_get(off) as u16
-    let hi = ab.bytes.iter_get(off + 1) as u16
+    let lo = vm.realm.buffers.as_slice()[bidx].bytes.iter_get(off) as u16
+    let hi = vm.realm.buffers.as_slice()[bidx].bytes.iter_get(off + 1) as u16
     return ScriptValue.from_f64(f16_bits_to_f64(lo | (hi << 8)))
 }
 
-pub fn typed_array_write(vm: RegisterVm, view_oid: u32, index: i64, num: f64) -> Result[void, ScriptError] {
-    let len = typed_array_len(vm, view_oid)
+pub fn typed_array_write(mut vm: RegisterVm, view_oid: u32, index: i64, num: f64) -> Result[void, ScriptError] {
+    let len = typed_array_len(mut vm, view_oid)
     if index < 0 || index >= len {
         return Ok(void)
     }
-    let obj = vm.realm.objects.iter_get(view_oid as i64)
-    let tv = vm.realm.views.iter_get(obj.exotic_idx as i64)
-    let bobj = vm.realm.objects.iter_get(tv.buffer_obj as i64)
-    let ab = vm.realm.buffers.iter_get(bobj.exotic_idx as i64)
+    let vidx = vm.realm.objects.as_slice()[view_oid as i64].exotic_idx as i64
+    let tv = vm.realm.views.iter_get(vidx)
+    let bidx = vm.realm.objects.as_slice()[tv.buffer_obj as i64].exotic_idx as i64
     if tv.kind == TYPED_UINT8 {
         let byte_v = if is_nan(num) || abs_f64(num) >= 9223372036854775808.0 { 0 as u8 } else { ((num as i64) & 0xff) as u8 }
-        let _ = ab.bytes.set(tv.byte_offset + index, byte_v)
+        let _ = vm.realm.buffers.as_mut_slice()[bidx].bytes.set(tv.byte_offset + index, byte_v)
         return Ok(void)
     }
     let h16 = round_to_float16(num)
     let off = tv.byte_offset + index * 2
-    let _ = ab.bytes.set(off, (h16 & 0xff) as u8)
-    let _ = ab.bytes.set(off + 1, ((h16 >> 8) & 0xff) as u8)
+    let _ = vm.realm.buffers.as_mut_slice()[bidx].bytes.set(off, (h16 & 0xff) as u8)
+    let _ = vm.realm.buffers.as_mut_slice()[bidx].bytes.set(off + 1, ((h16 >> 8) & 0xff) as u8)
     return Ok(void)
 }
 
@@ -779,14 +763,13 @@ fn push_hex_escape(buf: i64, prefix: String, value: i64, digits: i64) -> void {
 }
 
 // ES2026 `Uint8Array.fromHex(str)` & `u8.toHex()`
-pub fn uint8_from_hex(vm: RegisterVm, hex_str: String) -> Result[ScriptValue, ScriptError] {
+pub fn uint8_from_hex(mut vm: RegisterVm, hex_str: String) -> Result[ScriptValue, ScriptError] {
     let slen = unsafe { keel_str_byte_len(hex_str) }
     if (slen % 2) != 0 {
         return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Hex string must have an even number of digits"))
     }
     let count = slen / 2
-    let bytes = Vec[u8].with_capacity(count)
-    defer bytes.destroy()
+    let mut bytes = Vec[u8].with_capacity(count)
     let mut i = 0
     while i < count {
         let hi = hex_nibble(unsafe { keel_str_byte_at(hex_str, i * 2) })
@@ -800,21 +783,20 @@ pub fn uint8_from_hex(vm: RegisterVm, hex_str: String) -> Result[ScriptValue, Sc
     return bytes_to_uint8(vm, bytes)
 }
 
-fn bytes_to_uint8(vm: RegisterVm, bytes: Vec[u8]) -> Result[ScriptValue, ScriptError] {
-    let array = try alloc_typed_array(vm, TYPED_UINT8, bytes.len())
-    let view_obj = vm.realm.objects.iter_get(array.obj_id() as i64)
-    let view = vm.realm.views.iter_get(view_obj.exotic_idx as i64)
-    let buffer_obj = vm.realm.objects.iter_get(view.buffer_obj as i64)
-    let target = vm.realm.buffers.iter_get(buffer_obj.exotic_idx as i64).bytes
+fn bytes_to_uint8(mut vm: RegisterVm, bytes: Vec[u8]) -> Result[ScriptValue, ScriptError] {
+    let array = alloc_typed_array(mut vm, TYPED_UINT8, bytes.len())?
+    let vidx = vm.realm.objects.as_slice()[array.obj_id() as i64].exotic_idx as i64
+    let buf_obj = vm.realm.views.as_slice()[vidx].buffer_obj as i64
+    let bidx = vm.realm.objects.as_slice()[buf_obj].exotic_idx as i64
     let mut i = 0
     while i < bytes.len() {
-        let _ = target.set(i, bytes.iter_get(i))
+        let _ = vm.realm.buffers.as_mut_slice()[bidx].bytes.set(i, bytes.iter_get(i))
         i += 1
     }
     return Ok(array)
 }
 
-pub fn uint8_to_hex(vm: RegisterVm, view_oid: u32) -> Result[ScriptValue, ScriptError] {
+pub fn uint8_to_hex(mut vm: RegisterVm, view_oid: u32) -> Result[ScriptValue, ScriptError] {
     let len = typed_array_len(vm, view_oid)
     let buf = unsafe { keel_buf_new() }
     defer { unsafe { keel_buf_free(buf) } }
@@ -844,10 +826,9 @@ fn b64_decode_char(ch: i64, url_safe: bool) -> i64 {
 }
 
 // ES2026 `Uint8Array.fromBase64(str, options?)` & `u8.toBase64(options?)`
-pub fn uint8_from_base64(vm: RegisterVm, text: String, url_safe: bool, last_chunk: String) -> Result[ScriptValue, ScriptError] {
+pub fn uint8_from_base64(mut vm: RegisterVm, text: String, url_safe: bool, last_chunk: String) -> Result[ScriptValue, ScriptError] {
     let slen = unsafe { keel_str_byte_len(text) }
-    let clean = Vec[i64].with_capacity(slen)
-    defer clean.destroy()
+    let mut clean = Vec[i64].with_capacity(slen)
     let mut i = 0
     let mut pad = 0
     while i < slen {
@@ -887,8 +868,7 @@ pub fn uint8_from_base64(vm: RegisterVm, text: String, url_safe: bool, last_chun
             return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Invalid base64 overflow bits"))
         }
     }
-    let out_bytes = Vec[u8].with_capacity((clean.len() * 3) / 4)
-    defer out_bytes.destroy()
+    let mut out_bytes = Vec[u8].with_capacity((clean.len() * 3) / 4)
     let mut k = 0
     while k + 3 < clean.len() {
         let n = (clean.iter_get(k) << 18) | (clean.iter_get(k + 1) << 12) | (clean.iter_get(k + 2) << 6) | clean.iter_get(k + 3)
@@ -909,7 +889,7 @@ pub fn uint8_from_base64(vm: RegisterVm, text: String, url_safe: bool, last_chun
     return bytes_to_uint8(vm, out_bytes)
 }
 
-pub fn uint8_to_base64(vm: RegisterVm, view_oid: u32, url_safe: bool, omit_padding: bool) -> Result[ScriptValue, ScriptError] {
+pub fn uint8_to_base64(mut vm: RegisterVm, view_oid: u32, url_safe: bool, omit_padding: bool) -> Result[ScriptValue, ScriptError] {
     let alphabet = if url_safe {
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
     } else {
@@ -979,7 +959,8 @@ struct JsonParseState {
     text: String,
     len: i64,
     pos: Vec[i64],
-    sources: Option[HashMap[i64, JsonParsedNode]],
+    has_sources: bool,
+    sources: HashMap[i64, JsonParsedNode],
 }
 
 fn json_source_key(holder: u32, key: u32) -> i64 {
@@ -988,14 +969,14 @@ fn json_source_key(holder: u32, key: u32) -> i64 {
 
 impl JsonParseState {
     fn cur(self) -> i64 { return self.pos.iter_get(0) }
-    fn set_cur(self, p: i64) -> void { let _ = self.pos.set(0, p) }
+    fn set_cur(mut self, p: i64) -> void { let _ = self.pos.set(0, p) }
 
     fn at(self, p: i64) -> i64 {
         if p >= self.len { return -1 }
         return unsafe { keel_str_byte_at(self.text, p) }
     }
 
-    fn skip_ws(self) -> void {
+    fn skip_ws(mut self) -> void {
         let mut p = self.cur()
         while p < self.len {
             let b = self.at(p)
@@ -1004,16 +985,16 @@ impl JsonParseState {
         self.set_cur(p)
     }
 
-    fn record_source(self, holder: u32, key: u32, node: JsonParsedNode) -> void {
-        if let Some(sources) = self.sources {
-            let _ = sources.insert(json_source_key(holder, key), node)
+    fn record_source(mut self, holder: u32, key: u32, node: JsonParsedNode) -> void {
+        if self.has_sources {
+            let _ = self.sources.insert(json_source_key(holder, key), node)
         }
     }
 }
 
 fn json_digit(byte: i64) -> bool { return byte >= 48 && byte <= 57 }
 
-fn parse_json_number(st: JsonParseState, start: i64) -> Result[JsonParsedNode, ScriptError] {
+fn parse_json_number(mut st: JsonParseState, start: i64) -> Result[JsonParsedNode, ScriptError] {
     let mut p = if st.at(start) == 45 { start + 1 } else { start }
     if !json_digit(st.at(p)) {
         return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Invalid JSON number"))
@@ -1043,7 +1024,7 @@ fn parse_json_number(st: JsonParseState, start: i64) -> Result[JsonParsedNode, S
     return Ok(JsonParsedNode { val: ScriptValue.from_f64(number), start: start, end: p })
 }
 
-fn parse_json_node(vm: RegisterVm, st: JsonParseState, depth: i64) -> Result[JsonParsedNode, ScriptError] {
+fn parse_json_node(mut vm: RegisterVm, mut st: JsonParseState, depth: i64) -> Result[JsonParsedNode, ScriptError] {
     if depth > MAX_JSON_DEPTH {
         return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "JSON nesting limit exceeded"))
     }
@@ -1066,24 +1047,26 @@ fn parse_json_node(vm: RegisterVm, st: JsonParseState, depth: i64) -> Result[Jso
         return Ok(JsonParsedNode { val: ScriptValue.from_bool(false), start: start, end: start + 5 })
     }
     if ch == 34 {
-        let value = try parse_json_string(st)
-        return Ok(JsonParsedNode { val: ScriptValue.from_atom(vm.realm.atoms.intern(value)), start: start, end: st.cur() })
+        let value = parse_json_string(mut st)?
+        let atom = vm.realm.atoms.intern(value)
+        return Ok(JsonParsedNode { val: ScriptValue.from_atom(atom), start: start, end: st.cur() })
     }
     if ch == 45 || json_digit(ch) {
-        return parse_json_number(st, start)
+        return parse_json_number(mut st, start)
     }
     if ch == 91 {
         st.set_cur(start + 1)
-        let arr = try vm.realm.alloc_array(4)
-        let elements = vm.realm.objects.iter_get(arr as i64).elements
+        let arr = vm.realm.alloc_array(4)?
         st.skip_ws()
         if st.at(st.cur()) != 93 {
             while true {
-                let node = try parse_json_node(vm, st, depth + 1)
-                if let Some(_) = st.sources {
-                    st.record_source(arr, vm.realm.atoms.intern(fmt_i64(elements.len())), node)
+                let node = parse_json_node(mut vm, mut st, depth + 1)?
+                let elen = vm.realm.objects.as_slice()[arr as i64].elements.len()
+                if st.has_sources {
+                    let katom = vm.realm.atoms.intern(fmt_i64(elen))
+                    st.record_source(arr, katom, node)
                 }
-                elements.push(node.val)
+                vm.realm.objects.as_mut_slice()[arr as i64].elements.push(node.val)
                 st.skip_ws()
                 if st.at(st.cur()) != 44 { break }
                 st.set_cur(st.cur() + 1)
@@ -1097,7 +1080,7 @@ fn parse_json_node(vm: RegisterVm, st: JsonParseState, depth: i64) -> Result[Jso
     }
     if ch == 123 {
         st.set_cur(start + 1)
-        let obj = try vm.realm.alloc_ordinary()
+        let obj = vm.realm.alloc_ordinary()?
         st.skip_ws()
         if st.at(st.cur()) != 125 {
             while true {
@@ -1105,14 +1088,15 @@ fn parse_json_node(vm: RegisterVm, st: JsonParseState, depth: i64) -> Result[Jso
                 if st.at(st.cur()) != 34 {
                     return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Expected quoted property name in JSON"))
                 }
-                let key = vm.realm.atoms.intern(try parse_json_string(st))
+                let kstr = parse_json_string(mut st)?
+                let key = vm.realm.atoms.intern(kstr)
                 st.skip_ws()
                 if st.at(st.cur()) != 58 {
                     return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Expected ':' after property name in JSON"))
                 }
                 st.set_cur(st.cur() + 1)
-                let node = try parse_json_node(vm, st, depth + 1)
-                try vm.realm.define_own_prop(obj, key, node.val, PROP_DEFAULT)
+                let node = parse_json_node(mut vm, mut st, depth + 1)?
+                vm.realm.define_own_prop(obj, key, node.val, PROP_DEFAULT)?
                 st.record_source(obj, key, node)
                 st.skip_ws()
                 if st.at(st.cur()) != 44 { break }
@@ -1128,7 +1112,7 @@ fn parse_json_node(vm: RegisterVm, st: JsonParseState, depth: i64) -> Result[Jso
     return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Unexpected token in JSON"))
 }
 
-fn parse_json_string(st: JsonParseState) -> Result[String, ScriptError] {
+fn parse_json_string(mut st: JsonParseState) -> Result[String, ScriptError] {
     let buf = unsafe { keel_buf_new() }
     defer { unsafe { keel_buf_free(buf) } }
     let mut p = st.cur() + 1
@@ -1177,97 +1161,96 @@ fn parse_json_string(st: JsonParseState) -> Result[String, ScriptError] {
     return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Unterminated JSON string"))
 }
 
-fn apply_json_reviver(vm: RegisterVm, st: JsonParseState, reviver: ScriptValue, holder: ScriptValue, key: u32, depth: i64) -> Result[ScriptValue, ScriptError] {
+fn apply_json_reviver(mut vm: RegisterVm, st: JsonParseState, reviver: ScriptValue, holder: ScriptValue, key: u32, depth: i64) -> Result[ScriptValue, ScriptError] {
     if depth > MAX_JSON_DEPTH {
         return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "JSON reviver nesting limit exceeded"))
     }
-    let value = try vm.get_prop_fast_or_slow(holder, key, -1)
+    let value = vm.get_prop_fast_or_slow(holder, key, -1)?
     if value.is_object() {
-        let obj = vm.realm.objects.iter_get(value.obj_id() as i64)
-        if obj.exotic_kind == EXOTIC_ARRAY {
-            let len = obj.elements.len()
+        let lang = vm.lang
+        let obj_id = value.obj_id() as i64
+        let exotic_kind = vm.realm.objects.as_slice()[obj_id].exotic_kind
+        if exotic_kind == EXOTIC_ARRAY {
+            let len = vm.realm.objects.as_slice()[obj_id].elements.len()
             let mut i = 0
             while i < len {
                 let index = vm.realm.atoms.intern(fmt_i64(i))
-                let item = try apply_json_reviver(vm, st, reviver, value, index, depth + 1)
-                try vm.lang.set_elem(vm, value, ScriptValue.from_i64(i), item)
+                let item = apply_json_reviver(mut vm, st, reviver, value, index, depth + 1)?
+                lang.set_elem(mut vm, value, ScriptValue.from_i64(i), item)?
                 i += 1
             }
         } else {
-            let props = vm.realm.shapes.shapes.iter_get(obj.shape_id as i64).props
+            let shape_id = vm.realm.objects.as_slice()[obj_id].shape_id as i64
+            let plen = vm.realm.shapes.shapes.as_slice()[shape_id].props.len()
             let mut i = 0
-            while i < props.len() {
-                let prop = props.iter_get(i)
+            while i < plen {
+                let prop = vm.realm.shapes.shapes.as_slice()[shape_id].props.iter_get(i)
                 i += 1
                 if (prop.attrs & PROP_ENUMERABLE) == 0 || is_symbol_prop_key(prop.key) { continue }
-                let item = try apply_json_reviver(vm, st, reviver, value, prop.key, depth + 1)
+                let item = apply_json_reviver(mut vm, st, reviver, value, prop.key, depth + 1)?
                 if item.is_undefined() {
-                    let _ = try vm.lang.delete_prop(vm, value, prop.key)
+                    let _ = lang.delete_prop(mut vm, value, prop.key)?
                 } else {
-                    try vm.realm.define_own_prop(value.obj_id(), prop.key, item, PROP_DEFAULT)
+                    vm.realm.define_own_prop(value.obj_id(), prop.key, item, PROP_DEFAULT)?
                 }
             }
         }
     }
-    let context_id = try vm.realm.alloc_ordinary()
-    if let Some(sources) = st.sources {
-        if let Some(node) = sources.get(json_source_key(holder.obj_id(), key)) {
-            if node.end > node.start && value.same_value(node.val) {
-                let text = byte_slice_raw(st.text, node.start, node.end)
-                try vm.realm.define_own_prop(context_id, ATOM_SOURCE, ScriptValue.from_atom(vm.realm.atoms.intern(text)), PROP_DEFAULT)
+    let context_id = vm.realm.alloc_ordinary()?
+    if st.has_sources {
+        if let Some(node) = st.sources.get(json_source_key(holder.obj_id(), key)) {
+            if node[0].end > node[0].start && value.same_value(node[0].val) {
+                let text = byte_slice_raw(st.text, node[0].start, node[0].end)
+                let tatom = vm.realm.atoms.intern(text)
+                vm.realm.define_own_prop(context_id, ATOM_SOURCE, ScriptValue.from_atom(tatom), PROP_DEFAULT)?
             }
         }
     }
-    let args = Vec[ScriptValue].with_capacity(3)
-    defer args.destroy()
+    let mut args = Vec[ScriptValue].with_capacity(3)
     args.push(ScriptValue.from_atom(key))
     args.push(value)
     args.push(ScriptValue.from_object(context_id))
     return vm.call_value(reviver, holder, args)
 }
 
-pub fn exec_json_parse(vm: RegisterVm, text: String, reviver: ScriptValue) -> Result[ScriptValue, ScriptError] {
-    let pos = Vec[i64].with_capacity(1)
-    defer pos.destroy()
+pub fn exec_json_parse(mut vm: RegisterVm, text: String, reviver: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    let mut pos = Vec[i64].with_capacity(1)
     pos.push(0)
-    let sources: Option[HashMap[i64, JsonParsedNode]] = if reviver.is_undefined() { None } else { Some(HashMap[i64, JsonParsedNode].new()) }
-    defer { if let Some(map) = sources { map.destroy() } }
-    let st = JsonParseState { text: text, len: unsafe { keel_str_byte_len(text) }, pos: pos, sources: sources }
-    let root = try parse_json_node(vm, st, 0)
+    let has_sources = !reviver.is_undefined()
+    let mut st = JsonParseState { text: text, len: unsafe { keel_str_byte_len(text) }, pos: pos, has_sources: has_sources, sources: HashMap[i64, JsonParsedNode].new() }
+    let root = parse_json_node(mut vm, mut st, 0)?
     st.skip_ws()
     if st.cur() != st.len {
         return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Unexpected trailing characters in JSON"))
     }
     if !reviver.is_undefined() {
-        let holder = try vm.realm.alloc_ordinary()
-        try vm.realm.define_own_prop(holder, 0, root.val, PROP_DEFAULT)
+        let holder = vm.realm.alloc_ordinary()?
+        vm.realm.define_own_prop(holder, 0, root.val, PROP_DEFAULT)?
         st.record_source(holder, 0, root)
-        return apply_json_reviver(vm, st, reviver, ScriptValue.from_object(holder), 0, 0)
+        return apply_json_reviver(mut vm, st, reviver, ScriptValue.from_object(holder), 0, 0)
     }
     return Ok(root.val)
 }
 
-pub fn exec_json_raw_json(vm: RegisterVm, raw: String) -> Result[ScriptValue, ScriptError] {
-    let pos = Vec[i64].with_capacity(1)
-    defer pos.destroy()
+pub fn exec_json_raw_json(mut vm: RegisterVm, raw: String) -> Result[ScriptValue, ScriptError] {
+    let mut pos = Vec[i64].with_capacity(1)
     pos.push(0)
-    let st = JsonParseState { text: raw, len: unsafe { keel_str_byte_len(raw) }, pos: pos, sources: None }
+    let mut st = JsonParseState { text: "" + raw, len: unsafe { keel_str_byte_len(raw) }, pos: pos, has_sources: false, sources: HashMap[i64, JsonParsedNode].new() }
     st.skip_ws()
     let first = st.at(0)
     if st.cur() != 0 || first == 91 || first == 123 {
         return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "JSON.rawJSON requires a primitive JSON token without whitespace"))
     }
-    let node = try parse_json_node(vm, st, 0)
+    let node = parse_json_node(mut vm, mut st, 0)?
     if node.end != st.len {
         return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "JSON.rawJSON requires a primitive JSON token without whitespace"))
     }
     let ridx = vm.realm.raw_jsons.len() as u32
-    let oid = try vm.realm.alloc_object_with_proto(-1, EXOTIC_RAW_JSON, ridx)
-    vm.realm.raw_jsons.push(raw)
-    try vm.realm.define_own_prop(oid, ATOM_RAW_JSON, ScriptValue.from_atom(vm.realm.atoms.intern(raw)), PROP_ENUMERABLE)
-    let mut obj = vm.realm.objects.iter_get(oid as i64)
-    obj.flags = OBJ_FROZEN | OBJ_SEALED
-    vm.realm.update_object(oid, obj)
+    let oid = vm.realm.alloc_object_with_proto(-1, EXOTIC_RAW_JSON, ridx)?
+    vm.realm.raw_jsons.push("" + raw)
+    let raw_atom = vm.realm.atoms.intern(raw)
+    vm.realm.define_own_prop(oid, ATOM_RAW_JSON, ScriptValue.from_atom(raw_atom), PROP_ENUMERABLE)?
+    vm.realm.objects.as_mut_slice()[oid as i64].flags = OBJ_FROZEN | OBJ_SEALED
     return Ok(ScriptValue.from_object(oid))
 }
 
@@ -1321,17 +1304,16 @@ fn push_json_escaped_str(buf: i64, s: String) -> void {
     unsafe { keel_buf_push_byte(buf, 34) }
 }
 
-pub fn exec_json_stringify(vm: RegisterVm, root_val: ScriptValue, replacer: ScriptValue) -> Result[ScriptValue, ScriptError] {
+pub fn exec_json_stringify(mut vm: RegisterVm, root_val: ScriptValue, replacer: ScriptValue) -> Result[ScriptValue, ScriptError] {
     let mut val = root_val
     if !replacer.is_nullish() && replacer.is_object() {
-        let robj = vm.realm.objects.iter_get(replacer.obj_id() as i64)
-        if robj.exotic_kind != 1 { // callable replacer
-            let holder = try vm.realm.alloc_ordinary()
-            let rargs = Vec[ScriptValue].with_capacity(2)
-            defer rargs.destroy()
+        let rexotic = vm.realm.objects.as_slice()[replacer.obj_id() as i64].exotic_kind
+        if rexotic != 1 { // callable replacer
+            let holder = vm.realm.alloc_ordinary()?
+            let mut rargs = Vec[ScriptValue].with_capacity(2)
             rargs.push(ScriptValue.from_atom(0))
             rargs.push(val)
-            val = try vm.call_value(replacer, ScriptValue.from_object(holder), rargs)
+            val = vm.call_value(replacer, ScriptValue.from_object(holder), rargs)?
         }
     }
     if val.is_undefined() || val.is_symbol() {
@@ -1339,17 +1321,17 @@ pub fn exec_json_stringify(vm: RegisterVm, root_val: ScriptValue, replacer: Scri
     }
     let buf = unsafe { keel_buf_new() }
     defer { unsafe { keel_buf_free(buf) } }
-    let ancestors = Vec[u32].new()
-    defer ancestors.destroy()
-    let wrote = try stringify_into(vm, buf, val, replacer, ancestors)
+    let mut ancestors = Vec[u32].new()
+    let wrote = stringify_into(mut vm, buf, val, replacer, mut ancestors)?
     if !wrote {
         return Ok(ScriptValue.undefined())
     }
     let out = unsafe { keel_buf_as_str(buf) } + ""
-    return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(out)))
+    let out_atom = vm.realm.atoms.intern(out)
+    return Ok(ScriptValue.from_atom(out_atom))
 }
 
-fn stringify_into(vm: RegisterVm, buf: i64, val: ScriptValue, replacer: ScriptValue, ancestors: Vec[u32]) -> Result[bool, ScriptError] {
+fn stringify_into(mut vm: RegisterVm, buf: i64, val: ScriptValue, replacer: ScriptValue, mut ancestors: Vec[u32]) -> Result[bool, ScriptError] {
     if val.is_null() {
         unsafe { keel_buf_push_str(buf, "null") }
         return Ok(true)
@@ -1377,13 +1359,15 @@ fn stringify_into(vm: RegisterVm, buf: i64, val: ScriptValue, replacer: ScriptVa
     if !val.is_object() {
         return Ok(false)
     }
-    let obj = vm.realm.objects.iter_get(val.obj_id() as i64)
-    if obj.exotic_kind == EXOTIC_RAW_JSON {
-        unsafe { keel_buf_push_str(buf, vm.realm.raw_jsons.iter_get(obj.exotic_idx as i64)) }
+    let obj_id = val.obj_id() as i64
+    let exotic_kind = vm.realm.objects.as_slice()[obj_id].exotic_kind
+    let exotic_idx = vm.realm.objects.as_slice()[obj_id].exotic_idx as i64
+    if exotic_kind == EXOTIC_RAW_JSON {
+        unsafe { keel_buf_push_str(buf, vm.realm.raw_jsons.as_slice()[exotic_idx]) }
         return Ok(true)
     }
     //Callable objects serialize to undefined in JSON.
-    if obj.exotic_kind == 2 || obj.exotic_kind == 3 {
+    if exotic_kind == 2 || exotic_kind == 3 {
         return Ok(false)
     }
     if ancestors.len() >= MAX_JSON_DEPTH {
@@ -1398,20 +1382,21 @@ fn stringify_into(vm: RegisterVm, buf: i64, val: ScriptValue, replacer: ScriptVa
     }
     ancestors.push(val.obj_id())
     defer { let _ = ancestors.pop() }
-    if obj.exotic_kind == 1 { // Array
+    if exotic_kind == 1 { // Array
         unsafe { keel_buf_push_byte(buf, 91) }
+        let elen = vm.realm.objects.as_slice()[obj_id].elements.len()
         let mut i = 0
-        while i < obj.elements.len() {
+        while i < elen {
             if i > 0 { unsafe { keel_buf_push_byte(buf, 44) } }
-            let mut item = obj.elements.iter_get(i)
-            if !replacer.is_nullish() && replacer.is_object() && vm.realm.objects.iter_get(replacer.obj_id() as i64).exotic_kind != 1 {
-                let rargs = Vec[ScriptValue].with_capacity(2)
-                defer rargs.destroy()
-                rargs.push(ScriptValue.from_atom(vm.realm.atoms.intern(fmt_i64(i))))
+            let mut item = vm.realm.objects.as_slice()[obj_id].elements.iter_get(i)
+            if !replacer.is_nullish() && replacer.is_object() && vm.realm.objects.as_slice()[replacer.obj_id() as i64].exotic_kind != 1 {
+                let mut rargs = Vec[ScriptValue].with_capacity(2)
+                let iatom = vm.realm.atoms.intern(fmt_i64(i))
+                rargs.push(ScriptValue.from_atom(iatom))
                 rargs.push(item)
-                item = try vm.call_value(replacer, val, rargs)
+                item = vm.call_value(replacer, val, rargs)?
             }
-            let ok = try stringify_into(vm, buf, item, replacer, ancestors)
+            let ok = stringify_into(mut vm, buf, item, replacer, mut ancestors)?
             if !ok {
                 unsafe { keel_buf_push_str(buf, "null") }
             }
@@ -1423,27 +1408,27 @@ fn stringify_into(vm: RegisterVm, buf: i64, val: ScriptValue, replacer: ScriptVa
 
     // Ordinary object
     unsafe { keel_buf_push_byte(buf, 123) }
-    let shape = vm.realm.shapes.shapes.iter_get(obj.shape_id as i64)
+    let shape_id = vm.realm.objects.as_slice()[obj_id].shape_id as i64
+    let plen = vm.realm.shapes.shapes.as_slice()[shape_id].props.len()
     let mut first = true
     let mut i = 0
-    while i < shape.props.len() {
-        let p = shape.props.iter_get(i)
+    while i < plen {
+        let p = vm.realm.shapes.shapes.as_slice()[shape_id].props.iter_get(i)
         if (p.attrs & PROP_ENUMERABLE) != 0 && !is_symbol_prop_key(p.key) {
             let key_str = vm.realm.atoms.resolve(p.key)
-            let mut pval = try vm.get_prop_fast_or_slow(val, p.key, -1)
-            if !replacer.is_nullish() && replacer.is_object() && vm.realm.objects.iter_get(replacer.obj_id() as i64).exotic_kind != 1 {
-                let rargs = Vec[ScriptValue].with_capacity(2)
-                defer rargs.destroy()
+            let mut pval = vm.get_prop_fast_or_slow(val, p.key, -1)?
+            if !replacer.is_nullish() && replacer.is_object() && vm.realm.objects.as_slice()[replacer.obj_id() as i64].exotic_kind != 1 {
+                let mut rargs = Vec[ScriptValue].with_capacity(2)
                 rargs.push(ScriptValue.from_atom(p.key))
                 rargs.push(pval)
-                pval = try vm.call_value(replacer, val, rargs)
+                pval = vm.call_value(replacer, val, rargs)?
             }
-            if !pval.is_undefined() && !pval.is_symbol() && !(pval.is_object() && (vm.realm.objects.iter_get(pval.obj_id() as i64).exotic_kind == 2 || vm.realm.objects.iter_get(pval.obj_id() as i64).exotic_kind == 3)) {
+            if !pval.is_undefined() && !pval.is_symbol() && !(pval.is_object() && (vm.realm.objects.as_slice()[pval.obj_id() as i64].exotic_kind == 2 || vm.realm.objects.as_slice()[pval.obj_id() as i64].exotic_kind == 3)) {
                 if !first { unsafe { keel_buf_push_byte(buf, 44) } }
                 first = false
                 push_json_escaped_str(buf, key_str)
                 unsafe { keel_buf_push_byte(buf, 58) }
-                let _ = try stringify_into(vm, buf, pval, replacer, ancestors)
+                let _ = stringify_into(mut vm, buf, pval, replacer, mut ancestors)?
             }
         }
         i += 1
@@ -1468,7 +1453,7 @@ fn regexp_unicode_whitespace(code: i64) -> bool {
         code == 0x3000 || code == 0xfeff
 }
 
-pub fn exec_regexp_escape(vm: RegisterVm, input: String) -> ScriptValue {
+pub fn exec_regexp_escape(mut vm: RegisterVm, input: String) -> ScriptValue {
     let len = unsafe { keel_str_byte_len(input) }
     let buf = unsafe { keel_buf_new() }
     defer { unsafe { keel_buf_free(buf) } }

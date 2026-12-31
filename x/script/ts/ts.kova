@@ -16,6 +16,7 @@ import x.script.{
     HostCallback, LangSemantics, Realm, RegisterVm, SandboxLimits, ScriptError, ScriptModule,
     ScriptValue, copy_frozen_module, freeze_module,
 }
+import std.bytes.{ByteSize}
 import std.collections.{Vec}
 import std.err.{TrapInfo, isolate}
 import std.mem.{ArenaMgr, FrozenIsland}
@@ -37,7 +38,6 @@ fn copy_error(err: ScriptError) -> ScriptError {
 
 pub struct TsRuntime {
     pub string_arena: ArenaMgr,
-    pub realm: Realm,
     pub vm: RegisterVm,
 }
 
@@ -47,33 +47,31 @@ impl TsRuntime {
     }
 
     pub fn with_limits(limits: SandboxLimits, arena_budget_bytes: i64) -> Result[TsRuntime, ScriptError] {
-        let arena = ArenaMgr.create(arena_budget_bytes)
-        errdefer arena.destroy()
+        let arena = ArenaMgr.create(ByteSize.b(builtin.lossy_to[u64](arena_budget_bytes)))
         let runtime = with (mem: arena) {
             let mut realm = Realm.create(limits)
-            errdefer realm.destroy()
-            let installed = install_ts_intrinsics(realm)
-            try arena.evacuate(installed)
+            let installed = install_ts_intrinsics(mut realm)
+            arena.evacuate(installed)?
             realm.configure_arena_budget(arena, arena_budget_bytes)
             let lang: dyn LangSemantics = TsSemantics { dummy: 0 }
-            let vm = RegisterVm.create(realm, lang)
-            TsRuntime { string_arena: arena, realm: realm, vm: vm }
+            let vm = RegisterVm.create(move realm, lang)
+            TsRuntime { string_arena: arena, vm: move vm }
         }
         return Ok(runtime)
     }
 
-    pub fn add_module(self, specifier: String, source: String) -> void {
+    pub fn add_module(mut self, specifier: String, source: String) -> void {
         let arena = self.string_arena
         with (mem: arena) {
             let resolved = resolve_module_specifier(".", specifier)
-            let _ = self.realm.module_sources.insert(resolved, "" + source)
+            let _ = self.vm.realm.module_sources.insert(resolved, "" + source)
         }
     }
 
-    pub fn register_fn(self, name: String, callback: HostCallback) -> Result[ScriptValue, ScriptError] {
+    pub fn register_fn(mut self, name: String, callback: HostCallback) -> Result[ScriptValue, ScriptError] {
         let arena = self.string_arena
         let result = with (mem: arena) {
-            self.realm.register_host_fn("" + name, callback)
+            self.vm.realm.register_host_fn("" + name, callback)
         }
         return match result {
             Ok(value) => Ok(value),
@@ -81,21 +79,21 @@ impl TsRuntime {
         }
     }
 
-    pub fn eval(self, code: String) -> Result[ScriptValue, ScriptError] {
+    pub fn eval(mut self, code: String) -> Result[ScriptValue, ScriptError] {
         return self.eval_named("<eval.ts>", code)
     }
 
-    fn run_module(self, module: ScriptModule) -> Result[ScriptValue, ScriptError] {
-        let midx = try self.realm.register_module_owned(module, true)
+    fn run_module(mut self, move module: ScriptModule) -> Result[ScriptValue, ScriptError] {
+        let midx = self.vm.realm.register_module_owned(move module, true)?
         return self.vm.eval_module(midx)
     }
 
-    fn compile_and_run(self, name: String, code: String) -> Result[ScriptValue, ScriptError] {
-        let module = try compile_ts_module(name, code)
-        return self.run_module(module)
+    fn compile_and_run(mut self, name: String, code: String) -> Result[ScriptValue, ScriptError] {
+        let module = compile_ts_module(name, code)?
+        return self.run_module(move module)
     }
 
-    pub fn eval_named(self, name: String, code: String) -> Result[ScriptValue, ScriptError] {
+    pub fn eval_named(mut self, name: String, code: String) -> Result[ScriptValue, ScriptError] {
         let arena = self.string_arena
         let result = with (mem: arena) {
             self.compile_and_run(name, code)
@@ -106,12 +104,13 @@ impl TsRuntime {
         }
     }
 
-    fn evaluate_string(self, code: String) -> Result[String, ScriptError] {
-        let v = try self.compile_and_run("<eval.ts>", code)
-        return self.vm.lang.to_string_val(self.vm, v)
+    fn evaluate_string(mut self, code: String) -> Result[String, ScriptError] {
+        let v = self.compile_and_run("<eval.ts>", code)?
+        let lang = self.vm.lang
+        return lang.to_string_val(mut self.vm, v)
     }
 
-    pub fn eval_to_string(self, code: String) -> Result[String, ScriptError] {
+    pub fn eval_to_string(mut self, code: String) -> Result[String, ScriptError] {
         let arena = self.string_arena
         let result = with (mem: arena) {
             self.evaluate_string(code)
@@ -123,11 +122,11 @@ impl TsRuntime {
     }
 
     // Pass a retained share to keep using the same frozen module in other realms.
-    pub fn eval_frozen_module(self, move frozen: FrozenIsland[ScriptModule]) -> Result[ScriptValue, ScriptError] {
+    pub fn eval_frozen_module(mut self, move frozen: FrozenIsland[ScriptModule]) -> Result[ScriptValue, ScriptError] {
         let arena = self.string_arena
         let result = with (mem: arena) {
             let module = copy_frozen_module(move frozen)
-            self.run_module(module)
+            self.run_module(move module)
         }
         return match result {
             Ok(value) => Ok(value),
@@ -135,26 +134,15 @@ impl TsRuntime {
         }
     }
 
-    pub fn collect_gc(self) -> i64 {
+    pub fn collect_gc(mut self) -> i64 {
         let empty = Vec[ScriptValue].new()
-        defer empty.destroy()
-        return self.realm.collect_gc(empty)
-    }
-
-    pub fn destroy(self) -> void {
-        let vm = self.vm
-        let realm = self.realm
-        let arena = self.string_arena
-        vm.destroy()
-        realm.destroy()
-        arena.destroy()
+        return self.vm.realm.collect_gc(empty)
     }
 }
 
 // Compile TypeScript 7.0 / ES2026 source once into an immutable cross-fiber FrozenIsland.
 pub fn compile_frozen_ts(name: String, source: String, island_budget: i64) -> Result[FrozenIsland[ScriptModule], ScriptError] {
-    let arena = ArenaMgr.create(8 * 1024 * 1024)
-    defer arena.destroy()
+    let arena = ArenaMgr.create(ByteSize.b(8 * 1024 * 1024))
     let compiled = with (mem: arena) {
         compile_ts_module(name, source)
     }
@@ -169,16 +157,15 @@ pub fn compile_frozen_ts(name: String, source: String, island_budget: i64) -> Re
 pub fn eval_ts_sandboxed(code: String, fuel: i64, max_objects: i64) -> Result[String, String] {
     let iso_res: Result[Result[String, String], TrapInfo] = isolate(|| -> Result[String, String] {
         let limits = SandboxLimits { fuel: fuel, max_call_depth: 128, max_objects: max_objects }
-        let rt = TsRuntime.with_limits(limits, 4 * 1024 * 1024) catch err {
+        let mut rt = TsRuntime.with_limits(limits, 4 * 1024 * 1024) catch err {
             return Err(err.format())
         }
-        defer rt.destroy()
         let val_res = rt.eval_to_string(code)
         return match val_res {
-            Ok(s) => Ok(s),
+            Ok(s) => Ok("" + s),
             Err(err) => Err(err.format()),
         }
     })
     let inner = iso_res catch trap { return Err("RuntimeTrap: " + trap.message) }
-    return Ok(try inner)
+    return Ok(inner?)
 }

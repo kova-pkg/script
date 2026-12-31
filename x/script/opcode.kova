@@ -125,6 +125,7 @@ pub const UN_BIT_NOT: u16 = 3
 pub const UN_TYPEOF: u16 = 4
 pub const UN_VOID: u16 = 5
 
+@derive(BitwiseCopy)
 pub struct Instr {
     pub op: u8,
     pub flags: u8,
@@ -141,6 +142,7 @@ impl Instr {
     }
 }
 
+@derive(BitwiseCopy)
 pub struct UpvalDesc {
     pub is_local: bool,
     pub index: u16,
@@ -160,6 +162,7 @@ pub struct CompiledFunc {
     pub upvals: Vec[UpvalDesc],
 }
 
+@derive(BitwiseCopy)
 pub struct ImportBinding {
     pub spec_atom: u32,
     pub imported_atom: u32,
@@ -168,6 +171,7 @@ pub struct ImportBinding {
     pub is_namespace: bool,
 }
 
+@derive(BitwiseCopy)
 pub struct ExportBinding {
     pub exported_atom: u32,
     pub local_atom: u32,
@@ -188,27 +192,38 @@ pub struct ScriptModule {
 }
 
 impl ScriptModule {
-    pub fn destroy(self) -> void {
-        let atoms = self.atoms
-        let constants = self.constants
-        let funcs = self.funcs
-        let imports = self.imports
-        let exports = self.exports
-        let line_map = self.line_map
-        atoms.destroy()
-        constants.destroy()
+    pub fn clone_module(self) -> ScriptModule {
+        let mut funcs = Vec[CompiledFunc].with_capacity(self.funcs.len())
+        let src_funcs = self.funcs.as_slice()
         let mut i = 0
-        while i < funcs.len() {
-            let f = funcs.iter_get(i)
-            let code = f.code
-            let upvals = f.upvals
-            code.destroy()
-            upvals.destroy()
+        while i < src_funcs.len() {
+            funcs.push(CompiledFunc {
+                name_atom: src_funcs[i].name_atom,
+                param_count: src_funcs[i].param_count,
+                reg_count: src_funcs[i].reg_count,
+                is_arrow: src_funcs[i].is_arrow,
+                is_async: src_funcs[i].is_async,
+                is_generator: src_funcs[i].is_generator,
+                is_constructor: src_funcs[i].is_constructor,
+                is_derived_ctor: src_funcs[i].is_derived_ctor,
+                ic_count: src_funcs[i].ic_count,
+                code: src_funcs[i].code.clone(),
+                upvals: src_funcs[i].upvals.clone(),
+            })
             i += 1
         }
-        funcs.destroy()
-        imports.destroy()
-        exports.destroy()
-        line_map.destroy()
+        return ScriptModule {
+            name: "" + self.name,
+            atoms: self.atoms.clone_table(),
+            constants: self.constants.clone(),
+            funcs: funcs,
+            imports: self.imports.clone(),
+            exports: self.exports.clone(),
+            is_module: self.is_module,
+            line_map: LineMap { line_starts: self.line_map.line_starts.clone() },
+            instantiate_func: self.instantiate_func,
+            entry_func: self.entry_func,
+            total_ic_slots: self.total_ic_slots,
+        }
     }
 }

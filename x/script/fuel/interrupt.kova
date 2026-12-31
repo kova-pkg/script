@@ -23,12 +23,12 @@ import x.script.diagnostic.{ScriptErrKind, ScriptError}
 
 const INTERRUPT_SHARE_KIND: i64 = 4
 
-extern "c" fn keel_sync_completion_create() -> i64
-extern "c" fn keel_sync_export_handle(handle: i64, kind: i64) -> i64
-extern "c" fn keel_sync_import_handle(token: i64, kind: i64) -> i64
-extern "c" fn keel_sync_completion_complete(completion: i64) -> void
-extern "c" fn keel_completion_is_done(completion: i64) -> bool
-extern "c" fn keel_sync_completion_destroy(completion: i64) -> void
+extern "C" fn keel_sync_completion_create() -> i64
+extern "C" fn keel_sync_export_handle(handle: i64, kind: i64) -> i64
+extern "C" fn keel_sync_import_handle(token: i64, kind: i64) -> i64
+extern "C" fn keel_sync_completion_complete(completion: i64) -> void
+extern "C" fn keel_completion_is_done(completion: i64) -> bool
+extern "C" fn keel_sync_completion_destroy(completion: i64) -> void
 
 // Poll at least once every 256 dispatch ticks in addition to every native
 // work charge, so a runaway opcode loop is preempted promptly.
@@ -57,13 +57,13 @@ impl InterruptHandle {
 
     // May be called from another task or worker. The request is sticky.
     pub fn request(self) -> Result[void, ScriptError] {
-        let cell = try self.resolve()
+        let cell = self.resolve()?
         unsafe { keel_sync_completion_complete(cell) }
         return Ok(void)
     }
 
     pub fn is_requested(self) -> Result[bool, ScriptError] {
-        let cell = try self.resolve()
+        let cell = self.resolve()?
         return Ok(unsafe { keel_completion_is_done(cell) })
     }
 
@@ -94,7 +94,7 @@ pub fn poll_interrupt(handle: Option[InterruptHandle]) -> Result[void, ScriptErr
         return Err(interrupted_error())
     }
     if let Some(token) = handle {
-        if try token.is_requested() {
+        if token.is_requested()? {
             return Err(interrupted_error())
         }
     }

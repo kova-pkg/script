@@ -3,7 +3,6 @@
 package x.script
 
 import std.collections.{HashMap, Vec}
-import std.internal.rt.{byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_buf_push_str, keel_str_byte_at, keel_str_byte_len}
 
 // Pre-seeded well-known Atom IDs shared across script realms.
 pub const ATOM_EMPTY: u32 = 0
@@ -76,7 +75,7 @@ pub struct AtomTable {
 
 impl AtomTable {
     pub fn create() -> AtomTable {
-        let t = AtomTable {
+        let mut t = AtomTable {
             strings: Vec[String].with_capacity(64),
             ascii_flags: Vec[u8].with_capacity(64),
             map: HashMap[String, i64].with_capacity(64),
@@ -124,48 +123,53 @@ impl AtomTable {
         return t
     }
 
-    pub fn intern(self, text: String) -> u32 {
-        if let Some(existing) = self.map.get(text) {
+    pub fn intern(mut self, text: String) -> u32 {
+        if let Some(existing) = self.map.get_copy(text) {
             return existing as u32
         }
         let id = self.strings.len()
-        self.strings.push(text)
+        self.strings.push("" + text)
         self.ascii_flags.push(if check_is_ascii(text) { 1 } else { 0 })
-        let _ = self.map.insert(text, id)
+        let _ = self.map.insert("" + text, id)
         return id as u32
     }
 
     pub fn resolve(self, atom_id: u32) -> String {
-        return self.strings.get(atom_id as i64) ?? ""
+        let idx = atom_id as i64
+        let s = self.strings.as_slice()
+        if idx >= 0 && idx < s.len() {
+            return "" + s[idx]
+        }
+        return ""
     }
 
     pub fn is_ascii(self, atom_id: u32) -> bool {
-        return (self.ascii_flags.get(atom_id as i64) ?? 0) != 0
+        return (self.ascii_flags.get_copy(atom_id as i64) ?? 0) != 0
     }
 
-    pub fn new_symbol(self, desc: String) -> u32 {
+    pub fn new_symbol(mut self, desc: String) -> u32 {
         let id = self.sym_descriptions.len() as u32
-        self.sym_descriptions.push(desc)
+        self.sym_descriptions.push("" + desc)
         return id
     }
 
-    pub fn symbol_for(self, key: String) -> u32 {
-        if let Some(existing) = self.global_sym_map.get(key) {
+    pub fn symbol_for(mut self, key: String) -> u32 {
+        if let Some(existing) = self.global_sym_map.get_copy(key) {
             return existing as u32
         }
         let id = self.new_symbol(key)
-        let _ = self.global_sym_map.insert(key, id as i64)
+        let _ = self.global_sym_map.insert("" + key, id as i64)
         return id
     }
 
     pub fn symbol_key_for(self, sym_id: u32) -> Option[String] {
-        let keys = self.global_sym_map.keys()
-        defer keys.destroy()
+        let target = sym_id as i64
         let mut i = 0
-        while i < keys.len() {
-            let k = keys.iter_get(i)
-            if (self.global_sym_map.get(k) ?? -1) == (sym_id as i64) {
-                return Some(k)
+        while i < self.global_sym_map.len() {
+            if let Some(entry) = self.global_sym_map.entry_at(i) {
+                if entry.value[0] == target {
+                    return Some("" + entry.key[0])
+                }
             }
             i += 1
         }
@@ -173,28 +177,62 @@ impl AtomTable {
     }
 
     pub fn symbol_desc(self, sym_id: u32) -> String {
-        return self.sym_descriptions.get(sym_id as i64) ?? ""
+        let idx = sym_id as i64
+        let s = self.sym_descriptions.as_slice()
+        if idx >= 0 && idx < s.len() {
+            return "" + s[idx]
+        }
+        return ""
     }
 
-    pub fn clone_from(self, other: AtomTable) -> void {
+    pub fn clone_from(mut self, other: AtomTable) -> void {
         let mut i = self.strings.len()
-        while i < other.strings.len() {
-            let _ = self.intern(other.strings.iter_get(i))
+        let src = other.strings.as_slice()
+        while i < src.len() {
+            let _ = self.intern("" + src[i])
             i += 1
         }
     }
 
-    pub fn destroy(self) -> void {
-        let strings = self.strings
-        let ascii_flags = self.ascii_flags
-        let map = self.map
-        let sym_descriptions = self.sym_descriptions
-        let global_sym_map = self.global_sym_map
-        strings.destroy()
-        ascii_flags.destroy()
-        map.destroy()
-        sym_descriptions.destroy()
-        global_sym_map.destroy()
+    pub fn clone_table(self) -> AtomTable {
+        let n = self.strings.len()
+        let mut strings = Vec[String].with_capacity(n)
+        let mut ascii_flags = Vec[u8].with_capacity(n)
+        let mut map = HashMap[String, i64].with_capacity(n)
+        let src_s = self.strings.as_slice()
+        let src_a = self.ascii_flags.as_slice()
+        let mut i = 0
+        while i < n {
+            let name = "" + src_s[i]
+            strings.push("" + name)
+            ascii_flags.push(src_a[i])
+            let _ = map.insert(name, i)
+            i += 1
+        }
+        let sn = self.sym_descriptions.len()
+        let mut sym_descriptions = Vec[String].with_capacity(sn)
+        let src_sd = self.sym_descriptions.as_slice()
+        i = 0
+        while i < sn {
+            sym_descriptions.push("" + src_sd[i])
+            i += 1
+        }
+        let gn = self.global_sym_map.len()
+        let mut global_sym_map = HashMap[String, i64].with_capacity(gn)
+        i = 0
+        while i < gn {
+            if let Some(entry) = self.global_sym_map.entry_at(i) {
+                let _ = global_sym_map.insert("" + entry.key[0], entry.value[0])
+            }
+            i += 1
+        }
+        return AtomTable {
+            strings: strings,
+            ascii_flags: ascii_flags,
+            map: map,
+            sym_descriptions: sym_descriptions,
+            global_sym_map: global_sym_map,
+        }
     }
 }
 

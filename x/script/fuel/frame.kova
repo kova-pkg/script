@@ -56,7 +56,7 @@ impl FrameStack {
     // max_call_depth, returning the deterministic RangeError produced by
     // max_call_depth_error(). Push consumes the frame; a rejected frame is
     // disposed before reporting failure so the caller's stack is unchanged.
-    pub fn push(self, move frame: ExecFrame, max_call_depth: i64) -> Result[void, ScriptError] {
+    pub fn push(mut self, move frame: ExecFrame, max_call_depth: i64) -> Result[void, ScriptError] {
         match check_call_depth(self.depth(), max_call_depth) {
             Ok(_) => {
                 self.frames.push(frame)
@@ -69,16 +69,15 @@ impl FrameStack {
         }
     }
 
-    pub fn pop(self) -> Result[ExecFrame, ScriptError] {
+    pub fn pop(mut self) -> Result[ExecFrame, ScriptError] {
         match self.frames.pop() {
             Some(frame) => { return Ok(frame) },
             None => { return Err(frame_stack_underflow_error()) },
         }
     }
 
-    pub fn destroy(self) -> void {
-        let frames = self.frames
-        frames.destroy()
+    pub fn destroy(move self) -> void {
+        let _frames = move self.frames
     }
 }
 
@@ -101,9 +100,6 @@ fn dispose_frame_storage(move frame: ExecFrame) -> void {
     let upvals = frame.upvals
     let try_stack = frame.try_stack
     let dispose_stack = frame.dispose_stack
-    upvals.destroy()
-    try_stack.destroy()
-    dispose_stack.destroy()
 }
 
 fn frame_stack_underflow_error() -> ScriptError {
