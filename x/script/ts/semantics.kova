@@ -1517,7 +1517,7 @@ fn has_property_js_bounded(mut vm: RegisterVm, oid: u32, key: u32, remaining_in:
     if remaining_in <= 0 {
         return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Maximum prototype chain depth exceeded"))
     }
-    let mut remaining = remaining_in - 1
+    let mut remaining = remaining_in
     let ek = vm.realm.objects.as_slice()[oid as i64].exotic_kind
     let ei = vm.realm.objects.as_slice()[oid as i64].exotic_idx
     if ek == EXOTIC_PROXY {
@@ -1535,7 +1535,7 @@ fn has_property_js_bounded(mut vm: RegisterVm, oid: u32, key: u32, remaining_in:
             return Ok(vm.lang.is_truthy(vm.realm, r))
         }
         if px.target.is_object() {
-            return has_property_js_bounded(mut vm, px.target.obj_id(), key, remaining)
+            return has_property_js_bounded(mut vm, px.target.obj_id(), key, remaining - 1)
         }
         return Ok(false)
     }

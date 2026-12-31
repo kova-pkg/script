@@ -601,7 +601,18 @@ fn test_r4_final_property_edge_cases() -> Result[void, String] {
         "const r7Arr = [];\n" +
         "r7Base[50001] = 'r7_idx_ok';\n" +
         "Object.setPrototypeOf(r7Arr, r7Chain);\n" +
-        "check(r7Arr[50001] === 'r7_idx_ok', 'R7 deep acyclic trapless Proxy get succeeds');\n"
+        "check(r7Arr[50001] === 'r7_idx_ok', 'R7 deep acyclic trapless Proxy get succeeds');\n" +
+        // R8 P1: alternating ordinary -> proxy -> ordinary -> proxy chain charges each object exactly once
+        // (with shared handler, 500 pairs = 1000 chain objects so old 3/2 charging exceeded objects.len()).
+        "const r8Base = { altKey: 1, 60001: 'alt_idx' };\n" +
+        "const r8H = {};\n" +
+        "let r8Cur = r8Base;\n" +
+        "for (let i = 0; i < 500; i++) {\n" +
+        "  const px = new Proxy(r8Cur, r8H);\n" +
+        "  r8Cur = Object.create(px);\n" +
+        "}\n" +
+        "check(('altKey' in r8Cur) === true, 'R8 alternating ordinary/proxy string in succeeds');\n" +
+        "check((60001 in r8Cur) === true, 'R8 alternating ordinary/proxy numeric in succeeds');\n"
     let _ = rt.eval(r4_js) catch e { return Err("r4_final_property_edge_cases: " + e.format()) }
     println("PASS test_r4_final_property_edge_cases")
     return Ok(void)
