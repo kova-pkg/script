@@ -886,16 +886,26 @@ impl Realm {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid object handle"))
         }
         let shape_id = self.objects.as_slice()[obj_id as i64].shape_id
+        let flags = self.objects.as_slice()[obj_id as i64].flags
         let mut eff_key = key
         if let Some((mk, existing)) = self.find_shape_prop_key_with_weak(shape_id, key) {
             eff_key = mk
+            let mut old_attrs = existing.attrs
+            if (flags & OBJ_SEALED) != 0 { old_attrs &= ~PROP_CONFIGURABLE }
+            let locked = (old_attrs & PROP_CONFIGURABLE) == 0
             if (existing.attrs & PROP_ACCESSOR) != 0 {
                 let acc_idx = self.objects.as_slice()[obj_id as i64].slots.iter_get(existing.slot as i64).payload
                 let cur = self.objects.as_slice()[obj_id as i64].accessors.iter_get(acc_idx)
                 let next_get = if getter.is_undefined() { cur.getter } else { getter }
                 let next_set = if setter.is_undefined() { cur.setter } else { setter }
+                if locked && (!self.val_same_value(cur.getter, next_get) || !self.val_same_value(cur.setter, next_set)) {
+                    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot redefine a non-configurable property"))
+                }
                 let _ = self.objects.as_mut_slice()[obj_id as i64].accessors.set(acc_idx, AccessorPair { getter: next_get, setter: next_set })
                 return Ok(void)
+            }
+            if locked {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot redefine a non-configurable property"))
             }
         }
         return self.add_accessor(obj_id, eff_key, AccessorPair { getter: getter, setter: setter },

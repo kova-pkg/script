@@ -58,6 +58,19 @@ fn arg_at(args: Vec[ScriptValue], idx: i64) -> ScriptValue {
     return args.get_copy(idx) ?? ScriptValue.undefined()
 }
 
+fn is_canonical_numeric_index_string(name: String) -> bool {
+    if name == "-0" || name == "NaN" || name == "Infinity" || name == "-Infinity" {
+        return true
+    }
+    let n = unsafe { keel_str_byte_len(name) }
+    if n == 0 { return false }
+    let c0 = unsafe { keel_str_byte_at(name, 0) }
+    if c0 != 45 && (c0 < 48 || c0 > 57) { return false }
+    let num = parse_f64_str(name)
+    if num != num { return false }
+    return format_ts_number(num) == name
+}
+
 fn parse_array_index(name: String) -> i64 {
     let n = unsafe { keel_str_byte_len(name) }
     if n == 0 || n > 10 { return -1 }
@@ -1529,15 +1542,17 @@ fn has_property_js(mut vm: RegisterVm, oid: u32, key: u32) -> Result[bool, Scrip
             }
         }
     }
-    let ta_idx: i64 = if !is_symbol_prop_key(key) { parse_array_index(vm.realm.resolve_prop_key_name(key)) } else { -1 }
-    if ek == EXOTIC_TYPED_ARRAY && ta_idx >= 0 {
-        return Ok(ta_idx < typed_array_len(vm, oid))
+    let kname = if !is_symbol_prop_key(key) { vm.realm.resolve_prop_key_name(key) } else { "" }
+    let ta_idx: i64 = if !is_symbol_prop_key(key) { parse_array_index(kname) } else { -1 }
+    let is_canon_num = !is_symbol_prop_key(key) && is_canonical_numeric_index_string(kname)
+    if ek == EXOTIC_TYPED_ARRAY && (ta_idx >= 0 || is_canon_num) {
+        return Ok(ta_idx >= 0 && ta_idx < typed_array_len(vm, oid))
     }
     let mut cur: i64 = oid as i64
     while cur >= 0 {
         let cek = vm.realm.objects.as_slice()[cur].exotic_kind
-        if cek == EXOTIC_TYPED_ARRAY && ta_idx >= 0 {
-            return Ok(ta_idx < typed_array_len(vm, cur as u32))
+        if cek == EXOTIC_TYPED_ARRAY && (ta_idx >= 0 || is_canon_num) {
+            return Ok(ta_idx >= 0 && ta_idx < typed_array_len(vm, cur as u32))
         }
         let sid = vm.realm.objects.as_slice()[cur].shape_id
         if let Some(_) = vm.realm.find_shape_prop_with_weak(sid, key) {
@@ -1580,6 +1595,30 @@ fn exec_instanceof(mut vm: RegisterVm, lhs: ScriptValue, rhs: ScriptValue) -> Re
 fn lookup_proto_chain(mut vm: RegisterVm, start_proto: i64, orig_recv: ScriptValue, key: u32) -> Result[ScriptValue, ScriptError] {
     let mut cur = start_proto
     while cur >= 0 {
+        let cek = vm.realm.objects.as_slice()[cur].exotic_kind
+        if cek == EXOTIC_PROXY {
+            if is_symbol_prop_key(key) {
+                let px_idx = vm.realm.objects.as_slice()[cur].exotic_idx as i64
+                let px = vm.realm.proxies.iter_get(px_idx)
+                if px.revoked {
+                    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot perform 'get' on a proxy that has been revoked"))
+                }
+                let get_atom = vm.realm.atoms.intern("get")
+                let trap = vm.get_prop_fast_or_slow(px.handler, get_atom, -1)?
+                if !trap.is_nullish() {
+                    let mut targs = Vec[ScriptValue].with_capacity(3)
+                    targs.push(px.target)
+                    targs.push(ScriptValue.from_symbol(key & 0x7fffffff))
+                    targs.push(orig_recv)
+                    return vm.call_value(trap, px.handler, targs)
+                }
+                if px.target.is_object() {
+                    return lookup_proto_chain(vm, px.target.obj_id() as i64, orig_recv, key)
+                }
+                return Ok(ScriptValue.undefined())
+            }
+            return dispatch_proxy_get_key_str(mut vm, cur as u32, vm.realm.resolve_prop_key_name(key), orig_recv)
+        }
         let sid = vm.realm.objects.as_slice()[cur].shape_id
         // Check virtual getters defined as accessors on prototypes!
         if let Some(prop) = vm.realm.find_shape_prop_with_weak(sid, key) {
@@ -1888,27 +1927,42 @@ fn dispatch_proxy_get_key_str(mut vm: RegisterVm, proxy_oid: u32, key_s: String,
         return vm.call_value(trap, px.handler, targs)
     }
     if px.target.is_object() {
-        let t_oid = px.target.obj_id()
-        let t_ek = vm.realm.objects.as_slice()[t_oid as i64].exotic_kind
-        if t_ek == EXOTIC_PROXY {
-            return dispatch_proxy_get_key_str(mut vm, t_oid, key_s, recv)
-        }
         let idx = parse_array_index(key_s)
-        if idx >= 0 {
-            if t_ek == EXOTIC_ARRAY && idx < vm.realm.objects.as_slice()[t_oid as i64].elements.len() {
-                let elem = vm.realm.objects.as_slice()[t_oid as i64].elements.iter_get(idx)
-                if !elem.is_uninitialized() { return Ok(elem) }
-            }
-            if t_ek == EXOTIC_TYPED_ARRAY {
-                return Ok(typed_array_read(mut vm, t_oid, idx))
-            }
-        }
         let existing: Option[u32] = match vm.realm.atoms.map.get_copy(key_s) {
             Some(k) => Some(k as u32),
             None => vm.realm.lookup_weak_atom_key(key_s),
         }
-        if let Some(ekey) = existing {
-            return vm.get_prop_fast_or_slow(px.target, ekey, -1)
+        let mut cur: i64 = px.target.obj_id() as i64
+        let mut steps = 0
+        while cur >= 0 && steps < 64 {
+            let c_ek = vm.realm.objects.as_slice()[cur].exotic_kind
+            if c_ek == EXOTIC_PROXY {
+                return dispatch_proxy_get_key_str(mut vm, cur as u32, key_s, recv)
+            }
+            if idx >= 0 {
+                if c_ek == EXOTIC_ARRAY && idx < vm.realm.objects.as_slice()[cur].elements.len() {
+                    let elem = vm.realm.objects.as_slice()[cur].elements.iter_get(idx)
+                    if !elem.is_uninitialized() { return Ok(elem) }
+                }
+                if c_ek == EXOTIC_TYPED_ARRAY {
+                    return Ok(typed_array_read(mut vm, cur as u32, idx))
+                }
+            }
+            let sid = vm.realm.objects.as_slice()[cur].shape_id
+            if let Some(ekey) = existing {
+                if let Some(prop) = vm.realm.find_shape_prop_with_weak(sid, ekey) {
+                    let slot_val = vm.realm.objects.as_slice()[cur].slots.iter_get(prop.slot as i64)
+                    if (prop.attrs & PROP_ACCESSOR) != 0 {
+                        let getter = vm.realm.objects.as_slice()[cur].accessors.iter_get(slot_val.payload).getter
+                        if getter.is_undefined() { return Ok(ScriptValue.undefined()) }
+                        let empty = Vec[ScriptValue].new()
+                        return vm.call_value(getter, recv, empty)
+                    }
+                    return Ok(slot_val)
+                }
+            }
+            cur = vm.realm.shapes.get_proto(sid)
+            steps += 1
         }
     }
     return Ok(ScriptValue.undefined())

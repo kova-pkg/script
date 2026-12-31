@@ -519,6 +519,58 @@ fn test_r3_property_semantics_regressions() -> Result[void, String] {
     return Ok(void)
 }
 
+fn test_r4_final_property_edge_cases() -> Result[void, String] {
+    let mut rt = TsRuntime.create() catch e { return Err(e.format()) }
+    defer { rt.destroy() }
+    let _ = rt.register_fn("check", host_check) catch e { return Err(e.format()) }
+
+    // R4 P1 #1: define_accessor rejects overwriting a non-configurable weak data or accessor property.
+    let da_name = "r4_nonconf_weak_acc"
+    let da_val = rt.vm.realm.alloc_heap_str(da_name) catch e { return Err(e.format()) }
+    let da_key = match x.script.gc_retain_property_atom_impl(mut rt.vm.realm, da_val) {
+        x.script.AtomResult.Retained(id) => id,
+        x.script.AtomResult.Found(id) => id,
+        x.script.AtomResult.MemoryLimitExceeded(e) => return Err(e.format()),
+    }
+    let da_obj = rt.vm.realm.alloc_ordinary() catch e { return Err(e.format()) }
+    rt.vm.realm.define_own_prop(da_obj, da_key, ScriptValue.from_i64(42), 0) catch e { return Err(e.format()) }
+    let da_strong = rt.vm.realm.atoms.intern(da_name)
+    let da_res = rt.vm.realm.define_accessor(da_obj, da_strong, ScriptValue.undefined(), ScriptValue.undefined())
+    assert_true(match da_res { Err(_) => true, Ok(_) => false }, "R4 #1 define_accessor rejects non-configurable weak data prop")?
+
+    let r4_js =
+        // R4 P1 #2: interned array index still invokes Proxy prototype get trap with original receiver.
+        "const r4Px = new Proxy({}, { get(t, p, r) { return p + ':' + (r === r4Arr); } });\n" +
+        "const r4Arr = [];\n" +
+        "Object.setPrototypeOf(r4Arr, r4Px);\n" +
+        "const internedKey = '7';\n" +
+        "check(r4Arr[7] === '7:true', 'R4 #2 interned array index hits Proxy proto trap with receiver');\n" +
+        // R4 P1 #3: Proxy without get trap preserves original receiver for getters and delegates nested Proxy prototypes.
+        "const r4Nested = new Proxy({}, { get(t, p, r) { return 'nested:' + p + ':' + (r === r4Arr2); } });\n" +
+        "const r4Target = { get x() { return this.tag; } };\n" +
+        "Object.setPrototypeOf(r4Target, r4Nested);\n" +
+        "const r4Pass = new Proxy(r4Target, {});\n" +
+        "const r4Arr2 = [];\n" +
+        "r4Arr2.tag = 'orig_recv';\n" +
+        "Object.setPrototypeOf(r4Arr2, r4Pass);\n" +
+        "check(r4Arr2.x === 'orig_recv', 'R4 #3 trapless Proxy preserves original receiver on getter');\n" +
+        "check(r4Arr2[30001] === 'nested:30001:true', 'R4 #3 trapless Proxy forwards nested Proxy prototype with receiver');\n" +
+        // R4 P1 #4: TypedArray `in` rejects all invalid CanonicalNumericIndexString values without walking prototypes.
+        "const r4Ta = new Uint8Array(2);\n" +
+        "Object.setPrototypeOf(r4Ta, { '-0': 1, '-1': 1, '1.5': 1, 'NaN': 1, 'Infinity': 1, '-Infinity': 1, '4294967296': 1 });\n" +
+        "check(!('-0' in r4Ta), 'R4 #4 -0 rejected');\n" +
+        "check(!('-1' in r4Ta), 'R4 #4 -1 rejected');\n" +
+        "check(!('1.5' in r4Ta), 'R4 #4 1.5 rejected');\n" +
+        "check(!('NaN' in r4Ta), 'R4 #4 NaN rejected');\n" +
+        "check(!('Infinity' in r4Ta), 'R4 #4 Infinity rejected');\n" +
+        "check(!('-Infinity' in r4Ta), 'R4 #4 -Infinity rejected');\n" +
+        "check(!('4294967296' in r4Ta), 'R4 #4 >2^32-2 rejected');\n" +
+        "check((1 in r4Ta) === true, 'R4 #4 in-bounds index still true');\n"
+    let _ = rt.eval(r4_js) catch e { return Err("r4_final_property_edge_cases: " + e.format()) }
+    println("PASS test_r4_final_property_edge_cases")
+    return Ok(void)
+}
+
 fn run_all() -> Result[void, String] {
     let b0 = unsafe { keel_rt_audit_live_bytes() }
     let h0 = unsafe { keel_rt_audit_live_handles() }
@@ -531,6 +583,7 @@ fn run_all() -> Result[void, String] {
     test_upvalue_oom_no_trap()?
     test_r2_gc_and_property_regressions()?
     test_r3_property_semantics_regressions()?
+    test_r4_final_property_edge_cases()?
     let db = unsafe { keel_rt_audit_live_bytes() } - b0
     let dh = unsafe { keel_rt_audit_live_handles() } - h0
     println("AUDIT delta_bytes=" + fmt_i64(db) + " delta_handles=" + fmt_i64(dh))
