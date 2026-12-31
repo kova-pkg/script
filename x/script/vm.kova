@@ -2966,6 +2966,14 @@ impl RegisterVm {
         return Ok(None)
     }
 
+    fn charge_backward_handler_transfer(mut self, target_pc: i64, cur_pc: i64) -> Result[void, ScriptError] {
+        // `cur_pc` is the saved next PC (after the current instruction), matching jump metering.
+        if target_pc < cur_pc {
+            return self.realm.consume_fuel(1)
+        }
+        return Ok(void)
+    }
+
     // Unified iterative dispatcher. NEVER unwinds past `floor` (Guardrail P0-3).
     pub fn run_until_floor(mut self, floor: i64) -> RunExit {
         let lang = self.lang
@@ -3074,6 +3082,15 @@ impl RegisterVm {
                                     self.close_upvals_from(base + (handler.catch_reg as i64) + 1)
                                 }
                                 if handler.finally_pc >= 0 {
+                                    let cur_pc = self.realm.exec_state.frames.as_slice()[top_idx].pc
+                                    if let Err(fuel_err) = self.charge_backward_handler_transfer(handler.finally_pc, cur_pc) {
+                                        let popped = self.pop_and_cleanup_top_frame(true)
+                                        match self.deliver_throw(popped, fuel_err, floor) {
+                                            Ok(Some(exit)) => { return exit },
+                                            Ok(None) => { continue },
+                                            Err(err2) => { return self.unwind_to_floor(floor, err2) },
+                                        }
+                                    }
                                     let fpc = self.enter_finally(handler, completion)
                                     self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = fpc
                                 } else {
@@ -3153,27 +3170,23 @@ impl RegisterVm {
                                 let base = self.realm.exec_state.frames.as_slice()[top_idx].base_reg
                                 let _ = self.realm.exec_state.reg_stack.set(base + (handler.catch_reg as i64), js_val)
                                 let cur_pc = self.realm.exec_state.frames.as_slice()[top_idx].pc
-                                if handler.catch_pc <= cur_pc {
-                                    if let Err(fuel_err) = self.realm.consume_fuel(1) {
-                                        let popped = self.pop_and_cleanup_top_frame(true)
-                                        match self.deliver_throw(popped, fuel_err, floor) {
-                                            Ok(Some(exit)) => { return exit },
-                                            Ok(None) => { continue },
-                                            Err(err2) => { return self.unwind_to_floor(floor, err2) },
-                                        }
+                                if let Err(fuel_err) = self.charge_backward_handler_transfer(handler.catch_pc, cur_pc) {
+                                    let popped = self.pop_and_cleanup_top_frame(true)
+                                    match self.deliver_throw(popped, fuel_err, floor) {
+                                        Ok(Some(exit)) => { return exit },
+                                        Ok(None) => { continue },
+                                        Err(err2) => { return self.unwind_to_floor(floor, err2) },
                                     }
                                 }
                                 self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = handler.catch_pc
                             } else if handler.finally_pc >= 0 {
                                 let cur_pc = self.realm.exec_state.frames.as_slice()[top_idx].pc
-                                if handler.finally_pc <= cur_pc {
-                                    if let Err(fuel_err) = self.realm.consume_fuel(1) {
-                                        let popped = self.pop_and_cleanup_top_frame(true)
-                                        match self.deliver_throw(popped, fuel_err, floor) {
-                                            Ok(Some(exit)) => { return exit },
-                                            Ok(None) => { continue },
-                                            Err(err2) => { return self.unwind_to_floor(floor, err2) },
-                                        }
+                                if let Err(fuel_err) = self.charge_backward_handler_transfer(handler.finally_pc, cur_pc) {
+                                    let popped = self.pop_and_cleanup_top_frame(true)
+                                    match self.deliver_throw(popped, fuel_err, floor) {
+                                        Ok(Some(exit)) => { return exit },
+                                        Ok(None) => { continue },
+                                        Err(err2) => { return self.unwind_to_floor(floor, err2) },
                                     }
                                 }
                                 let fpc = self.enter_finally(handler, FrameCompletion.Throw(err.clone()))

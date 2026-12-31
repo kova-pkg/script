@@ -415,7 +415,7 @@ fn host_arm_gc(ctx: HostCallCtx, mut realm: Realm, args: Vec[ScriptValue]) -> Re
     let _ = ctx
     let _ = args.len()
     arm_gc_pending(mut realm)
-    return Ok(ScriptValue.undefined())
+    return Ok(ScriptValue.from_i64(realm.gc_stats_snapshot().collections as i64))
 }
 
 fn test_r1_review_regressions() -> Result[void, String] {
@@ -734,20 +734,70 @@ fn test_r2_review_regressions() -> Result[void, String] {
             },
         }
 
-        // Source-path thrown-value survival under pending exit GC.
+        // Source-path return & thrown-value survival strictly across the module-exit safepoint:
+        // construct result FIRST, call armGc() (records collections_before_exit into globalThis.__gcBefore),
+        // then immediately RETURN / THROW and assert collections_after > collections_before_exit.
         let _ = rt.register_fn("armGc", host_arm_gc) catch e { return Err(e.format()) }
-        let c3 = rt.vm.realm.gc_stats_snapshot().collections
-        match rt.eval("const msg = 'src_exit_' + 'thrown_ok'; armGc(); throw msg;") {
+        let ret_exit_val = rt.eval("const msg = 'src_exit_' + 'ret_ok'; globalThis.__gcBefore = armGc(); msg;") catch e {
+            return Err("source exit return failed: " + e.format())
+        }
+        let after_ret = rt.vm.realm.gc_stats_snapshot().collections as i64
+        let before_ret = rt.eval_to_string("globalThis.__gcBefore") catch e { return Err(e.format()) }
+        assert_true(fmt_i64(after_ret) != before_ret, "GC must strictly fire across source module-exit safepoint on return")?
+        assert_true(rt.vm.realm.str_val(ret_exit_val) == "src_exit_ret_ok", "source returned heap string corrupted across exit GC")?
+
+        match rt.eval("const msg = 'src_exit_' + 'thrown_ok'; globalThis.__gcBefore = armGc(); throw msg;") {
             Ok(_) => return Err("source throw unexpectedly succeeded"),
             Err(err) => {
-                let c4 = rt.vm.realm.gc_stats_snapshot().collections
-                assert_true(c4 > c3, "GC must collect during source exit safepoint on throw")?
+                let after_thr = rt.vm.realm.gc_stats_snapshot().collections as i64
+                let before_thr = rt.eval_to_string("globalThis.__gcBefore") catch e { return Err(e.format()) }
+                assert_true(fmt_i64(after_thr) != before_thr, "GC must strictly fire across source module-exit safepoint on throw")?
                 assert_true(rt.vm.realm.str_val(err.thrown) == "src_exit_thrown_ok", "source thrown heap string corrupted across exit GC")?
             },
         }
     }
 
-    println("PASS test_r2_review_regressions (all 5 R2 groups)")
+    // 6) R3: Adjacent catch handler immediately following THROW (catch_pc == saved cur_pc) must NOT be charged backward-jump fuel.
+    {
+        let mut rt = TsRuntime.with_limits(SandboxLimits { fuel: 1, max_call_depth: 64, max_objects: 8192 }, 8 * 1024 * 1024) catch e {
+            return Err(e.format())
+        }
+        defer { rt.destroy() }
+        // pc 0: LOAD_INT r0 = 42
+        // pc 1: PUSH_TRY catch_reg=r1, catch_pc=3, finally_pc=NONE
+        // pc 2: THROW r0           (saved next PC is 3 == catch_pc!)
+        // pc 3: RETURN r1          (adjacent catch handler — forward/fallthrough, NOT backward!)
+        let mut code = Vec[KbcWireInstr].with_capacity(4)
+        code.push(KbcWireInstr { op: OP_LOAD_INT, flags: 0, a: 0, b: 0, c: 0, imm: 42 })
+        code.push(KbcWireInstr { op: OP_PUSH_TRY, flags: 0, a: 1, b: 3, c: 65535, imm: 0 })
+        code.push(KbcWireInstr { op: OP_THROW, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+        code.push(KbcWireInstr { op: OP_RETURN, flags: 0, a: 1, b: 0, c: 0, imm: 0 })
+        let mut funcs = Vec[KbcWireFunction].with_capacity(1)
+        funcs.push(KbcWireFunction {
+            name: "adj_catch",
+            flags: 0, param_count: 0, local_count: 2, max_stack: 2, code: move code,
+        })
+        let wm = KbcWireModule {
+            source: KbcSourceIdentity.zero("kbc1://integration/adj_catch.js"),
+            limits: KbcResourceLimits {
+                max_stack: 8, max_locals: 8, max_constants: 8,
+                max_instructions: 16, max_recursion: 16, max_memory_bytes: 1024 * 1024,
+            },
+            constants: Vec[KbcWireConstant].new(),
+            functions: move funcs,
+        }
+        let bytes = match kbc_encode_wire(wm) {
+            Ok(b) => b,
+            Err(ve) => return Err("adj_catch encode failed: " + ve.code + ": " + ve.message),
+        }
+        // Only 1 unit of fuel is available (consumed by entry frame push); 0 remains at THROW -> catch_pc=3.
+        let v = rt.eval_kbc1(bytes) catch e {
+            return Err("adjacent catch handler falsely charged fuel: " + e.format())
+        }
+        assert_true(v.is_int() && v.payload == 42, "adjacent catch handler expected 42")?
+    }
+
+    println("PASS test_r2_review_regressions (all 6 R2/R3 groups)")
     return Ok(void)
 }
 
