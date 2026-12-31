@@ -1111,6 +1111,48 @@ impl Realm {
             i += 1
         }
         i = 0
+        let es_flen = self.exec_state.frames.len()
+        while i < es_flen {
+            let ef = self.exec_state.frames.iter_get(i)
+            self.push_mark_val(mut work, ef.continuation.receiver)
+            self.push_mark_val(mut work, ef.pending.value)
+            if ef.susp_obj >= 0 {
+                self.push_mark_val(mut work, ScriptValue.from_object(ef.susp_obj as u32))
+            }
+            i += 1
+        }
+        i = 0
+        let es_hlen = self.exec_state.handlers.len()
+        while i < es_hlen {
+            let hf = self.exec_state.handlers.iter_get(i)
+            if hf.has_saved_completion {
+                self.push_mark_val(mut work, hf.saved_completion.value)
+            }
+            i += 1
+        }
+        i = 0
+        let es_dlen = self.exec_state.disposals.len()
+        while i < es_dlen {
+            let de = self.exec_state.disposals.iter_get(i)
+            self.push_mark_val(mut work, de.resource)
+            self.push_mark_val(mut work, de.method)
+            i += 1
+        }
+        i = 0
+        let es_ulen = self.exec_state.open_upvals.len()
+        while i < es_ulen {
+            let uid = self.exec_state.open_upvals.iter_get(i) as i64
+            if uid >= 0 && uid < self.upvalues.len() {
+                let uv = self.upvalues.iter_get(uid)
+                if !uv.is_open {
+                    self.push_mark_val(mut work, uv.closed)
+                } else if uv.abs_reg >= 0 && uv.abs_reg < self.exec_state.reg_stack.len() {
+                    self.push_mark_val(mut work, self.exec_state.reg_stack.iter_get(uv.abs_reg))
+                }
+            }
+            i += 1
+        }
+        i = 0
         while i < extra_roots.len() {
             self.push_mark_val(mut work, extra_roots.iter_get(i))
             i += 1

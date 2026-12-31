@@ -5,7 +5,7 @@ package fuel.frame_test
 import std.collections.{Vec}
 
 import x.script.diagnostic.{ScriptErrKind, ScriptError}
-import x.script.fuel.frame.{ExecFrame as FuelExecFrame, FrameStack, check_call_depth}
+import x.script.fuel.frame.{FuelExecFrame, FrameStack, check_call_depth}
 import x.script.heap.{DisposeEntry, TryEntry}
 import x.script.value.{ScriptValue}
 

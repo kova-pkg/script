@@ -181,6 +181,9 @@ impl ModuleCompiler {
 
     fn emit(mut self, op: u8, a: u16, b: u16, c: u16, imm: i64, off: i32) -> i64 {
         let idx = self.top_idx()
+        if op == OP_REST_ARGS {
+            self.active_frames.as_mut_slice()[idx].uses_arguments = true
+        }
         let pc = self.active_frames.as_slice()[idx].code.len()
         self.active_frames.as_mut_slice()[idx].code.push(Instr.make(op, a, b, c, imm, off))
         return pc

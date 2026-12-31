@@ -1,0 +1,49 @@
+//! M1-C-owned KBC1 verification and module publication contract implementation.
+//!
+//! This file belongs strictly to M1-C's write_set. Frozen `m1_contract.kova`
+//! forwards public KBC1 / verifier / publication entrypoints directly here.
+
+package x.script
+
+import heap
+import m1_module_types
+import opcode
+import std.bytes.{Bytes}
+
+pub fn kbc_encode_impl(module: VerifiedModule) -> EncodeResult {
+    if module.instruction_count() < 0 {
+        return EncodeResult.Rejected(ModuleVerifyError.make("invalid_module", "negative instruction count"))
+    }
+    return EncodeResult.Rejected(ModuleVerifyError.make(
+        "not_implemented_m1c",
+        "KBC1 encoder seam is fail-closed until M1-C integration",
+    ))
+}
+
+pub fn kbc_decode_and_verify_impl(bytes: Bytes, limits: DecodeLimits) -> VerifyResult {
+    let _ = limits
+    if bytes.len() < 0 {
+        return VerifyResult.Rejected(ModuleVerifyError.make("invalid_input", "negative byte length"))
+    }
+    return VerifyResult.Rejected(ModuleVerifyError.make(
+        "not_implemented_m1c",
+        "KBC1 decoder/verifier seam is fail-closed until M1-C integration",
+    ))
+}
+
+pub fn kbc_verify_script_module_impl(move module: ScriptModule, limits: VerifyLimits) -> VerifyResult {
+    let _ = module
+    let _ = limits
+    return VerifyResult.Rejected(ModuleVerifyError.make(
+        "not_implemented_m1c",
+        "script module verifier seam is fail-closed until M1-C integration",
+    ))
+}
+
+pub fn kbc_install_module_impl(mut realm: Realm, move module: VerifiedModule) -> InstallResult {
+    let VerifiedModule { module: inner, features: _f, instruction_count: _ic, max_frame_slots: _mf } = move module
+    return match realm.register_module_owned(move inner, true) {
+        Ok(id) => InstallResult.Installed(id),
+        Err(err) => InstallResult.Rejected(err),
+    }
+}

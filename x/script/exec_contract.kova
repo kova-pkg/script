@@ -1,0 +1,59 @@
+//! M1-A-owned scheduler contract implementation.
+//!
+//! This file belongs strictly to M1-A's write_set. Frozen `m1_contract.kova`
+//! forwards public scheduler entrypoints directly here.
+
+package x.script
+
+import diagnostic
+import heap
+import m1_execution_types
+import vm
+
+fn exec_not_implemented() -> ScriptError {
+    return ScriptError.runtime(
+        ScriptErrKind.HostError,
+        "NotImplementedError",
+        "M1-A iterative scheduler seam not yet installed",
+    )
+}
+
+pub fn exec_push_call_impl(mut vm: RegisterVm, call: CallRequest) -> PushResult {
+    let _ = call
+    if vm.realm.counter(CNT_MAX_DEPTH) < 0 {
+        return PushResult.Failed(exec_not_implemented())
+    }
+    return PushResult.Failed(exec_not_implemented())
+}
+
+pub fn exec_run_until_impl(mut vm: RegisterVm, floor: i64) -> RunExit {
+    let _ = floor
+    if vm.realm.counter(CNT_MAX_DEPTH) < 0 {
+        return RunExit.Failed(exec_not_implemented())
+    }
+    return RunExit.Failed(exec_not_implemented())
+}
+
+pub fn exec_complete_frame_impl(mut vm: RegisterVm, result: Completion) -> ExecStep {
+    let _ = result
+    if vm.realm.counter(CNT_MAX_DEPTH) < 0 {
+        return ExecStep.Failed(exec_not_implemented())
+    }
+    return ExecStep.Failed(exec_not_implemented())
+}
+
+pub fn exec_resume_suspended_impl(mut vm: RegisterVm, request: ResumeRequest) -> PushResult {
+    let _ = request
+    if vm.realm.counter(CNT_MAX_DEPTH) < 0 {
+        return PushResult.Failed(exec_not_implemented())
+    }
+    return PushResult.Failed(exec_not_implemented())
+}
+
+pub fn exec_call_value_impl(mut vm: RegisterVm, call: CallRequest) -> CallResult {
+    let _ = call
+    if vm.realm.counter(CNT_MAX_DEPTH) < 0 {
+        return CallResult.Thrown(exec_not_implemented())
+    }
+    return CallResult.Thrown(exec_not_implemented())
+}

@@ -42,11 +42,16 @@ pub const RESUME_THROW: u32 = 2
 pub const RESUME_AWAIT_FULFILL: u32 = 3
 pub const RESUME_AWAIT_REJECT: u32 = 4
 
+pub const NO_REG_U16: u16 = 65535
+
 @derive(BitwiseCopy)
 pub struct Completion {
     pub kind: u32,
     pub value: ScriptValue,
     pub target_pc: i64,
+    pub try_depth: i64,
+    pub dispose_depth: i64,
+    pub close_reg: u16,
 }
 
 impl Completion {
@@ -55,6 +60,9 @@ impl Completion {
             kind: COMP_NORMAL,
             value: ScriptValue.undefined(),
             target_pc: -1,
+            try_depth: 0,
+            dispose_depth: 0,
+            close_reg: NO_REG_U16,
         }
     }
 
@@ -63,6 +71,26 @@ impl Completion {
             kind: kind,
             value: val,
             target_pc: target_pc,
+            try_depth: 0,
+            dispose_depth: 0,
+            close_reg: NO_REG_U16,
+        }
+    }
+
+    pub fn unwind_jump(
+        kind: u32,
+        target_pc: i64,
+        try_depth: i64,
+        dispose_depth: i64,
+        close_reg: u16,
+    ) -> Completion {
+        return Completion {
+            kind: kind,
+            value: ScriptValue.undefined(),
+            target_pc: target_pc,
+            try_depth: try_depth,
+            dispose_depth: dispose_depth,
+            close_reg: close_reg,
         }
     }
 }

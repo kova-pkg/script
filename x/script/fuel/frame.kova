@@ -1,7 +1,7 @@
 //! Explicit VM execution-frame and call-depth contract.
 //!
 //! Guest calls must run on a heap-owned frame stack rather than recursively on
-//! the host fiber stack. `ExecFrame` mirrors the frame data currently consumed
+//! the host fiber stack. `FuelExecFrame` mirrors the frame data currently consumed
 //! by `RegisterVm`; `FrameStack` is the bounded owner that a later wave will
 //! drive in the dispatch loop. Frames are stored in call order and returned in
 //! LIFO order, so returning from a callee leaves its caller's continuation at
@@ -18,7 +18,7 @@ import std.collections.{Vec}
 // The caller owns the vectors inside a frame and must unwind them after the
 // frame is popped, because register-stack cleanup is coupled to the VM's
 // unwind path.
-pub struct ExecFrame {
+pub struct FuelExecFrame {
     pub mod_idx: u32,
     pub func_idx: u32,
     pub base_reg: i64,
@@ -36,12 +36,12 @@ pub struct ExecFrame {
 // without consuming host stack. `destroy` releases only stack storage; callers
 // must have drained and unwound all frames first.
 pub struct FrameStack {
-    frames: Vec[ExecFrame],
+    frames: Vec[FuelExecFrame],
 }
 
 impl FrameStack {
     pub fn create(capacity: i64) -> FrameStack {
-        return FrameStack { frames: Vec[ExecFrame].with_capacity(capacity) }
+        return FrameStack { frames: Vec[FuelExecFrame].with_capacity(capacity) }
     }
 
     pub fn depth(self) -> i64 {
@@ -56,7 +56,7 @@ impl FrameStack {
     // max_call_depth, returning the deterministic RangeError produced by
     // max_call_depth_error(). Push consumes the frame; a rejected frame is
     // disposed before reporting failure so the caller's stack is unchanged.
-    pub fn push(mut self, move frame: ExecFrame, max_call_depth: i64) -> Result[void, ScriptError] {
+    pub fn push(mut self, move frame: FuelExecFrame, max_call_depth: i64) -> Result[void, ScriptError] {
         match check_call_depth(self.depth(), max_call_depth) {
             Ok(_) => {
                 self.frames.push(frame)
@@ -69,7 +69,7 @@ impl FrameStack {
         }
     }
 
-    pub fn pop(mut self) -> Result[ExecFrame, ScriptError] {
+    pub fn pop(mut self) -> Result[FuelExecFrame, ScriptError] {
         match self.frames.pop() {
             Some(frame) => { return Ok(frame) },
             None => { return Err(frame_stack_underflow_error()) },
@@ -96,7 +96,7 @@ pub fn max_call_depth_error() -> ScriptError {
     )
 }
 
-fn dispose_frame_storage(move frame: ExecFrame) -> void {
+fn dispose_frame_storage(move frame: FuelExecFrame) -> void {
     let upvals = frame.upvals
     let try_stack = frame.try_stack
     let dispose_stack = frame.dispose_stack

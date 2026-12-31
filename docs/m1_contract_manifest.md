@@ -43,13 +43,16 @@ Reconciles all 16 `EXOTIC_*` constants in `x/script/heap.kova` (`0..15`) against
 |---|---|---|---|
 | `upvalues: Vec[UpvalueCell]` | Shared mutable capture cells | Independently referenced by closures, active frames, suspended cells; closed `uv.closed` traced | **Yes** (`free_upvalues` + independent `SlotMeta` mark/alive tracking; reclaim only when unreachable from all owners) |
 | `objects: Vec[HeapObject]` | Primary object table | Traced via iterative mark worklist | Already has `free_objects`; payload `Vec`s cleared on sweep |
+| `free_objects: Vec[u32]` | Object free-list | Non-reference indices (not traced) | Reused by `alloc_object_with_proto` |
+| `counters: Vec[i64]` | Realm counters & root object IDs | Root IDs `CNT_PROTO_OBJECT..CNT_ROOT_OBJ_END` traced directly | Realm-lifetime fixed table |
 | `ics: Vec[InlineCache]` | Inline cache slots | Module-lifetime | No (fixed per installed module; reset on shape invalidation if needed) |
 | `microtasks: Vec[MicrotaskJob]` | FIFO job queue | Rooted from `CNT_MICROTASK_HEAD..len()` | Queue clears on drain |
 | `host_fns: Vec[HostFnEntry]` | Host callbacks | Realm-lifetime | No |
 | `externals: TaggedSlotMap` | Host external handles | Generational handle map | Manual via `release_external` |
+| `external_handles: Vec[Handle[ExternalResourceTag]]` | Index-to-handle map for `externals` | Non-reference handle metadata (cleared on `release_external`) | Cleared on release |
 | `pinned_roots: Vec[ScriptValue]` | Native root stack | Rooted directly | Popped by `root_scope_end` |
 | `active_frames: Vec[ActiveFrameRoots]` | Legacy M0 active frame roots | Rooted directly | Popped on frame exit (replaced by `exec_state` in M1-A) |
-| `exec_state: ExecutionState` | M1-A GC-visible execution state owner | `native_roots` and `reg_stack` traced directly | Managed by M1-A scheduler |
+| `exec_state: ExecutionState` | M1-A GC-visible execution state owner | `reg_stack`, `native_roots`, `frames[*].{continuation.receiver, pending.value, susp_obj}`, `handlers[*].saved_completion.value` (when `has_saved_completion`), `disposals[*].{resource, method}`, `open_upvals[*]` (closed `uv.closed` and open `reg_stack[abs_reg]`) traced directly in `collect_gc_inner` | Managed by M1-A scheduler |
 
 ---
 
@@ -103,9 +106,9 @@ All integers are little-endian fixed-width.
 | `SOURCE`, `LIMITS`, `CONSTANTS`, `FUNCTIONS`, `CODE` | **Supported (v1.0)** | Required five-section format |
 | Primitives & portable UTF-8 strings | **Supported (v1.0)** | No runtime `AtomId`/object ID/shape ID/pointer |
 | Ordinary functions, calls, locals, branches, loops, return, throw | **Supported (v1.0)** | `WireFunction.flags` must be `0` |
-| Binary/unary ops, basic array/object/element ops | **Supported (v1.0)** | Portable operands only |
+| Binary/unary ops, basic array/object/element ops (`OP_DEFINE_PROP`, `OP_DEFINE_ACCESSOR`, `OP_COPY_DATA_PROPS`) | **Supported (v1.0)** | Register operands + immediate flags/subops; no atoms required |
 | Balanced sync `try` / `catch` / `finally` (`OP_PUSH_TRY`/`OP_POP_TRY`/`OP_END_FINALLY`/`OP_JUMP_UNWIND`) | **Supported (v1.0)** | Verified in-stream (no separate handler side-table in v1.0) |
-| Atom table / portable property-name table (`OP_GET_PROP_IC`, `OP_GET_GLOBAL`, etc.) | **Deferred (v1.1)** | Absent from v1.0; rejected as `missing_reference_table` |
+| Atom table / portable property-name table (`OP_GET_PROP_IC`, `OP_GET_GLOBAL`, `OP_NEW_REGEXP`, etc.) | **Deferred (v1.1)** | Absent from v1.0; rejected as `missing_reference_table` (`OP_NEW_REGEXP` encodes pattern/flags atom IDs in `B`/`C`) |
 | Upvalue descriptors & closure metadata (`upvals`, `is_arrow`, `is_constructor`, `is_derived_ctor`, `uses_arguments`) | **Deferred (v1.1)** | Absent from v1.0 `WireFunction` record |
 | Inline-cache slot metadata (`ic_count`, `total_ic_slots`) | **Deferred (v1.1)** | Absent from v1.0 |
 | Generators & async (`OP_YIELD`, `OP_AWAIT`, `OP_GET_ASYNC_ITER`) | **Deferred (v1.1)** | `WireFunction.flags` has no async/generator bits in v1.0 |
@@ -121,6 +124,7 @@ All integers are little-endian fixed-width.
 Each bullet lists an exact file path or an exclusive new-file namespace. No path or namespace appears in more than one DWU.
 
 ### `M1-A` — Iterative Scheduler, Calling Convention, Unwinding & Native Bridge
+- `x/script/exec_contract.kova`
 - `x/script/vm.kova`
 - `x/script/exec_*.kova`
 - `x/script/native_bridge_*.kova`
@@ -128,6 +132,7 @@ Each bullet lists an exact file path or an exclusive new-file namespace. No path
 - `bench/m1/calls/**`
 
 ### `M1-B` — GC, Collectible Strings, Free-Lists, Dynamic Atoms & Memory Accounting
+- `x/script/gc_contract.kova`
 - `x/script/heap.kova`
 - `x/script/value.kova`
 - `x/script/atom.kova`
@@ -141,6 +146,7 @@ Each bullet lists an exact file path or an exclusive new-file namespace. No path
 - `bench/m1/heap/**`
 
 ### `M1-C` — KBC1 Codec Port, Canonical Opcode Unification, Verifier & Publication
+- `x/script/kbc_contract.kova`
 - `x/script/kbc_*.kova`
 - `x/script/module_loader_*.kova`
 - `src/bytecode/wire_format/README.md`
