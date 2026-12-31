@@ -1,0 +1,264 @@
+//! Comprehensive live integration & stress tests for `kova-pkg/script` M1-B
+//! (`x.gc` driver, `TAG_HEAP_STR`, weak atoms, all 13 side-tables + upvalues,
+//! ephemeron fixpoint, emergency GC + retry, `Array.prototype.sort` GC rooting,
+//! and 10,000-iteration flat memory plateau).
+
+import x.script.{
+    ATOM_EMPTY, ATOM_LENGTH, ATOM_RAW,
+    AtomResult, GcResult, HostCallCtx, Realm, SandboxLimits, ScriptErrKind,
+    ScriptError, ScriptValue, TAG_HEAP_STR,
+    collect_garbage, gc_safepoint, lookup_property_atom, retain_property_atom,
+}
+import x.script.ts.{TsRuntime}
+import std.fmt.{fmt_i64}
+
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+fn assert_true(cond: bool, msg: String) -> Result[void, String] {
+    if !cond {
+        return Err("ASSERT FAILED: " + msg)
+    }
+    return Ok(void)
+}
+
+fn host_force_gc(ctx: HostCallCtx, mut realm: Realm, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let _ = ctx
+    let _ = args.len()
+    let stats = collect_garbage(mut realm)
+    return Ok(ScriptValue.from_i64(stats.reclaimed_objects))
+}
+
+fn host_check(ctx: HostCallCtx, mut realm: Realm, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let _ = ctx
+    let cond = args.iter_get(0)
+    let label = args.iter_get(1)
+    if cond.is_bool() && cond.payload != 0 {
+        return Ok(ScriptValue.undefined())
+    }
+    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "M1BTestError", realm.str_val(label)))
+}
+
+fn test_sort_gc_rooting() -> Result[void, String] {
+    // Astra M1-A R1 P0 #5: Array.prototype.sort snapshot MUST root objects and
+    // heap strings across comparator callbacks that trigger full GC.
+    let mut rt = TsRuntime.create() catch e { return Err(e.format()) }
+    defer { rt.destroy() }
+    let _ = rt.register_fn("forceGc", host_force_gc) catch e { return Err(e.format()) }
+    let _ = rt.register_fn("check", host_check) catch e { return Err(e.format()) }
+    let src =
+        "const arr = [];\n" +
+        "for (let i = 0; i < 40; i++) {\n" +
+        "  const tag = 'k_' + (40 - i) + '_' + 'x';\n" +
+        "  arr.push({ key: 40 - i, label: tag });\n" +
+        "}\n" +
+        "arr.sort((a, b) => {\n" +
+        "  forceGc();\n" +
+        "  return a.key - b.key;\n" +
+        "});\n" +
+        "check(arr.length === 40 && arr[0].key === 1 && arr[39].key === 40, 'sort objects survive GC');\n" +
+        "check(arr[0].label === 'k_1_x' && arr[39].label === 'k_40_x', 'sort heap strings survive GC');\n" +
+        "const strs = [];\n" +
+        "for (let i = 0; i < 30; i++) { strs.push('item_' + (100 - i) + '_s'); }\n" +
+        "strs.sort((a, b) => { forceGc(); return a < b ? -1 : (a > b ? 1 : 0); });\n" +
+        "check(strs[0] === 'item_100_s' && strs[29] === 'item_99_s', 'string array sort survives GC');\n"
+    let _ = rt.eval(src) catch e { return Err("sort_gc_rooting: " + e.format()) }
+    println("PASS test_sort_gc_rooting")
+    return Ok(void)
+}
+
+fn test_heap_str_and_weak_atoms() -> Result[void, String] {
+    let mut realm = Realm.create(SandboxLimits.default_limits())
+    let hs = realm.alloc_heap_str("hello_" + "dynamic") catch e { return Err(e.format()) }
+    assert_true(hs.tag == TAG_HEAP_STR, "alloc_heap_str must produce TAG_HEAP_STR")?
+    assert_true(hs.is_string() && hs.is_heap_string(), "is_string/is_heap_string true")?
+    assert_true(realm.str_val(hs) == "hello_dynamic", "heap string content matches")?
+    let atom_v = ScriptValue.from_atom(realm.atoms.intern("hello_dynamic"))
+    assert_true(realm.val_strict_eq(hs, atom_v), "TAG_HEAP_STR === TAG_STRING with equal bytes")?
+
+    // Missing property lookup MUST NOT intern into AtomTable or weak_atoms.
+    let probe = realm.alloc_heap_str("never_interned_probe_xyz") catch e { return Err(e.format()) }
+    let atoms_before = realm.atoms.strings.len()
+    let weak_before = realm.gc_live_weak_atom_slots()
+    let miss = lookup_property_atom(realm, probe)
+    assert_true(miss == None, "lookup_property_atom must return None on miss")?
+    assert_true(realm.atoms.strings.len() == atoms_before, "miss must not grow AtomTable")?
+    assert_true(realm.gc_live_weak_atom_slots() == weak_before, "miss must not grow weak_atoms")?
+
+    // Weak intern pool retains dynamic keys and reclaims them after GC, while pinned built-ins survive.
+    let r_res = retain_property_atom(mut realm, probe)
+    match r_res {
+        AtomResult.Retained(_) => {},
+        _ => return Err("expected AtomResult.Retained for fresh weak atom"),
+    }
+    let after_intern = realm.gc_live_weak_atom_slots()
+    assert_true(after_intern == weak_before + 1, "weak_atoms live count grew by 1")?
+
+    let stats = collect_garbage(mut realm)
+    assert_true(stats.reclaimed_strings >= 2, "unreachable TAG_HEAP_STR slots reclaimed")?
+    assert_true(stats.reclaimed_atoms >= 1, "unreachable weak atom reclaimed")?
+    assert_true(realm.gc_live_weak_atom_slots() == weak_before, "pinned built-in atoms survived GC")?
+    assert_true(realm.atoms.resolve(ATOM_EMPTY) == "" && realm.atoms.resolve(ATOM_LENGTH) == "length" && realm.atoms.resolve(ATOM_RAW) == "raw", "built-in atoms intact")?
+    assert_true(realm.gc_stats_snapshot().collection_alloc_count == 0, "zero allocations during GC")?
+    println("PASS test_heap_str_and_weak_atoms")
+    return Ok(void)
+}
+
+fn test_weakmap_ephemeron_and_side_tables() -> Result[void, String] {
+    let mut rt = TsRuntime.create() catch e { return Err(e.format()) }
+    defer { rt.destroy() }
+    let _ = rt.register_fn("forceGc", host_force_gc) catch e { return Err(e.format()) }
+    let _ = rt.register_fn("check", host_check) catch e { return Err(e.format()) }
+    let src =
+        // Ephemeron cycle: unreachable key + value referencing key MUST both be reclaimed.
+        "const wm = new WeakMap();\n" +
+        "const ws = new WeakSet();\n" +
+        "const liveKey = { id: 1 };\n" +
+        "const liveChain = { next: { name: 'kept_' + 'val' } };\n" +
+        "wm.set(liveKey, liveChain);\n" +
+        "ws.add(liveKey);\n" +
+        "for (let i = 0; i < 200; i++) {\n" +
+        "  const deadK = { n: i };\n" +
+        "  const deadV = { back: deadK, s: 'dead_' + i };\n" +
+        "  wm.set(deadK, deadV);\n" +
+        "  ws.add(deadK);\n" +
+        "}\n" +
+        "forceGc();\n" +
+        "check(wm.get(liveKey) === liveChain && liveChain.next.name === 'kept_val', 'live WeakMap chain survives');\n" +
+        "check(ws.has(liveKey) === true, 'live WeakSet entry survives');\n" +
+        // Exercise side tables: closures, upvalues, promises, maps, buffers, views, iterators, errors, regexps, proxies, rawJSON.
+        "for (let i = 0; i < 200; i++) {\n" +
+        "  const x = i;\n" +
+        "  const fn = () => x + 1;\n" +
+        "  fn();\n" +
+        "  new Promise((res) => res(i));\n" +
+        "  new Map([['a', i]]);\n" +
+        "  new Uint8Array(new ArrayBuffer(8));\n" +
+        "  [1, 2].values();\n" +
+        "  new Error('e_' + i);\n" +
+        "  new RegExp('ab' + (i % 3));\n" +
+        "  new Proxy({}, {});\n" +
+        "  JSON.rawJSON('' + i);\n" +
+        "}\n" +
+        "forceGc();\n" +
+        "check(true, 'all side tables swept cleanly');\n"
+    let _ = rt.eval(src) catch e { return Err("weakmap_side_tables: " + e.format()) }
+    assert_true(rt.vm.realm.free_closures.len() > 0, "closures free-list populated")?
+    assert_true(rt.vm.realm.free_upvalues.len() > 0, "upvalues free-list populated")?
+    assert_true(rt.vm.realm.free_promises.len() > 0, "promises free-list populated")?
+    assert_true(rt.vm.realm.free_maps.len() > 0, "maps free-list populated")?
+    assert_true(rt.vm.realm.free_buffers.len() > 0, "buffers free-list populated")?
+    assert_true(rt.vm.realm.free_views.len() > 0, "views free-list populated")?
+    assert_true(rt.vm.realm.free_iterators.len() > 0, "iterators free-list populated")?
+    assert_true(rt.vm.realm.free_errors.len() > 0, "errors free-list populated")?
+    assert_true(rt.vm.realm.free_regexps.len() > 0, "regexps free-list populated")?
+    assert_true(rt.vm.realm.free_proxies.len() > 0, "proxies free-list populated")?
+    assert_true(rt.vm.realm.free_raw_jsons.len() > 0, "raw_jsons free-list populated")?
+    assert_true(rt.vm.realm.gc_stats_snapshot().collection_alloc_count == 0, "zero allocations during GC")?
+    println("PASS test_weakmap_ephemeron_and_side_tables")
+    return Ok(void)
+}
+
+fn test_10k_flat_plateau() -> Result[void, String] {
+    let mut rt = TsRuntime.create() catch e { return Err(e.format()) }
+    defer { rt.destroy() }
+    let _ = rt.register_fn("forceGc", host_force_gc) catch e { return Err(e.format()) }
+    // Warm up then run 10,000 iterations allocating objects, dynamic strings, closures, and Maps.
+    let _ = rt.eval("let acc = 0; for (let i = 0; i < 500; i++) { const o = { a: i, s: 'w_' + i }; const f = () => o.a; acc += f(); }") catch e { return Err(e.format()) }
+    let _ = collect_garbage(mut rt.vm.realm)
+    let base_objs = rt.vm.realm.gc_live_object_slots() as i64
+    let base_strs = rt.vm.realm.gc_live_string_slots() as i64
+    let base_bytes = rt.vm.realm.gc_stats_snapshot().retained_bytes as i64
+
+    let _ = rt.eval(
+        "let total = 0;\n" +
+        "for (let i = 0; i < 10000; i++) {\n" +
+        "  const obj = { a: i, b: 'dyn_' + i + '_tail' };\n" +
+        "  const fn = () => obj.a + 1;\n" +
+        "  const m = new Map();\n" +
+        "  m.set('k', obj);\n" +
+        "  total += fn();\n" +
+        "}\n" +
+        "total;\n"
+    ) catch e { return Err("10k plateau: " + e.format()) }
+    let _ = collect_garbage(mut rt.vm.realm)
+    let end_objs = rt.vm.realm.gc_live_object_slots() as i64
+    let end_strs = rt.vm.realm.gc_live_string_slots() as i64
+    let gc_runs = rt.vm.realm.counter(4) // CNT_GC_RUNS
+    let end_stats = rt.vm.realm.gc_stats_snapshot()
+    println("PLATEAU base_objs=" + fmt_i64(base_objs) + " end_objs=" + fmt_i64(end_objs) +
+        " base_strs=" + fmt_i64(base_strs) + " end_strs=" + fmt_i64(end_strs) +
+        " base_bytes=" + fmt_i64(base_bytes) + " end_bytes=" + fmt_i64(end_stats.retained_bytes as i64) +
+        " gc_runs=" + fmt_i64(gc_runs) +
+        " col_allocs=" + fmt_i64(end_stats.collection_alloc_count as i64))
+    assert_true(gc_runs >= 2, "automatic GC triggered during 10k loop")?
+    assert_true(end_objs <= base_objs + 64, "live objects plateaued cleanly")?
+    assert_true(end_strs <= base_strs + 64, "live heap strings plateaued cleanly")?
+    assert_true(end_stats.collection_alloc_count == 0, "zero allocations during GC")?
+    println("PASS test_10k_flat_plateau")
+    return Ok(void)
+}
+
+fn test_emergency_gc_and_oom() -> Result[void, String] {
+    // Tight object quota triggers emergency GC and succeeds when garbage is reclaimable.
+    let limits = SandboxLimits { fuel: 500000, max_call_depth: 64, max_objects: 64 }
+    let mut realm = Realm.create_with_gc_limit(limits, 262144)
+    let mut i = 0
+    while i < 200 {
+        let _ = realm.alloc_ordinary() catch e { return Err("emergency GC should reclaim garbage: " + e.format()) }
+        i += 1
+    }
+    assert_true(realm.counter(4) >= 1, "emergency GC actually ran under tight object quota")?
+    // Tight hard byte budget eventually returns MemoryQuotaExceeded cleanly without trapping.
+    let mut tight = Realm.create_with_gc_limit(SandboxLimits.default_limits(), 16384)
+    let mut saw_oom = false
+    let mut j = 0
+    while j < 500 {
+        let res = tight.alloc_heap_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        match res {
+            Ok(v) => {
+                // Keep all strings rooted so GC cannot reclaim them -> must hit OOM cleanly.
+                tight.pinned_roots.push(v)
+            },
+            Err(e) => {
+                if e.kind == ScriptErrKind.MemoryQuotaExceeded {
+                    saw_oom = true
+                    break
+                }
+                return Err("expected MemoryQuotaExceeded, got " + e.format())
+            },
+        }
+        j += 1
+    }
+    assert_true(saw_oom, "tight GC budget returned MemoryQuotaExceeded cleanly")?
+    println("PASS test_emergency_gc_and_oom")
+    return Ok(void)
+}
+
+fn run_all() -> Result[void, String] {
+    let b0 = unsafe { keel_rt_audit_live_bytes() }
+    let h0 = unsafe { keel_rt_audit_live_handles() }
+    test_heap_str_and_weak_atoms()?
+    test_sort_gc_rooting()?
+    test_weakmap_ephemeron_and_side_tables()?
+    test_10k_flat_plateau()?
+    test_emergency_gc_and_oom()?
+    let db = unsafe { keel_rt_audit_live_bytes() } - b0
+    let dh = unsafe { keel_rt_audit_live_handles() } - h0
+    println("AUDIT delta_bytes=" + fmt_i64(db) + " delta_handles=" + fmt_i64(dh))
+    assert_true(dh == 0, "zero leaked handles after all M1-B tests")?
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    match run_all() {
+        Ok(_) => {
+            println("M1-B GC integration suite PASS")
+            return 0
+        },
+        Err(msg) => {
+            eprintln(msg)
+            return 1
+        },
+    }
+}

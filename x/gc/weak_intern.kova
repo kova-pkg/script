@@ -1,0 +1,524 @@
+//! Weak hash-consed interning pool backed by `GcStringPool` (G1, G2, G7, G8, G9).
+//! Dead entries are unlinked in `WeakCleanup` BEFORE sweep/index reuse so stale
+//! hash entries can never alias reused `InternId` values.
+//! Construction is transactional (R2 P1-1), rehashing reserves the FULL temporary
+//! peak footprint (`new_index_bytes`), pin storage is phase-gated (`Idle`) and
+//! budget-accounted including partial growth (R2 P0-4), and `sweep` fails closed
+//! unless `clear_dead` ran for the current collection epoch (R2 P1-3).
+
+package x.gc
+
+import identity
+import stats
+import controller
+import driver
+import string_pool
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.hash.{fnv1a_64}
+
+const BUCKET_EMPTY: u32 = 4294967295
+const BUCKET_TOMBSTONE: u32 = 4294967294
+
+@unique
+pub struct GcWeakInternPool {
+    strings: GcStringPool,
+    weak_id: WeakParticipantId,
+    last_cleaned_epoch: u64,
+    bucket_slot: Vec[u32],
+    bucket_hash: Vec[u64],
+    bucket_cap: u32,
+    entry_count: u32,
+    tombstone_count: u32,
+    index_bytes: u64,
+    pinned: Vec[u32],
+    is_pinned: Vec[bool],
+    pin_bytes: u64,
+}
+
+impl GcWeakInternPool {
+    pub fn new(mut d: GcDriver) -> Result[GcWeakInternPool, GcError] {
+        return GcWeakInternPool.new_with_retry(mut d, false)
+    }
+
+    /// Transactional construction: if weak-participant registration fails after
+    /// registering the backing table, rolls back that unpublished table registration
+    /// so zero orphaned tables remain (R2 P1-1).
+    pub fn new_with_retry(mut d: GcDriver, is_retry: bool) -> Result[GcWeakInternPool, GcError] {
+        let binding = d.register_table_with_retry(is_retry)?
+        let weak_id = match d.register_pool_weak_participant_with_retry(is_retry) {
+            Ok(wid) => wid,
+            Err(err) => {
+                let _ = d.rollback_last_table_registration(move binding)
+                return Err(err)
+            },
+        }
+        return Ok(GcWeakInternPool {
+            strings: GcStringPool.from_binding(move binding),
+            weak_id: weak_id,
+            last_cleaned_epoch: 0,
+            bucket_slot: Vec[u32].new(),
+            bucket_hash: Vec[u64].new(),
+            bucket_cap: 0,
+            entry_count: 0,
+            tombstone_count: 0,
+            index_bytes: 0,
+            pinned: Vec[u32].new(),
+            is_pinned: Vec[bool].new(),
+            pin_bytes: 0,
+        })
+    }
+
+    pub fn driver_id(self) -> u64 {
+        return self.strings.driver_id()
+    }
+
+    pub fn table_id(self) -> GcTableId {
+        return self.strings.table_id()
+    }
+
+    pub fn weak_participant_id(self) -> WeakParticipantId {
+        return self.weak_id
+    }
+
+    pub fn reference(self, id: InternId) -> GcRef {
+        return self.strings.reference(StringId.new(id.raw))
+    }
+
+    pub fn live_count(self, d: GcDriver) -> u32 {
+        return self.strings.live_count(d)
+    }
+
+    pub fn entry_count(self) -> u32 {
+        return self.entry_count
+    }
+
+    pub fn tombstone_count(self) -> u32 {
+        return self.tombstone_count
+    }
+
+    pub fn bucket_capacity(self) -> u32 {
+        return self.bucket_cap
+    }
+
+    pub fn index_bytes(self) -> u64 {
+        return self.index_bytes
+    }
+
+    pub fn pin_bytes(self) -> u64 {
+        return self.pin_bytes
+    }
+
+    pub fn retained_bytes(self) -> u64 {
+        let base = saturating_add_u64(self.strings.retained_bytes(), self.index_bytes)
+        return saturating_add_u64(base, self.pin_bytes)
+    }
+
+    pub fn is_alive(self, d: GcDriver, id: InternId) -> bool {
+        return self.strings.is_alive(d, StringId.new(id.raw))
+    }
+
+    pub fn is_pinned_id(self, id: InternId) -> bool {
+        let idx = id.raw as i64
+        if idx < 0 || idx >= self.is_pinned.len() {
+            return false
+        }
+        return self.is_pinned.as_slice()[idx]
+    }
+
+    pub fn hash(self, id: InternId) -> Option[u64] {
+        return self.strings.hash(StringId.new(id.raw))
+    }
+
+    @effects_of(visit)
+    pub fn view_bytes[R](self, id: InternId, visit: sync scoped @no_suspend fn([]u8) -> R) -> Option[R] {
+        return self.strings.view_bytes(StringId.new(id.raw), visit)
+    }
+
+    /// Looks up `bytes` without interning, mutating, or allocating.
+    pub fn lookup(self, bytes: []u8) -> Option[InternId] {
+        if self.bucket_cap == 0 {
+            return None
+        }
+        let h = fnv1a_64(bytes)
+        let mask = self.bucket_cap - 1
+        let slots = self.bucket_slot.as_slice()
+        let hashes = self.bucket_hash.as_slice()
+        let mut idx = (h as u32) & mask
+        let mut probed: u32 = 0
+        while probed < self.bucket_cap {
+            let slot = slots[idx as i64]
+            if slot == BUCKET_EMPTY {
+                return None
+            }
+            if slot != BUCKET_TOMBSTONE && hashes[idx as i64] == h {
+                if self.strings.equals_slice(StringId.new(slot), bytes) {
+                    return Some(InternId.new(slot))
+                }
+            }
+            idx = (idx + 1) & mask
+            probed += 1
+        }
+        return None
+    }
+
+    fn needed_rehash_cap(self) -> Result[u32, GcError] {
+        if self.bucket_cap == 0 {
+            return Ok(16)
+        }
+        let used = checked_add_u32(self.entry_count, self.tombstone_count)?
+        let used_plus_one = checked_add_u32(used, 1)?
+        let max_load = (self.bucket_cap / 10) * 7
+        if used_plus_one <= max_load {
+            return Ok(0)
+        }
+        let live_plus_one = checked_add_u32(self.entry_count, 1)?
+        if live_plus_one * 2 <= self.bucket_cap {
+            return Ok(self.bucket_cap)
+        }
+        return checked_add_u32(self.bucket_cap, self.bucket_cap)
+    }
+
+    fn compute_index_bytes(cap: u32) -> Result[u64, GcError] {
+        let slot_elem = builtin.size_of[u32]() as u64
+        let hash_elem = builtin.size_of[u64]() as u64
+        let sb = checked_mul_u64(cap as u64, if slot_elem > 0 { slot_elem } else { 4 })?
+        let hb = checked_mul_u64(cap as u64, if hash_elem > 0 { hash_elem } else { 8 })?
+        return checked_add_u64(sb, hb)
+    }
+
+    /// Interns `bytes`, returning an existing live `InternId` if equal bytes are already live.
+    pub fn intern(
+        mut self,
+        mut d: GcDriver,
+        move bytes: Bytes,
+    ) -> Result[InternId, AllocError[Bytes]] {
+        return self.intern_with_retry(mut d, move bytes, false)
+    }
+
+    /// Transactional intern: if rehashing is required, reserves the FULL temporary
+    /// peak footprint (`new_index_bytes` on top of existing `index_bytes`) and keeps
+    /// the old hash index intact if string allocation fails (G7, G8, G14).
+    pub fn intern_with_retry(
+        mut self,
+        mut d: GcDriver,
+        move bytes: Bytes,
+        is_retry: bool,
+    ) -> Result[InternId, AllocError[Bytes]] {
+        d.check_table_binding(self.strings.driver_id(), self.table_id()) catch err {
+            return Err(AllocError[Bytes] { kind: err, value: move bytes })
+        }
+        if d.phase() != GcPhase.Idle {
+            return Err(AllocError[Bytes] { kind: GcError.InvalidPhase, value: move bytes })
+        }
+        if let Some(existing) = self.lookup(bytes.as_slice()) {
+            return Ok(existing)
+        }
+        let target_cap = self.needed_rehash_cap() catch err {
+            return Err(AllocError[Bytes] { kind: err, value: move bytes })
+        }
+        let h = fnv1a_64(bytes.as_slice())
+
+        if target_cap == 0 {
+            let sid = match self.strings.alloc_with_retry(mut d, move bytes, is_retry) {
+                Ok(s) => s,
+                Err(err) => { return Err(err) },
+            }
+            self.insert_bucket(h, sid.raw)
+            return Ok(InternId.new(sid.raw))
+        }
+
+        let new_bytes = GcWeakInternPool.compute_index_bytes(target_cap) catch err {
+            return Err(AllocError[Bytes] { kind: err, value: move bytes })
+        }
+        let old_bytes = self.index_bytes
+        match d.try_reserve_category_with_retry(new_bytes, BudgetCategory.HashIndex, is_retry) {
+            ReservationDecision.Approved(move idx_res) => {
+                let mut staged_slots = Vec[u32].new()
+                staged_slots.try_reserve_total(target_cap as i64) catch {
+                    let _ = d.cancel_reservation(move idx_res)
+                    return Err(AllocError[Bytes] { kind: GcError.AllocationFailed, value: move bytes })
+                }
+                let mut staged_hashes = Vec[u64].new()
+                staged_hashes.try_reserve_total(target_cap as i64) catch {
+                    let _ = d.cancel_reservation(move idx_res)
+                    return Err(AllocError[Bytes] { kind: GcError.AllocationFailed, value: move bytes })
+                }
+                let sid = match self.strings.alloc_with_retry(mut d, move bytes, is_retry) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let _ = d.cancel_reservation(move idx_res)
+                        return Err(err)
+                    },
+                }
+                self.install_rehashed(move staged_slots, move staged_hashes, target_cap, new_bytes)
+                let _ = d.commit_reservation(move idx_res)
+                if old_bytes > 0 {
+                    let _ = d.release_category(old_bytes, BudgetCategory.HashIndex)
+                }
+                self.insert_bucket(h, sid.raw)
+                return Ok(InternId.new(sid.raw))
+            },
+            ReservationDecision.NeedsEmergencyGc { required_bytes: _ } => {
+                return Err(AllocError[Bytes] { kind: GcError.NeedsEmergencyGc, value: move bytes })
+            },
+            ReservationDecision.OutOfBudget { required_bytes: _, limit_bytes: _ } => {
+                return Err(AllocError[Bytes] { kind: GcError.OutOfBudget, value: move bytes })
+            },
+        }
+    }
+
+    /// Pins a live interned entry so it is traced as a root across collections (Idle only, G1, G2, G7, G8).
+    pub fn pin(mut self, mut d: GcDriver, id: InternId) -> Result[void, GcError] {
+        return self.pin_with_retry(mut d, id, false)
+    }
+
+    pub fn pin_with_retry(
+        mut self,
+        mut d: GcDriver,
+        id: InternId,
+        is_retry: bool,
+    ) -> Result[void, GcError] {
+        d.check_table_binding(self.strings.driver_id(), self.table_id())?
+        if d.phase() != GcPhase.Idle {
+            return Err(GcError.InvalidPhase)
+        }
+        if !self.is_alive(d, id) {
+            return Err(GcError.NotAlive)
+        }
+        let idx = id.raw as i64
+        if idx < self.is_pinned.len() && self.is_pinned.as_slice()[idx] {
+            return Err(GcError.AlreadyPinned)
+        }
+        self.reserve_pin_storage(mut d, id.raw, is_retry)?
+        while self.is_pinned.len() <= idx {
+            self.is_pinned.push_reserved(false) catch {
+                return Err(GcError.CapacityExceeded)
+            }
+        }
+        self.pinned.push_reserved(id.raw) catch {
+            return Err(GcError.CapacityExceeded)
+        }
+        self.is_pinned.as_mut_slice()[idx] = true
+        return Ok(void)
+    }
+
+    /// Submits all pinned intern entries as GC roots (zero allocation).
+    pub fn trace_pinned(self, mut d: GcDriver) -> void {
+        if d.driver_id() != self.strings.driver_id() {
+            return
+        }
+        let slice = self.pinned.as_slice()
+        let mut i = 0
+        while i < slice.len() {
+            let _ = d.mark(self.reference(InternId.new(slice[i])))
+            i += 1
+        }
+    }
+
+    /// Unlinks all unmarked entries during `WeakCleanup` BEFORE sweep/index reuse (G1, G2).
+    /// Returns the unconsumed `WeakCleanupTicket` on any error (R2 P1-2) and records
+    /// `last_cleaned_epoch` so `sweep` can verify cleanup ran (R2 P1-3).
+    pub fn clear_dead(
+        mut self,
+        mut d: GcDriver,
+        move ticket: WeakCleanupTicket,
+    ) -> Result[WeakCleanupStats, WeakCleanupTicketError] {
+        d.check_table_binding(self.strings.driver_id(), self.table_id()) catch err {
+            return Err(WeakCleanupTicketError { kind: err, ticket: move ticket })
+        }
+        d.validate_weak_cleanup_ticket(ticket) catch err {
+            return Err(WeakCleanupTicketError { kind: err, ticket: move ticket })
+        }
+        if ticket.participant_id() != self.weak_id {
+            return Err(WeakCleanupTicketError {
+                kind: GcError.InvalidParticipant,
+                ticket: move ticket,
+            })
+        }
+        let mut cleared: u32 = 0
+        if self.bucket_cap > 0 {
+            let mut i = 0
+            while i < (self.bucket_cap as i64) {
+                let slot = self.bucket_slot.as_slice()[i]
+                if slot != BUCKET_EMPTY && slot != BUCKET_TOMBSTONE {
+                    let r = self.reference(InternId.new(slot))
+                    if !d.is_marked(r) {
+                        self.bucket_slot.as_mut_slice()[i] = BUCKET_TOMBSTONE
+                        self.bucket_hash.as_mut_slice()[i] = 0
+                        if self.entry_count > 0 {
+                            self.entry_count -= 1
+                        }
+                        self.tombstone_count += 1
+                        cleared += 1
+                    }
+                }
+                i += 1
+            }
+        }
+        let cleaned_epoch = d.cycle_epoch()
+        d.record_weak_cleared(cleared)
+        d.finish_pool_weak_cleanup(move ticket)?
+        self.last_cleaned_epoch = cleaned_epoch
+        return Ok(WeakCleanupStats { cleared_entries: cleared })
+    }
+
+    /// Sweeps dead backing string entries after `WeakCleanup` has completed.
+    /// Fails closed if `clear_dead` did not run for the current cycle epoch (R2 P1-3)
+    /// or if any pinned entry is being reclaimed (G1, G9).
+    pub fn sweep(mut self, mut d: GcDriver) -> Result[SweepStats, GcError] {
+        d.check_table_binding(self.strings.driver_id(), self.table_id())?
+        if d.phase() != GcPhase.Sweeping {
+            return Err(GcError.InvalidPhase)
+        }
+        if self.last_cleaned_epoch != d.cycle_epoch() {
+            return Err(GcError.WeakCleanupIncomplete)
+        }
+        let hw = d.table_high_water(self.table_id())
+        let mut i: u32 = 0
+        while i < hw {
+            if d.should_reclaim_in_sweep(self.table_id(), GcSlotId.new(i)) {
+                let idx = i as i64
+                if idx < self.is_pinned.len() && self.is_pinned.as_slice()[idx] {
+                    return Err(GcError.CorruptTable)
+                }
+            }
+            i += 1
+        }
+        return self.strings.sweep(mut d)
+    }
+
+    /// Always accounts for exact retained capacity even if the second companion
+    /// vector fails to grow (R2 P0-4).
+    fn reserve_pin_storage(
+        mut self,
+        mut d: GcDriver,
+        slot_raw: u32,
+        is_retry: bool,
+    ) -> Result[void, GcError] {
+        let needed_flags = (slot_raw as i64) + 1
+        let needed_pins = self.pinned.len() + 1
+        let flag_elem = builtin.size_of[bool]() as u64
+        let pin_elem = builtin.size_of[u32]() as u64
+        let flag_sz = if flag_elem > 0 { flag_elem } else { 1 }
+        let pin_sz = if pin_elem > 0 { pin_elem } else { 4 }
+
+        let target_flags = planned_vec_growth(self.is_pinned.capacity(), needed_flags)?
+        let target_pins = planned_vec_growth(self.pinned.capacity(), needed_pins)?
+        let new_bytes = checked_add_u64(
+            checked_mul_u64(target_flags, flag_sz)?,
+            checked_mul_u64(target_pins, pin_sz)?,
+        )?
+        let delta = if new_bytes > self.pin_bytes { new_bytes - self.pin_bytes } else { 0 }
+
+        if delta == 0 && needed_flags <= self.is_pinned.capacity() && needed_pins <= self.pinned.capacity() {
+            return Ok(void)
+        }
+        match d.try_reserve_category_with_retry(delta, BudgetCategory.Metadata, is_retry) {
+            ReservationDecision.Approved(move r) => {
+                let mut failure: Option[GcError] = None
+                if needed_flags > self.is_pinned.capacity() {
+                    self.is_pinned.try_reserve_total(needed_flags) catch {
+                        failure = Some(GcError.AllocationFailed)
+                    }
+                }
+                if failure.is_none() && needed_pins > self.pinned.capacity() {
+                    self.pinned.try_reserve_total(needed_pins) catch {
+                        failure = Some(GcError.AllocationFailed)
+                    }
+                }
+                let actual_bytes = checked_add_u64(
+                    checked_mul_u64(self.is_pinned.capacity() as u64, flag_sz)?,
+                    checked_mul_u64(self.pinned.capacity() as u64, pin_sz)?,
+                )?
+                let actual_delta = if actual_bytes > self.pin_bytes {
+                    actual_bytes - self.pin_bytes
+                } else {
+                    0
+                }
+                match d.adjust_and_commit(move r, actual_delta, true) {
+                    Ok(_) => {},
+                    Err(err) => { return Err(err.kind) },
+                }
+                self.pin_bytes = actual_bytes
+                if let Some(fe) = failure {
+                    return Err(fe)
+                }
+                return Ok(void)
+            },
+            ReservationDecision.NeedsEmergencyGc { required_bytes: _ } => {
+                return Err(GcError.NeedsEmergencyGc)
+            },
+            ReservationDecision.OutOfBudget { required_bytes: _, limit_bytes: _ } => {
+                return Err(GcError.OutOfBudget)
+            },
+        }
+    }
+
+    fn install_rehashed(
+        mut self,
+        move incoming_slots: Vec[u32],
+        move incoming_hashes: Vec[u64],
+        new_cap: u32,
+        new_bytes: u64,
+    ) -> void {
+        let mut new_slots = move incoming_slots
+        let mut new_hashes = move incoming_hashes
+        let mut i: u32 = 0
+        while i < new_cap {
+            new_slots.push(BUCKET_EMPTY)
+            new_hashes.push(0)
+            i += 1
+        }
+        let mask = new_cap - 1
+        let old_cap = self.bucket_cap
+        if old_cap > 0 {
+            let mut j = 0
+            while j < (old_cap as i64) {
+                let s = self.bucket_slot.as_slice()[j]
+                if s != BUCKET_EMPTY && s != BUCKET_TOMBSTONE {
+                    let h = self.bucket_hash.as_slice()[j]
+                    let mut idx = (h as u32) & mask
+                    while new_slots.as_slice()[idx as i64] != BUCKET_EMPTY {
+                        idx = (idx + 1) & mask
+                    }
+                    new_slots.as_mut_slice()[idx as i64] = s
+                    new_hashes.as_mut_slice()[idx as i64] = h
+                }
+                j += 1
+            }
+        }
+        self.bucket_slot = move new_slots
+        self.bucket_hash = move new_hashes
+        self.bucket_cap = new_cap
+        self.tombstone_count = 0
+        self.index_bytes = new_bytes
+    }
+
+    fn insert_bucket(mut self, h: u64, slot_raw: u32) -> void {
+        let mask = self.bucket_cap - 1
+        let mut idx = (h as u32) & mask
+        let mut probed: u32 = 0
+        while probed < self.bucket_cap {
+            let cur = self.bucket_slot.as_slice()[idx as i64]
+            if cur == BUCKET_EMPTY {
+                self.bucket_slot.as_mut_slice()[idx as i64] = slot_raw
+                self.bucket_hash.as_mut_slice()[idx as i64] = h
+                self.entry_count += 1
+                return
+            }
+            if cur == BUCKET_TOMBSTONE {
+                self.bucket_slot.as_mut_slice()[idx as i64] = slot_raw
+                self.bucket_hash.as_mut_slice()[idx as i64] = h
+                self.entry_count += 1
+                if self.tombstone_count > 0 {
+                    self.tombstone_count -= 1
+                }
+                return
+            }
+            idx = (idx + 1) & mask
+            probed += 1
+        }
+        assert_msg(false, "weak intern hash table unexpectedly full")
+    }
+}

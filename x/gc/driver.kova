@@ -1,0 +1,1423 @@
+//! Centralized collection metadata registry, phase machine, ephemeron fixpoint driver,
+//! weak-cleanup coordinator, sweep authorization, and v0.2+ mutation barriers.
+
+package x.gc
+
+import identity
+import stats
+import controller
+import worklist
+import ephemeron
+import std.collections.{Vec}
+
+const SLOT_ALIVE: u8 = 1
+const SLOT_MARKED: u8 = 2
+const SLOT_IN_FLIGHT: u8 = 4
+
+struct ReserveGrowthResult {
+    actual_bytes: u64,
+    err: Option[GcError],
+}
+
+struct TableRegistryEntry {
+    capacity: u32,
+    high_water: u32,
+    live_count: u32,
+    state: Vec[u8],
+    free_list: Vec[u32],
+    swept_this_cycle: bool,
+    corrupt: bool,
+    has_pending_alloc: bool,
+    last_alloc_slot: u32,
+    meta_bytes: u64,
+}
+
+impl TableRegistryEntry {
+    fn new() -> TableRegistryEntry {
+        return TableRegistryEntry {
+            capacity: 0,
+            high_water: 0,
+            live_count: 0,
+            state: Vec[u8].new(),
+            free_list: Vec[u32].new(),
+            swept_this_cycle: false,
+            corrupt: false,
+            has_pending_alloc: false,
+            last_alloc_slot: INVALID_U32,
+            meta_bytes: 0,
+        }
+    }
+
+    fn state_entry_bytes() -> u64 {
+        return 1
+    }
+
+    fn free_list_entry_bytes() -> u64 {
+        let s = builtin.size_of[u32]()
+        return if s > 0 { s as u64 } else { 4 }
+    }
+
+    fn actual_meta_bytes(self) -> Result[u64, GcError] {
+        let sb = checked_mul_u64(self.state.capacity() as u64, TableRegistryEntry.state_entry_bytes())?
+        let fb = checked_mul_u64(self.free_list.capacity() as u64, TableRegistryEntry.free_list_entry_bytes())?
+        return checked_add_u64(sb, fb)
+    }
+
+    fn planned_meta_bytes(self, target_cap: u32) -> Result[u64, GcError] {
+        let t = target_cap as i64
+        let state_cap = planned_vec_growth(self.state.capacity(), t)?
+        let free_cap = planned_vec_growth(self.free_list.capacity(), t)?
+        let sb = checked_mul_u64(state_cap, TableRegistryEntry.state_entry_bytes())?
+        let fb = checked_mul_u64(free_cap, TableRegistryEntry.free_list_entry_bytes())?
+        return checked_add_u64(sb, fb)
+    }
+
+    /// Always refreshes `self.meta_bytes` to the authoritative physical backing capacity
+    /// even when the second companion vector fails to grow (R2 P0-4).
+    fn try_reserve_total_tracked(mut self, target_cap: u32) -> ReserveGrowthResult {
+        let t = target_cap as i64
+        let mut failure: Option[GcError] = None
+        if t > self.state.capacity() {
+            self.state.try_reserve_total(t) catch {
+                failure = Some(GcError.AllocationFailed)
+            }
+        }
+        if failure.is_none() && t > self.free_list.capacity() {
+            self.free_list.try_reserve_total(t) catch {
+                failure = Some(GcError.AllocationFailed)
+            }
+        }
+        match self.actual_meta_bytes() {
+            Ok(bytes) => {
+                self.meta_bytes = bytes
+                return ReserveGrowthResult { actual_bytes: bytes, err: failure }
+            },
+            Err(e) => {
+                return ReserveGrowthResult { actual_bytes: self.meta_bytes, err: Some(e) }
+            },
+        }
+    }
+}
+
+/// Authoritative, pull-driven GC driver owning reachability metadata, bounded worklist,
+/// ephemeron fixpoint engine, weak-cleanup obligations, and budget controller.
+pub struct GcDriver {
+    driver_id: u64,
+    label_id: u64,
+    phase: GcPhase,
+    cycle_epoch: u64,
+    current_reason: GcReason,
+    roots_finished: bool,
+    outstanding_traces: u32,
+    outstanding_weak_cleanups: u32,
+    active_sweep_table: u32,
+    tables: Vec[TableRegistryEntry],
+    registry_vec_bytes: u64,
+    total_table_capacity: u32,
+    weak_participants_done: Vec[bool],
+    weak_participants_in_flight: Vec[bool],
+    weak_participants_pool_managed: Vec[bool],
+    participant_vec_bytes: u64,
+    worklist: MarkWorklist,
+    ephemerons: EphemeronBuffer,
+    controller: GcBudgetController,
+    cycle_marked_slots: u32,
+    cycle_reclaimed_slots: u32,
+    cycle_reclaimed_payload_bytes: u64,
+    cycle_released_capacity_bytes: u64,
+    cycle_ephemeron_rounds: u32,
+    cycle_weak_entries_cleared: u32,
+    cycle_live_bytes: u64,
+}
+
+impl GcDriver {
+    pub fn new(config: GcConfig) -> GcDriver {
+        return GcDriver.with_id(config, 0)
+    }
+
+    /// Creates a driver with an unforgeable internal `driver_id` (R2 P0-1).
+    /// `label_id` is stored solely for diagnostics and is never used for authorization.
+    pub fn with_id(config: GcConfig, label_id: u64) -> GcDriver {
+        let unique_id = next_collector_domain_id()
+        return GcDriver {
+            driver_id: unique_id,
+            label_id: label_id,
+            phase: GcPhase.Idle,
+            cycle_epoch: 0,
+            current_reason: GcReason.Explicit,
+            roots_finished: false,
+            outstanding_traces: 0,
+            outstanding_weak_cleanups: 0,
+            active_sweep_table: INVALID_U32,
+            tables: Vec[TableRegistryEntry].new(),
+            registry_vec_bytes: 0,
+            total_table_capacity: 0,
+            weak_participants_done: Vec[bool].new(),
+            weak_participants_in_flight: Vec[bool].new(),
+            weak_participants_pool_managed: Vec[bool].new(),
+            participant_vec_bytes: 0,
+            worklist: MarkWorklist.new(),
+            ephemerons: EphemeronBuffer.new(),
+            controller: GcBudgetController.new(config, label_id),
+            cycle_marked_slots: 0,
+            cycle_reclaimed_slots: 0,
+            cycle_reclaimed_payload_bytes: 0,
+            cycle_released_capacity_bytes: 0,
+            cycle_ephemeron_rounds: 0,
+            cycle_weak_entries_cleared: 0,
+            cycle_live_bytes: 0,
+        }
+    }
+
+    pub fn driver_id(self) -> u64 {
+        return self.driver_id
+    }
+
+    pub fn label_id(self) -> u64 {
+        return self.label_id
+    }
+
+    pub fn phase(self) -> GcPhase {
+        return self.phase
+    }
+
+    pub fn cycle_epoch(self) -> u64 {
+        return self.cycle_epoch
+    }
+
+    pub fn stats(self) -> GcStats {
+        return self.controller.stats()
+    }
+
+    pub fn should_collect(self) -> Option[GcReason] {
+        return self.controller.should_collect()
+    }
+
+    pub fn retained_bytes(self) -> u64 {
+        return self.controller.retained_bytes()
+    }
+
+    pub fn live_bytes(self) -> u64 {
+        return self.controller.live_bytes()
+    }
+
+    pub fn hard_limit_bytes(self) -> u64 {
+        return self.controller.hard_limit_bytes()
+    }
+
+    pub fn next_gc_threshold(self) -> u64 {
+        return self.controller.next_gc_threshold()
+    }
+
+    pub fn total_capacity(self) -> u32 {
+        return self.total_table_capacity
+    }
+
+    pub fn worklist_capacity(self) -> u32 {
+        return self.worklist.capacity()
+    }
+
+    pub fn ephemeron_capacity(self) -> u32 {
+        return self.ephemerons.capacity()
+    }
+
+    pub fn ephemeron_len(self) -> u32 {
+        return self.ephemerons.len()
+    }
+
+    pub fn outstanding_traces(self) -> u32 {
+        return self.outstanding_traces
+    }
+
+    pub fn check_table_binding(self, driver_id: u64, table_id: GcTableId) -> Result[void, GcError] {
+        if driver_id != self.driver_id {
+            return Err(GcError.ForeignCollector)
+        }
+        let tidx = table_id.raw as i64
+        if tidx < 0 || tidx >= self.tables.len() {
+            return Err(GcError.InvalidTable)
+        }
+        return Ok(void)
+    }
+
+    pub fn validate_weak_cleanup_ticket(self, ticket: WeakCleanupTicket) -> Result[void, GcError] {
+        if ticket.driver_id() != self.driver_id {
+            return Err(GcError.ForeignCollector)
+        }
+        if self.phase != GcPhase.WeakCleanup {
+            return Err(GcError.InvalidPhase)
+        }
+        if ticket.epoch() != self.cycle_epoch {
+            return Err(GcError.InvalidEpoch)
+        }
+        if ticket.is_completed() {
+            return Err(GcError.DuplicateCompletion)
+        }
+        let pidx = ticket.participant_id().raw as i64
+        if pidx < 0 || pidx >= self.weak_participants_done.len() {
+            return Err(GcError.InvalidParticipant)
+        }
+        if self.weak_participants_done.as_slice()[pidx]
+            || !self.weak_participants_in_flight.as_slice()[pidx]
+        {
+            return Err(GcError.InvalidTicket)
+        }
+        return Ok(void)
+    }
+
+    fn note_if_collection_alloc(mut self) -> void {
+        if self.phase != GcPhase.Idle {
+            self.controller.record_collection_alloc()
+        }
+    }
+
+    pub fn begin_emergency_retry(mut self) -> Result[void, GcError] {
+        return self.controller.begin_emergency_retry()
+    }
+
+    pub fn end_emergency_retry(mut self) -> void {
+        self.controller.end_emergency_retry()
+    }
+
+    pub fn try_reserve_category(
+        mut self,
+        bytes: u64,
+        category: BudgetCategory,
+    ) -> ReservationDecision {
+        self.note_if_collection_alloc()
+        return self.controller.try_reserve_category(bytes, category)
+    }
+
+    pub fn try_reserve_category_with_retry(
+        mut self,
+        bytes: u64,
+        category: BudgetCategory,
+        is_retry: bool,
+    ) -> ReservationDecision {
+        self.note_if_collection_alloc()
+        return self.controller.try_reserve_with_retry(bytes, category, is_retry)
+    }
+
+    pub fn commit_reservation(mut self, move r: Reservation) -> Result[void, ReservationError] {
+        return self.controller.commit(move r)
+    }
+
+    pub fn adjust_and_commit(
+        mut self,
+        move r: Reservation,
+        actual_bytes: u64,
+        is_retry: bool,
+    ) -> Result[void, ReservationError] {
+        return self.controller.adjust_and_commit(move r, actual_bytes, is_retry)
+    }
+
+    pub fn cancel_reservation(mut self, move r: Reservation) -> Result[void, ReservationError] {
+        return self.controller.cancel(move r)
+    }
+
+    pub fn release_category(mut self, bytes: u64, category: BudgetCategory) -> Result[void, GcError] {
+        return self.controller.release_category(bytes, category)
+    }
+
+    pub fn add_live_bytes(mut self, bytes: u64) -> Result[void, GcError] {
+        return self.controller.add_live_bytes(bytes)
+    }
+
+    pub fn sub_live_bytes(mut self, bytes: u64) -> Result[void, GcError] {
+        return self.controller.sub_live_bytes(bytes)
+    }
+
+    pub fn record_logical_alloc(mut self) -> void {
+        self.controller.record_logical_alloc()
+    }
+
+    pub fn record_reclaimed_payload(mut self, bytes: u64) -> void {
+        self.cycle_reclaimed_payload_bytes = saturating_add_u64(self.cycle_reclaimed_payload_bytes, bytes)
+        let _ = self.controller.sub_live_bytes(bytes)
+    }
+
+    pub fn record_released_capacity(mut self, bytes: u64, category: BudgetCategory) -> Result[void, GcError] {
+        self.controller.release_category(bytes, category)?
+        self.cycle_released_capacity_bytes = saturating_add_u64(self.cycle_released_capacity_bytes, bytes)
+        return Ok(void)
+    }
+
+    pub fn record_weak_cleared(mut self, cleared: u32) -> void {
+        self.cycle_weak_entries_cleared = match checked_add_u32(self.cycle_weak_entries_cleared, cleared) {
+            Ok(v) => v,
+            Err(_) => MAX_U32,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Table & weak participant registration (Idle only, budget-accounted G7/G8)
+    // -----------------------------------------------------------------------
+
+    fn registry_entry_bytes() -> u64 {
+        let s = builtin.size_of[TableRegistryEntry]()
+        return if s > 0 { s as u64 } else { 64 }
+    }
+
+    fn participant_entry_bytes() -> u64 {
+        let s = builtin.size_of[bool]()
+        return if s > 0 { (s as u64) * 3 } else { 3 }
+    }
+
+    pub fn register_table(mut self) -> Result[TableBinding, GcError] {
+        return self.register_table_with_retry(false)
+    }
+
+    pub fn register_table_with_retry(mut self, is_retry: bool) -> Result[TableBinding, GcError] {
+        if self.phase != GcPhase.Idle {
+            return Err(GcError.WrongPhase)
+        }
+        let raw_i64 = self.tables.len()
+        if raw_i64 >= (MAX_U32 as i64) {
+            return Err(GcError.CapacityExceeded)
+        }
+        if raw_i64 >= self.tables.capacity() {
+            let next_cap = planned_vec_growth(self.tables.capacity(), raw_i64 + 1)?
+            let new_bytes = checked_mul_u64(next_cap, GcDriver.registry_entry_bytes())?
+            let delta = if new_bytes > self.registry_vec_bytes {
+                new_bytes - self.registry_vec_bytes
+            } else {
+                0
+            }
+            match self.controller.try_reserve_with_retry(delta, BudgetCategory.Metadata, is_retry) {
+                ReservationDecision.Approved(move r) => {
+                    self.tables.try_reserve_total(raw_i64 + 1) catch {
+                        let _ = self.controller.cancel(move r)
+                        return Err(GcError.AllocationFailed)
+                    }
+                    let actual_bytes = checked_mul_u64(
+                        self.tables.capacity() as u64,
+                        GcDriver.registry_entry_bytes(),
+                    )?
+                    let actual_delta = if actual_bytes > self.registry_vec_bytes {
+                        actual_bytes - self.registry_vec_bytes
+                    } else {
+                        0
+                    }
+                    match self.controller.adjust_and_commit(move r, actual_delta, is_retry) {
+                        Ok(_) => {},
+                        Err(err) => { return Err(err.kind) },
+                    }
+                    self.registry_vec_bytes = actual_bytes
+                },
+                ReservationDecision.NeedsEmergencyGc { required_bytes: _ } => {
+                    return Err(GcError.NeedsEmergencyGc)
+                },
+                ReservationDecision.OutOfBudget { required_bytes: _, limit_bytes: _ } => {
+                    return Err(GcError.OutOfBudget)
+                },
+            }
+        }
+        self.tables.push_reserved(TableRegistryEntry.new()) catch {
+            return Err(GcError.CapacityExceeded)
+        }
+        return Ok(TableBinding.create(self.driver_id, GcTableId.new(raw_i64 as u32)))
+    }
+
+    /// Rolls back an unpublished final empty table registration during failed composite
+    /// pool construction (R2 P1-1). Retains `registry_vec_bytes` backing accounting (G7).
+    @internal
+    pub fn rollback_last_table_registration(mut self, move binding: TableBinding) -> Result[void, GcError] {
+        if self.phase != GcPhase.Idle {
+            return Err(GcError.InvalidPhase)
+        }
+        if binding.driver_id() != self.driver_id {
+            return Err(GcError.ForeignCollector)
+        }
+        let len = self.tables.len()
+        if len == 0 || (binding.table_id().raw as i64) + 1 != len {
+            return Err(GcError.InvalidTable)
+        }
+        let last = len - 1
+        if self.tables.as_slice()[last].capacity != 0
+            || self.tables.as_slice()[last].high_water != 0
+            || self.tables.as_slice()[last].live_count != 0
+            || self.tables.as_slice()[last].meta_bytes != 0
+        {
+            return Err(GcError.InvalidTable)
+        }
+        let _ = self.tables.pop()
+        return Ok(void)
+    }
+
+    pub fn table_count(self) -> u32 {
+        return self.tables.len() as u32
+    }
+
+    pub fn table_capacity(self, table_id: GcTableId) -> u32 {
+        let idx = table_id.raw as i64
+        if idx < 0 || idx >= self.tables.len() {
+            return 0
+        }
+        return self.tables.as_slice()[idx].capacity
+    }
+
+    pub fn table_high_water(self, table_id: GcTableId) -> u32 {
+        let idx = table_id.raw as i64
+        if idx < 0 || idx >= self.tables.len() {
+            return 0
+        }
+        return self.tables.as_slice()[idx].high_water
+    }
+
+    pub fn table_live_count(self, table_id: GcTableId) -> u32 {
+        let idx = table_id.raw as i64
+        if idx < 0 || idx >= self.tables.len() {
+            return 0
+        }
+        return self.tables.as_slice()[idx].live_count
+    }
+
+    pub fn is_table_corrupt(self, table_id: GcTableId) -> bool {
+        let idx = table_id.raw as i64
+        if idx < 0 || idx >= self.tables.len() {
+            return false
+        }
+        return self.tables.as_slice()[idx].corrupt
+    }
+
+    pub fn is_slot_alive(self, reference: GcRef) -> bool {
+        let tidx = reference.table_id.raw as i64
+        if tidx < 0 || tidx >= self.tables.len() {
+            return false
+        }
+        let sidx = reference.slot_id.raw as i64
+        if sidx < 0 || sidx >= self.tables.as_slice()[tidx].state.len() {
+            return false
+        }
+        return (self.tables.as_slice()[tidx].state.as_slice()[sidx] & SLOT_ALIVE) != 0
+    }
+
+    pub fn has_free_slot(self, table_id: GcTableId) -> bool {
+        let tidx = table_id.raw as i64
+        if tidx < 0 || tidx >= self.tables.len() {
+            return false
+        }
+        return !self.tables.as_slice()[tidx].free_list.is_empty()
+            || self.tables.as_slice()[tidx].high_water < self.tables.as_slice()[tidx].capacity
+    }
+
+    pub fn will_reuse_free_slot(self, table_id: GcTableId) -> bool {
+        let tidx = table_id.raw as i64
+        if tidx < 0 || tidx >= self.tables.len() {
+            return false
+        }
+        return !self.tables.as_slice()[tidx].free_list.is_empty()
+    }
+
+    pub fn register_weak_participant(mut self) -> Result[WeakParticipantId, GcError] {
+        return self.register_weak_participant_with_retry(false)
+    }
+
+    pub fn register_weak_participant_with_retry(
+        mut self,
+        is_retry: bool,
+    ) -> Result[WeakParticipantId, GcError] {
+        return self.register_weak_participant_internal(is_retry, false)
+    }
+
+    @internal
+    pub fn register_pool_weak_participant_with_retry(
+        mut self,
+        is_retry: bool,
+    ) -> Result[WeakParticipantId, GcError] {
+        return self.register_weak_participant_internal(is_retry, true)
+    }
+
+    fn register_weak_participant_internal(
+        mut self,
+        is_retry: bool,
+        pool_managed: bool,
+    ) -> Result[WeakParticipantId, GcError] {
+        if self.phase != GcPhase.Idle {
+            return Err(GcError.WrongPhase)
+        }
+        let raw_i64 = self.weak_participants_done.len()
+        if raw_i64 >= (MAX_U32 as i64) {
+            return Err(GcError.CapacityExceeded)
+        }
+        if raw_i64 >= self.weak_participants_done.capacity()
+            || raw_i64 >= self.weak_participants_in_flight.capacity()
+            || raw_i64 >= self.weak_participants_pool_managed.capacity()
+        {
+            let next_done = planned_vec_growth(self.weak_participants_done.capacity(), raw_i64 + 1)?
+            let next_flight = planned_vec_growth(self.weak_participants_in_flight.capacity(), raw_i64 + 1)?
+            let next_pool = planned_vec_growth(self.weak_participants_pool_managed.capacity(), raw_i64 + 1)?
+            let max_ab = if next_done > next_flight { next_done } else { next_flight }
+            let max_cap = if max_ab > next_pool { max_ab } else { next_pool }
+            let new_bytes = checked_mul_u64(max_cap, GcDriver.participant_entry_bytes())?
+            let delta = if new_bytes > self.participant_vec_bytes {
+                new_bytes - self.participant_vec_bytes
+            } else {
+                0
+            }
+            match self.controller.try_reserve_with_retry(delta, BudgetCategory.Metadata, is_retry) {
+                ReservationDecision.Approved(move r) => {
+                    let mut failure: Option[GcError] = None
+                    if raw_i64 >= self.weak_participants_done.capacity() {
+                        self.weak_participants_done.try_reserve_total(raw_i64 + 1) catch {
+                            failure = Some(GcError.AllocationFailed)
+                        }
+                    }
+                    if failure.is_none() && raw_i64 >= self.weak_participants_in_flight.capacity() {
+                        self.weak_participants_in_flight.try_reserve_total(raw_i64 + 1) catch {
+                            failure = Some(GcError.AllocationFailed)
+                        }
+                    }
+                    if failure.is_none() && raw_i64 >= self.weak_participants_pool_managed.capacity() {
+                        self.weak_participants_pool_managed.try_reserve_total(raw_i64 + 1) catch {
+                            failure = Some(GcError.AllocationFailed)
+                        }
+                    }
+                    // Always commit exact actual retained bytes even on partial failure (R2 P0-4)!
+                    let cap_ab = checked_add_u64(
+                        self.weak_participants_done.capacity() as u64,
+                        self.weak_participants_in_flight.capacity() as u64,
+                    )?
+                    let cap_sum = checked_add_u64(
+                        cap_ab,
+                        self.weak_participants_pool_managed.capacity() as u64,
+                    )?
+                    let elem = builtin.size_of[bool]() as u64
+                    let actual_bytes = checked_mul_u64(cap_sum, if elem > 0 { elem } else { 1 })?
+                    let actual_delta = if actual_bytes > self.participant_vec_bytes {
+                        actual_bytes - self.participant_vec_bytes
+                    } else {
+                        0
+                    }
+                    match self.controller.adjust_and_commit(move r, actual_delta, true) {
+                        Ok(_) => {},
+                        Err(err) => { return Err(err.kind) },
+                    }
+                    self.participant_vec_bytes = actual_bytes
+                    if let Some(fe) = failure {
+                        return Err(fe)
+                    }
+                },
+                ReservationDecision.NeedsEmergencyGc { required_bytes: _ } => {
+                    return Err(GcError.NeedsEmergencyGc)
+                },
+                ReservationDecision.OutOfBudget { required_bytes: _, limit_bytes: _ } => {
+                    return Err(GcError.OutOfBudget)
+                },
+            }
+        }
+        self.weak_participants_done.push_reserved(false) catch {
+            return Err(GcError.CapacityExceeded)
+        }
+        self.weak_participants_in_flight.push_reserved(false) catch {
+            let _ = self.weak_participants_done.pop()
+            return Err(GcError.CapacityExceeded)
+        }
+        self.weak_participants_pool_managed.push_reserved(pool_managed) catch {
+            let _ = self.weak_participants_in_flight.pop()
+            let _ = self.weak_participants_done.pop()
+            return Err(GcError.CapacityExceeded)
+        }
+        return Ok(WeakParticipantId.new(raw_i64 as u32))
+    }
+
+    // -----------------------------------------------------------------------
+    // Package-private registry growth & allocation (R2 P0-2, G2, G7, G8, G10)
+    // -----------------------------------------------------------------------
+
+    @internal
+    pub fn plan_table_growth_bytes(
+        self,
+        table_id: GcTableId,
+        target_cap: u32,
+    ) -> Result[u64, GcError] {
+        let tidx = table_id.raw as i64
+        if tidx < 0 || tidx >= self.tables.len() {
+            return Err(GcError.InvalidTable)
+        }
+        let old_cap = self.tables.as_slice()[tidx].capacity
+        if target_cap <= old_cap {
+            return Ok(0)
+        }
+        let cap_delta = target_cap - old_cap
+        let new_total_cap = checked_add_u32(self.total_table_capacity, cap_delta)?
+        let old_meta = self.tables.as_slice()[tidx].meta_bytes
+        let planned_meta = self.tables.as_slice()[tidx].planned_meta_bytes(target_cap)?
+        let meta_delta = if planned_meta > old_meta { planned_meta - old_meta } else { 0 }
+        let old_wl_bytes = self.worklist.retained_bytes()
+        let planned_wl_cap = self.worklist.planned_capacity(new_total_cap)?
+        let planned_wl_bytes = checked_mul_u64(planned_wl_cap, MarkWorklist.entry_bytes())?
+        let wl_delta = if planned_wl_bytes > old_wl_bytes { planned_wl_bytes - old_wl_bytes } else { 0 }
+        return checked_add_u64(meta_delta, wl_delta)
+    }
+
+    @internal
+    pub fn grow_table_metadata_for_capacity(
+        mut self,
+        table_id: GcTableId,
+        target_cap: u32,
+        is_retry: bool,
+    ) -> Result[void, GcError] {
+        if self.phase != GcPhase.Idle {
+            return Err(GcError.WrongPhase)
+        }
+        self.note_if_collection_alloc()
+        let tidx = table_id.raw as i64
+        if tidx < 0 || tidx >= self.tables.len() {
+            return Err(GcError.InvalidTable)
+        }
+        let old_cap = self.tables.as_slice()[tidx].capacity
+        if target_cap <= old_cap {
+            return Ok(void)
+        }
+        let cap_delta = target_cap - old_cap
+        let new_total_cap = checked_add_u32(self.total_table_capacity, cap_delta)?
+
+        let old_wl_bytes = self.worklist.retained_bytes()
+        let planned_wl_cap = self.worklist.planned_capacity(new_total_cap)?
+        let planned_wl_bytes = checked_mul_u64(planned_wl_cap, MarkWorklist.entry_bytes())?
+        let wl_delta = if planned_wl_bytes > old_wl_bytes { planned_wl_bytes - old_wl_bytes } else { 0 }
+
+        let old_meta = self.tables.as_slice()[tidx].meta_bytes
+        let planned_meta = self.tables.as_slice()[tidx].planned_meta_bytes(target_cap)?
+        let meta_delta = if planned_meta > old_meta { planned_meta - old_meta } else { 0 }
+
+        match self.controller.try_reserve_with_retry(wl_delta, BudgetCategory.Worklist, is_retry) {
+            ReservationDecision.Approved(move wr) => {
+                match self.controller.try_reserve_with_retry(meta_delta, BudgetCategory.Metadata, is_retry) {
+                    ReservationDecision.Approved(move mr) => {
+                        let new_wl_bytes = self.worklist.try_reserve_total(new_total_cap) catch err {
+                            let _ = self.controller.cancel(move mr)
+                            let _ = self.controller.cancel(move wr)
+                            return Err(err)
+                        }
+                        let actual_wl_delta = if new_wl_bytes > old_wl_bytes {
+                            new_wl_bytes - old_wl_bytes
+                        } else {
+                            0
+                        }
+                        match self.controller.adjust_and_commit(move wr, actual_wl_delta, is_retry) {
+                            Ok(_) => {},
+                            Err(err) => {
+                                let _ = self.controller.cancel(move mr)
+                                return Err(err.kind)
+                            },
+                        }
+                        // Track exact partial growth even if second companion vector fails (R2 P0-4)!
+                        let res = self.tables.as_mut_slice()[tidx].try_reserve_total_tracked(target_cap)
+                        let actual_meta_delta = if res.actual_bytes > old_meta {
+                            res.actual_bytes - old_meta
+                        } else {
+                            0
+                        }
+                        match self.controller.adjust_and_commit(move mr, actual_meta_delta, true) {
+                            Ok(_) => {},
+                            Err(err) => { return Err(err.kind) },
+                        }
+                        if let Some(fe) = res.err {
+                            return Err(fe)
+                        }
+                        self.tables.as_mut_slice()[tidx].capacity = target_cap
+                        self.total_table_capacity = new_total_cap
+                        return Ok(void)
+                    },
+                    ReservationDecision.NeedsEmergencyGc { required_bytes: _ } => {
+                        let _ = self.controller.cancel(move wr)
+                        return Err(GcError.NeedsEmergencyGc)
+                    },
+                    ReservationDecision.OutOfBudget { required_bytes: _, limit_bytes: _ } => {
+                        let _ = self.controller.cancel(move wr)
+                        return Err(GcError.OutOfBudget)
+                    },
+                }
+            },
+            ReservationDecision.NeedsEmergencyGc { required_bytes: _ } => {
+                return Err(GcError.NeedsEmergencyGc)
+            },
+            ReservationDecision.OutOfBudget { required_bytes: _, limit_bytes: _ } => {
+                return Err(GcError.OutOfBudget)
+            },
+        }
+    }
+
+    @internal
+    pub fn alloc_slot_id(mut self, table_id: GcTableId) -> Result[GcSlotId, GcError] {
+        if self.phase != GcPhase.Idle {
+            return Err(GcError.InvalidPhase)
+        }
+        let tidx = table_id.raw as i64
+        if tidx < 0 || tidx >= self.tables.len() {
+            return Err(GcError.InvalidTable)
+        }
+        if let Some(reused) = self.tables.as_mut_slice()[tidx].free_list.pop() {
+            let sidx = reused as i64
+            self.tables.as_mut_slice()[tidx].state.as_mut_slice()[sidx] = SLOT_ALIVE
+            self.tables.as_mut_slice()[tidx].live_count += 1
+            self.tables.as_mut_slice()[tidx].has_pending_alloc = true
+            self.tables.as_mut_slice()[tidx].last_alloc_slot = reused
+            return Ok(GcSlotId.new(reused))
+        }
+        let hw = self.tables.as_slice()[tidx].high_water
+        let cap = self.tables.as_slice()[tidx].capacity
+        if hw >= cap {
+            return Err(GcError.CapacityExceeded)
+        }
+        self.tables.as_mut_slice()[tidx].state.push_reserved(SLOT_ALIVE) catch {
+            return Err(GcError.CapacityExceeded)
+        }
+        self.tables.as_mut_slice()[tidx].high_water = hw + 1
+        self.tables.as_mut_slice()[tidx].live_count += 1
+        self.tables.as_mut_slice()[tidx].has_pending_alloc = true
+        self.tables.as_mut_slice()[tidx].last_alloc_slot = hw
+        return Ok(GcSlotId.new(hw))
+    }
+
+    @internal
+    pub fn commit_alloc_slot_id(mut self, table_id: GcTableId, slot_id: GcSlotId) -> void {
+        let tidx = table_id.raw as i64
+        if tidx < 0 || tidx >= self.tables.len() {
+            return
+        }
+        if self.tables.as_slice()[tidx].has_pending_alloc
+            && self.tables.as_slice()[tidx].last_alloc_slot == slot_id.raw
+        {
+            self.tables.as_mut_slice()[tidx].has_pending_alloc = false
+            self.tables.as_mut_slice()[tidx].last_alloc_slot = INVALID_U32
+        }
+    }
+
+    /// Validated rollback restricted strictly to an uncommitted fresh slot in `Idle` (R2 P0-2).
+    @internal
+    pub fn rollback_alloc_slot_id(
+        mut self,
+        table_id: GcTableId,
+        slot_id: GcSlotId,
+        was_reused: bool,
+    ) -> Result[void, GcError] {
+        if self.phase != GcPhase.Idle {
+            return Err(GcError.InvalidPhase)
+        }
+        let tidx = table_id.raw as i64
+        if tidx < 0 || tidx >= self.tables.len() {
+            return Err(GcError.InvalidTable)
+        }
+        if !self.tables.as_slice()[tidx].has_pending_alloc
+            || self.tables.as_slice()[tidx].last_alloc_slot != slot_id.raw
+        {
+            return Err(GcError.InvalidRef)
+        }
+        let sidx = slot_id.raw as i64
+        if sidx < 0 || sidx >= self.tables.as_slice()[tidx].state.len() {
+            return Err(GcError.InvalidRef)
+        }
+        if self.tables.as_slice()[tidx].state.as_slice()[sidx] != SLOT_ALIVE {
+            return Err(GcError.InvalidRef)
+        }
+        self.tables.as_mut_slice()[tidx].state.as_mut_slice()[sidx] = 0
+        if self.tables.as_slice()[tidx].live_count > 0 {
+            self.tables.as_mut_slice()[tidx].live_count -= 1
+        }
+        self.tables.as_mut_slice()[tidx].has_pending_alloc = false
+        self.tables.as_mut_slice()[tidx].last_alloc_slot = INVALID_U32
+        if was_reused {
+            self.tables.as_mut_slice()[tidx].free_list.push_reserved(slot_id.raw) catch {
+                return Err(GcError.CorruptTable)
+            }
+        } else if slot_id.raw + 1 == self.tables.as_slice()[tidx].high_water {
+            let _ = self.tables.as_mut_slice()[tidx].state.pop()
+            self.tables.as_mut_slice()[tidx].high_water = slot_id.raw
+        } else {
+            self.tables.as_mut_slice()[tidx].free_list.push_reserved(slot_id.raw) catch {
+                return Err(GcError.CorruptTable)
+            }
+        }
+        return Ok(void)
+    }
+
+    /// Reserves ephemeron buffer capacity for `additional` conditional edges (Idle only).
+    pub fn reserve_ephemerons(mut self, additional: u32) -> Result[void, GcError] {
+        return self.reserve_ephemerons_with_retry(additional, self.controller.is_emergency_retry_active())
+    }
+
+    pub fn reserve_ephemerons_with_retry(
+        mut self,
+        additional: u32,
+        is_retry: bool,
+    ) -> Result[void, GcError] {
+        if self.phase != GcPhase.Idle {
+            return Err(GcError.WrongPhase)
+        }
+        self.note_if_collection_alloc()
+        let target = checked_add_u32(self.ephemerons.declared_capacity(), additional)?
+        let old_bytes = self.ephemerons.retained_bytes()
+        let planned_cap = self.ephemerons.planned_capacity(target)?
+        let planned_bytes = checked_mul_u64(planned_cap, EphemeronBuffer.entry_bytes())?
+        let delta = if planned_bytes > old_bytes { planned_bytes - old_bytes } else { 0 }
+        if delta > 0 {
+            match self.controller.try_reserve_with_retry(delta, BudgetCategory.Ephemeron, is_retry) {
+                ReservationDecision.Approved(move r) => {
+                    let new_bytes = self.ephemerons.try_reserve_total(target) catch err {
+                        let _ = self.controller.cancel(move r)
+                        return Err(err)
+                    }
+                    let actual_delta = if new_bytes > old_bytes { new_bytes - old_bytes } else { 0 }
+                    match self.controller.adjust_and_commit(move r, actual_delta, is_retry) {
+                        Ok(_) => {},
+                        Err(err) => { return Err(err.kind) },
+                    }
+                    return Ok(void)
+                },
+                ReservationDecision.NeedsEmergencyGc { required_bytes: _ } => {
+                    return Err(GcError.NeedsEmergencyGc)
+                },
+                ReservationDecision.OutOfBudget { required_bytes: _, limit_bytes: _ } => {
+                    return Err(GcError.OutOfBudget)
+                },
+            }
+        }
+        let _ = self.ephemerons.try_reserve_total(target)?
+        return Ok(void)
+    }
+
+    // -----------------------------------------------------------------------
+    // Collection lifecycle & phase state machine (G1, G2, G4)
+    // -----------------------------------------------------------------------
+
+    pub fn begin_collection(mut self, reason: GcReason) -> Result[void, GcError] {
+        if self.phase != GcPhase.Idle {
+            return Err(GcError.WrongPhase)
+        }
+        self.cycle_epoch = saturating_add_u64(self.cycle_epoch, 1)
+        if self.cycle_epoch == 0 {
+            self.cycle_epoch = 1
+        }
+        self.current_reason = reason
+        self.roots_finished = false
+        self.outstanding_traces = 0
+        self.outstanding_weak_cleanups = 0
+        self.active_sweep_table = INVALID_U32
+        self.worklist.clear()
+        self.ephemerons.clear()
+        self.cycle_marked_slots = 0
+        self.cycle_reclaimed_slots = 0
+        self.cycle_reclaimed_payload_bytes = 0
+        self.cycle_released_capacity_bytes = 0
+        self.cycle_ephemeron_rounds = 0
+        self.cycle_weak_entries_cleared = 0
+        self.cycle_live_bytes = self.controller.live_bytes()
+        if reason == GcReason.Pressure {
+            self.controller.clear_pressure_pending()
+        }
+
+        let tcount = self.tables.len()
+        let mut t = 0
+        while t < tcount {
+            self.tables.as_mut_slice()[t].swept_this_cycle = false
+            self.tables.as_mut_slice()[t].has_pending_alloc = false
+            self.tables.as_mut_slice()[t].last_alloc_slot = INVALID_U32
+            let hw = self.tables.as_slice()[t].high_water as i64
+            let mut s = 0
+            while s < hw {
+                let cur = self.tables.as_slice()[t].state.as_slice()[s]
+                self.tables.as_mut_slice()[t].state.as_mut_slice()[s] = cur & SLOT_ALIVE
+                s += 1
+            }
+            t += 1
+        }
+
+        let wcount = self.weak_participants_done.len()
+        let mut w = 0
+        while w < wcount {
+            self.weak_participants_done.as_mut_slice()[w] = false
+            w += 1
+        }
+        w = 0
+        while w < wcount {
+            self.weak_participants_in_flight.as_mut_slice()[w] = false
+            w += 1
+        }
+
+        self.phase = GcPhase.Marking
+        return Ok(void)
+    }
+
+    /// Marks `reference` if valid, alive, and not yet marked. Enqueues into pre-reserved
+    /// worklist with zero heap allocation (G2).
+    pub fn mark(mut self, reference: GcRef) -> bool {
+        if self.phase != GcPhase.Marking && self.phase != GcPhase.Ephemerons {
+            return false
+        }
+        let tidx = reference.table_id.raw as i64
+        if tidx < 0 || tidx >= self.tables.len() {
+            return false
+        }
+        let sidx = reference.slot_id.raw as i64
+        if sidx < 0 || sidx >= (self.tables.as_slice()[tidx].high_water as i64) {
+            return false
+        }
+        let st = self.tables.as_slice()[tidx].state.as_slice()[sidx]
+        if (st & SLOT_ALIVE) == 0 || (st & SLOT_MARKED) != 0 {
+            return false
+        }
+        self.tables.as_mut_slice()[tidx].state.as_mut_slice()[sidx] = st | SLOT_MARKED
+        let pushed = self.worklist.push_reserved(reference)
+        match pushed {
+            Ok(_) => {
+                self.cycle_marked_slots = match checked_add_u32(self.cycle_marked_slots, 1) {
+                    Ok(v) => v,
+                    Err(_) => MAX_U32,
+                }
+                return true
+            },
+            Err(_) => {
+                self.tables.as_mut_slice()[tidx].state.as_mut_slice()[sidx] = st
+                return false
+            },
+        }
+    }
+
+    pub fn is_marked(self, reference: GcRef) -> bool {
+        if self.phase == GcPhase.Idle {
+            return false
+        }
+        let tidx = reference.table_id.raw as i64
+        if tidx < 0 || tidx >= self.tables.len() {
+            return false
+        }
+        let sidx = reference.slot_id.raw as i64
+        if sidx < 0 || sidx >= (self.tables.as_slice()[tidx].high_water as i64) {
+            return false
+        }
+        let st = self.tables.as_slice()[tidx].state.as_slice()[sidx]
+        return (st & SLOT_ALIVE) != 0 && (st & SLOT_MARKED) != 0
+    }
+
+    pub fn finish_roots(mut self) -> Result[void, GcError] {
+        if self.phase != GcPhase.Marking {
+            return Err(GcError.WrongPhase)
+        }
+        self.roots_finished = true
+        return Ok(void)
+    }
+
+    pub fn defer_ephemeron(mut self, key: GcRef, value: GcRef) -> Result[void, GcError] {
+        if self.phase != GcPhase.Marking && self.phase != GcPhase.Ephemerons {
+            return Err(GcError.WrongPhase)
+        }
+        if key.table_id.raw as i64 >= self.tables.len() || value.table_id.raw as i64 >= self.tables.len() {
+            return Err(GcError.InvalidRef)
+        }
+        self.ephemerons.push_reserved(key, value)?;
+        return Ok(void)
+    }
+
+    pub fn next_trace(mut self) -> Option[TraceTicket] {
+        if self.phase != GcPhase.Marking && self.phase != GcPhase.Ephemerons {
+            return None
+        }
+        let reference = self.worklist.pop()?
+        let tidx = reference.table_id.raw as i64
+        let sidx = reference.slot_id.raw as i64
+        let entries = self.tables.as_mut_slice()
+        let states = entries[tidx].state.as_mut_slice()
+        states[sidx] = states[sidx] | SLOT_IN_FLIGHT
+        self.outstanding_traces += 1
+        return Some(TraceTicket.create(self.driver_id, self.cycle_epoch, reference))
+    }
+
+    /// Completes a trace obligation. Returns the unconsumed `TraceTicket` on error (R2 P1-2).
+    pub fn finish_trace(mut self, move ticket: TraceTicket) -> Result[void, TraceTicketError] {
+        let mut t = move ticket
+        if t.driver_id() != self.driver_id {
+            return Err(TraceTicketError { kind: GcError.ForeignCollector, ticket: move t })
+        }
+        if self.phase != GcPhase.Marking && self.phase != GcPhase.Ephemerons {
+            return Err(TraceTicketError { kind: GcError.WrongPhase, ticket: move t })
+        }
+        if t.epoch() != self.cycle_epoch {
+            return Err(TraceTicketError { kind: GcError.InvalidEpoch, ticket: move t })
+        }
+        if t.is_completed() {
+            return Err(TraceTicketError { kind: GcError.DuplicateCompletion, ticket: move t })
+        }
+        let r = t.reference()
+        let tidx = r.table_id.raw as i64
+        if tidx < 0 || tidx >= self.tables.len() {
+            return Err(TraceTicketError { kind: GcError.InvalidRef, ticket: move t })
+        }
+        let sidx = r.slot_id.raw as i64
+        if sidx < 0 || sidx >= (self.tables.as_slice()[tidx].high_water as i64) {
+            return Err(TraceTicketError { kind: GcError.InvalidRef, ticket: move t })
+        }
+        let st = self.tables.as_slice()[tidx].state.as_slice()[sidx]
+        if (st & SLOT_IN_FLIGHT) == 0 || self.outstanding_traces == 0 {
+            return Err(TraceTicketError { kind: GcError.DuplicateCompletion, ticket: move t })
+        }
+        self.tables.as_mut_slice()[tidx].state.as_mut_slice()[sidx] = st & (SLOT_ALIVE | SLOT_MARKED)
+        self.outstanding_traces -= 1
+        t.mark_completed()
+        return Ok(void)
+    }
+
+    pub fn next_weak_cleanup(mut self) -> Option[WeakCleanupTicket] {
+        if self.phase != GcPhase.WeakCleanup {
+            return None
+        }
+        let count = self.weak_participants_done.len()
+        let mut i = 0
+        while i < count {
+            if !self.weak_participants_done.as_slice()[i] && !self.weak_participants_in_flight.as_slice()[i] {
+                self.weak_participants_in_flight.as_mut_slice()[i] = true
+                self.outstanding_weak_cleanups += 1
+                return Some(WeakCleanupTicket.create(
+                    self.driver_id,
+                    self.cycle_epoch,
+                    WeakParticipantId.new(i as u32),
+                ))
+            }
+            i += 1
+        }
+        return None
+    }
+
+    /// Completes a weak-cleanup obligation for VM-owned weak participants.
+    /// Rejects pool-managed participants (e.g. `GcWeakInternPool`) so callers cannot
+    /// bypass index unlinking before sweep (R3 P0). Returns unconsumed ticket on error.
+    pub fn finish_weak_cleanup(
+        mut self,
+        move ticket: WeakCleanupTicket,
+    ) -> Result[void, WeakCleanupTicketError] {
+        return self.finish_weak_cleanup_internal(move ticket, false)
+    }
+
+    @internal
+    pub fn finish_pool_weak_cleanup(
+        mut self,
+        move ticket: WeakCleanupTicket,
+    ) -> Result[void, WeakCleanupTicketError] {
+        return self.finish_weak_cleanup_internal(move ticket, true)
+    }
+
+    fn finish_weak_cleanup_internal(
+        mut self,
+        move ticket: WeakCleanupTicket,
+        allow_pool_managed: bool,
+    ) -> Result[void, WeakCleanupTicketError] {
+        let mut t = move ticket
+        if t.driver_id() != self.driver_id {
+            return Err(WeakCleanupTicketError { kind: GcError.ForeignCollector, ticket: move t })
+        }
+        if self.phase != GcPhase.WeakCleanup {
+            return Err(WeakCleanupTicketError { kind: GcError.WrongPhase, ticket: move t })
+        }
+        if t.epoch() != self.cycle_epoch {
+            return Err(WeakCleanupTicketError { kind: GcError.InvalidEpoch, ticket: move t })
+        }
+        if t.is_completed() {
+            return Err(WeakCleanupTicketError { kind: GcError.DuplicateCompletion, ticket: move t })
+        }
+        let pidx = t.participant_id().raw as i64
+        if pidx < 0 || pidx >= self.weak_participants_done.len() {
+            return Err(WeakCleanupTicketError { kind: GcError.InvalidParticipant, ticket: move t })
+        }
+        if !allow_pool_managed && self.weak_participants_pool_managed.as_slice()[pidx] {
+            return Err(WeakCleanupTicketError { kind: GcError.InvalidPhase, ticket: move t })
+        }
+        if self.weak_participants_done.as_slice()[pidx]
+            || !self.weak_participants_in_flight.as_slice()[pidx]
+            || self.outstanding_weak_cleanups == 0
+        {
+            return Err(WeakCleanupTicketError { kind: GcError.DuplicateCompletion, ticket: move t })
+        }
+        self.weak_participants_in_flight.as_mut_slice()[pidx] = false
+        self.weak_participants_done.as_mut_slice()[pidx] = true
+        self.outstanding_weak_cleanups -= 1
+        t.mark_completed()
+        return Ok(void)
+    }
+
+    /// Authorizes sweeping `table_id` during `Sweeping`, guarding against duplicate or corrupt sweeps.
+    pub fn begin_table_sweep(mut self, table_id: GcTableId) -> Result[SweepTicket, GcError] {
+        if self.phase != GcPhase.Sweeping {
+            return Err(GcError.WrongPhase)
+        }
+        let tidx = table_id.raw as i64
+        if tidx < 0 || tidx >= self.tables.len() {
+            return Err(GcError.InvalidTable)
+        }
+        if self.tables.as_slice()[tidx].corrupt {
+            return Err(GcError.CorruptTable)
+        }
+        if self.tables.as_slice()[tidx].swept_this_cycle {
+            return Err(GcError.DuplicateCompletion)
+        }
+        if self.active_sweep_table != INVALID_U32 {
+            return Err(GcError.DuplicateCompletion)
+        }
+        self.active_sweep_table = table_id.raw
+        return Ok(SweepTicket.create(self.driver_id, self.cycle_epoch, table_id))
+    }
+
+    /// Reclaims one unmarked alive slot during an authorized internal sweep (R3 P0, G1/G2).
+    @internal
+    pub fn reclaim_slot_in_sweep(mut self, ticket: SweepTicket, slot_id: GcSlotId) -> Result[void, GcError] {
+        if ticket.driver_id() != self.driver_id {
+            return Err(GcError.ForeignCollector)
+        }
+        if self.phase != GcPhase.Sweeping {
+            return Err(GcError.WrongPhase)
+        }
+        if ticket.epoch() != self.cycle_epoch {
+            return Err(GcError.InvalidEpoch)
+        }
+        let tidx = ticket.table_id().raw as i64
+        if self.active_sweep_table != ticket.table_id().raw {
+            return Err(GcError.DuplicateCompletion)
+        }
+        let entries = self.tables.as_mut_slice()
+        let sidx = slot_id.raw as i64
+        if sidx < 0 || sidx >= (entries[tidx].high_water as i64) {
+            return Err(GcError.InvalidRef)
+        }
+        let states = entries[tidx].state.as_mut_slice()
+        if (states[sidx] & SLOT_ALIVE) == 0 || (states[sidx] & SLOT_MARKED) != 0 {
+            return Err(GcError.InvalidRef)
+        }
+        states[sidx] = 0
+        entries[tidx].free_list.push_reserved(slot_id.raw) catch {
+            return Err(GcError.CapacityExceeded)
+        }
+        entries[tidx].live_count -= 1
+        self.cycle_reclaimed_slots = match checked_add_u32(self.cycle_reclaimed_slots, 1) {
+            Ok(v) => v,
+            Err(_) => MAX_U32,
+        }
+        return Ok(void)
+    }
+
+    pub fn should_reclaim_in_sweep(self, table_id: GcTableId, slot_id: GcSlotId) -> bool {
+        if self.phase != GcPhase.Sweeping {
+            return false
+        }
+        let tidx = table_id.raw as i64
+        if tidx < 0 || tidx >= self.tables.len() {
+            return false
+        }
+        let sidx = slot_id.raw as i64
+        if sidx < 0 || sidx >= (self.tables.as_slice()[tidx].high_water as i64) {
+            return false
+        }
+        let st = self.tables.as_slice()[tidx].state.as_slice()[sidx]
+        return (st & SLOT_ALIVE) != 0 && (st & SLOT_MARKED) == 0
+    }
+
+    /// Completes a valid internal sweep. Returns the unconsumed `SweepTicket` on error (R2 P1-2, R3 P0).
+    @internal
+    pub fn finish_table_sweep(mut self, move ticket: SweepTicket) -> Result[void, SweepTicketError] {
+        let mut t = move ticket
+        if t.driver_id() != self.driver_id {
+            return Err(SweepTicketError { kind: GcError.ForeignCollector, ticket: move t })
+        }
+        if self.phase != GcPhase.Sweeping {
+            return Err(SweepTicketError { kind: GcError.WrongPhase, ticket: move t })
+        }
+        if t.epoch() != self.cycle_epoch {
+            return Err(SweepTicketError { kind: GcError.InvalidEpoch, ticket: move t })
+        }
+        if t.is_completed() {
+            return Err(SweepTicketError { kind: GcError.DuplicateCompletion, ticket: move t })
+        }
+        let tidx = t.table_id().raw as i64
+        if tidx < 0 || tidx >= self.tables.len() {
+            return Err(SweepTicketError { kind: GcError.InvalidTable, ticket: move t })
+        }
+        if self.tables.as_slice()[tidx].corrupt {
+            return Err(SweepTicketError { kind: GcError.CorruptTable, ticket: move t })
+        }
+        if self.tables.as_slice()[tidx].swept_this_cycle {
+            return Err(SweepTicketError { kind: GcError.DuplicateCompletion, ticket: move t })
+        }
+        if self.active_sweep_table != t.table_id().raw {
+            return Err(SweepTicketError { kind: GcError.WrongPhase, ticket: move t })
+        }
+        self.tables.as_mut_slice()[tidx].swept_this_cycle = true
+        self.active_sweep_table = INVALID_U32
+        t.mark_completed()
+        return Ok(void)
+    }
+
+    /// Aborts a corrupt internal sweep WITHOUT setting `swept_this_cycle = true` and poisons
+    /// the table so `advance()` can never complete or return to `Idle` (R2 P0-3, R3 P0).
+    @internal
+    pub fn abort_table_sweep(mut self, move ticket: SweepTicket) -> Result[void, SweepTicketError] {
+        let mut t = move ticket
+        if t.driver_id() != self.driver_id {
+            return Err(SweepTicketError { kind: GcError.ForeignCollector, ticket: move t })
+        }
+        if self.phase != GcPhase.Sweeping {
+            return Err(SweepTicketError { kind: GcError.WrongPhase, ticket: move t })
+        }
+        if t.epoch() != self.cycle_epoch {
+            return Err(SweepTicketError { kind: GcError.InvalidEpoch, ticket: move t })
+        }
+        if t.is_completed() {
+            return Err(SweepTicketError { kind: GcError.DuplicateCompletion, ticket: move t })
+        }
+        let tidx = t.table_id().raw as i64
+        if tidx < 0 || tidx >= self.tables.len() {
+            return Err(SweepTicketError { kind: GcError.InvalidTable, ticket: move t })
+        }
+        if self.active_sweep_table != t.table_id().raw {
+            return Err(SweepTicketError { kind: GcError.WrongPhase, ticket: move t })
+        }
+        self.tables.as_mut_slice()[tidx].corrupt = true
+        self.active_sweep_table = INVALID_U32
+        t.mark_completed()
+        return Ok(void)
+    }
+
+    /// Evaluates transition preconditions and returns the next mandatory collector action.
+    pub fn advance(mut self) -> Result[GcAction, GcError] {
+        match self.phase {
+            GcPhase.Idle => {
+                return Err(GcError.WrongPhase)
+            },
+            GcPhase.Marking => {
+                if !self.worklist.is_empty() || self.outstanding_traces > 0 {
+                    return Ok(GcAction.Trace)
+                }
+                if !self.roots_finished {
+                    return Err(GcError.RootsNotFinished)
+                }
+                self.phase = GcPhase.Ephemerons
+                return self.advance_ephemerons()
+            },
+            GcPhase.Ephemerons => {
+                return self.advance_ephemerons()
+            },
+            GcPhase.WeakCleanup => {
+                return self.advance_weak_cleanup()
+            },
+            GcPhase.Sweeping => {
+                return self.advance_sweeping()
+            },
+        }
+    }
+
+    fn advance_ephemerons(mut self) -> Result[GcAction, GcError] {
+        if !self.worklist.is_empty() || self.outstanding_traces > 0 {
+            return Ok(GcAction.Trace)
+        }
+        let count = self.ephemerons.len()
+        if count > 0 {
+            self.cycle_ephemeron_rounds = match checked_add_u32(self.cycle_ephemeron_rounds, 1) {
+                Ok(v) => v,
+                Err(_) => MAX_U32,
+            }
+            let mut keep: u32 = 0
+            let mut newly_marked: u32 = 0
+            let mut i: u32 = 0
+            while i < count {
+                if let Some(edge) = self.ephemerons.get(i) {
+                    if self.is_marked(edge.key) {
+                        if self.mark(edge.value) {
+                            newly_marked += 1
+                        }
+                    } else {
+                        if keep != i {
+                            self.ephemerons.set_edge(keep, edge)
+                        }
+                        keep += 1
+                    }
+                }
+                i += 1
+            }
+            self.ephemerons.truncate(keep)
+            if newly_marked > 0 || !self.worklist.is_empty() {
+                return Ok(GcAction.Trace)
+            }
+            self.ephemerons.clear()
+        }
+        self.phase = GcPhase.WeakCleanup
+        return self.advance_weak_cleanup()
+    }
+
+    fn advance_weak_cleanup(mut self) -> Result[GcAction, GcError] {
+        if self.outstanding_weak_cleanups > 0 {
+            return Err(GcError.WeakCleanupIncomplete)
+        }
+        let count = self.weak_participants_done.len()
+        let done = self.weak_participants_done.as_slice()
+        let mut i = 0
+        while i < count {
+            if !done[i] {
+                return Ok(GcAction.CleanWeak(WeakParticipantId.new(i as u32)))
+            }
+            i += 1
+        }
+        self.phase = GcPhase.Sweeping
+        return self.advance_sweeping()
+    }
+
+    fn advance_sweeping(mut self) -> Result[GcAction, GcError] {
+        if self.active_sweep_table != INVALID_U32 {
+            return Err(GcError.SweepIncomplete)
+        }
+        let count = self.tables.len()
+        let entries = self.tables.as_slice()
+        let mut i = 0
+        while i < count {
+            if entries[i].corrupt {
+                return Err(GcError.CorruptTable)
+            }
+            if !entries[i].swept_this_cycle {
+                return Ok(GcAction.Sweep(GcTableId.new(i as u32)))
+            }
+            i += 1
+        }
+        let cycle = CycleStats {
+            live_bytes: self.controller.live_bytes(),
+            marked_slots: self.cycle_marked_slots,
+            reclaimed_slots: self.cycle_reclaimed_slots,
+            reclaimed_payload_bytes: self.cycle_reclaimed_payload_bytes,
+            released_capacity_bytes: self.cycle_released_capacity_bytes,
+            ephemeron_rounds: self.cycle_ephemeron_rounds,
+            weak_entries_cleared: self.cycle_weak_entries_cleared,
+            emergency: self.current_reason == GcReason.Emergency,
+        }
+        self.controller.finish_collection(cycle)
+        self.phase = GcPhase.Idle
+        return Ok(GcAction.Complete)
+    }
+
+    // -----------------------------------------------------------------------
+    // Forward-compatible v0.2+ mutation barrier entry points (G11)
+    // -----------------------------------------------------------------------
+
+    @no_alloc
+    @no_suspend
+    pub fn write_barrier(mut self, parent: GcRef, child: GcRef) -> void {
+        let _ = parent
+        let _ = child
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn root_write_barrier(mut self, child: GcRef) -> void {
+        let _ = child
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn prepare_mutation(mut self, parent: GcRef) -> void {
+        let _ = parent
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn weak_write_barrier(mut self, owner: GcRef, key: GcRef, value: GcRef) -> void {
+        let _ = owner
+        let _ = key
+        let _ = value
+    }
+}

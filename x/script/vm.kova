@@ -335,12 +335,14 @@ impl RegisterVm {
         } else {
             ScriptValue.uninitialized()
         }
-        let uid = self.realm.upvalues.len() as u32
-        self.realm.upvalues.push(UpvalueCell {
+        let uid = self.realm.alloc_upvalue_slot(UpvalueCell {
             is_open: false,
             abs_reg: -1,
             closed: init_val,
-        })
+        }) catch {
+            assert_msg(false, "x.script: upvalue allocation failed")
+            return 0
+        }
         self.frame_meta.as_mut_slice()[frame_idx].derived_this_uv = uid as i64
         return uid
     }
@@ -1353,13 +1355,16 @@ impl RegisterVm {
     }
 
     pub fn alloc_promise_object(mut self) -> Result[u32, ScriptError] {
-        let pidx = self.realm.promises.len() as u32
-        self.realm.promises.push(PromiseCell {
+        let pidx = self.realm.alloc_promise_slot(PromiseCell {
             state: PROMISE_PENDING,
             result: ScriptValue.undefined(),
             reactions: Vec[PromiseReaction].new(),
         })
-        return self.realm.alloc_object_with_proto(self.realm.counter(CNT_PROTO_PROMISE), EXOTIC_PROMISE, pidx)
+        let oid = self.realm.alloc_object_with_proto(self.realm.counter(CNT_PROTO_PROMISE), EXOTIC_PROMISE, pidx) catch err {
+            let _ = self.realm.release_exotic_side_slot(EXOTIC_PROMISE, pidx as i64)
+            return Err(err)
+        }
+        return Ok(oid)
     }
 
     pub fn resolve_promise(mut self, promise: u32, value: ScriptValue) -> Result[void, ScriptError] {
@@ -1513,8 +1518,7 @@ impl RegisterVm {
             self.realm.objects.as_mut_slice()[arr_id as i64].elements.extend(args)
             let _ = regs.set(reg_count, ScriptValue.from_object(arr_id))
         }
-        let sidx = self.realm.suspended.len() as u32
-        self.realm.suspended.push(SuspendedCell {
+        let sidx = self.realm.alloc_suspended_slot(SuspendedCell {
             status: SUSP_START,
             mod_idx: mod_idx,
             func_idx: func_idx,
@@ -1529,8 +1533,7 @@ impl RegisterVm {
         })
         let susp_obj = self.realm.alloc_object_with_proto(-1, EXOTIC_SUSPENDED, sidx)?
         let _ = self.register_susp_token(susp_obj, sidx)
-        let it_idx = self.realm.iterators.len() as u32
-        self.realm.iterators.push(IteratorCell {
+        let it_idx = self.realm.alloc_iterator_slot(IteratorCell {
             kind: ITER_GENERATOR,
             done: false,
             index: 0,
@@ -1575,8 +1578,7 @@ impl RegisterVm {
             self.realm.objects.as_mut_slice()[arr_id as i64].elements.extend(args)
             let _ = regs.set(reg_count, ScriptValue.from_object(arr_id))
         }
-        let sidx = self.realm.suspended.len() as u32
-        self.realm.suspended.push(SuspendedCell {
+        let sidx = self.realm.alloc_suspended_slot(SuspendedCell {
             status: SUSP_START,
             mod_idx: mod_idx,
             func_idx: func_idx,
@@ -1639,8 +1641,7 @@ impl RegisterVm {
             let _ = regs.set(reg_count, ScriptValue.from_object(arr_id))
         }
         let upvals = self.realm.closures.as_slice()[cidx].upvals.clone()
-        let sidx = self.realm.suspended.len() as u32
-        self.realm.suspended.push(SuspendedCell {
+        let sidx = self.realm.alloc_suspended_slot(SuspendedCell {
             status: SUSP_START,
             mod_idx: cl_mod,
             func_idx: cl_func,
@@ -2355,12 +2356,14 @@ impl RegisterVm {
             }
             i += 1
         }
-        let uid = self.realm.upvalues.len() as u32
-        self.realm.upvalues.push(UpvalueCell {
+        let uid = self.realm.alloc_upvalue_slot(UpvalueCell {
             is_open: true,
             abs_reg: abs_reg,
             closed: ScriptValue.undefined(),
-        })
+        }) catch {
+            assert_msg(false, "x.script: upvalue allocation failed")
+            return 0
+        }
         self.realm.exec_state.open_upvals.push(uid)
         return uid
     }
@@ -3733,8 +3736,7 @@ impl RegisterVm {
                     }
                 }
                 let cur_this = self.get_frame_this(top_idx)
-                let cidx = self.realm.closures.len() as u32
-                self.realm.closures.push(ClosureCell {
+                let cidx = self.realm.alloc_closure_slot(ClosureCell {
                     mod_idx: mod_idx,
                     func_idx: child_fn_idx,
                     upvals: move uv_ids,
@@ -4253,10 +4255,9 @@ impl RegisterVm {
             } else if op == OP_NEW_REGEXP {
                 let pat_atom = self.realm.remap_atom(mod_idx, ins.b as u32)
                 let flg_atom = self.realm.remap_atom(mod_idx, ins.c as u32)
-                let ridx = self.realm.regexps.len() as u32
                 let pat_str = self.realm.atoms.resolve(pat_atom)
                 let flg_str = self.realm.atoms.resolve(flg_atom)
-                self.realm.regexps.push(RegExpCell {
+                let ridx = self.realm.alloc_regexp_slot(RegExpCell {
                     pattern: pat_str,
                     flags: flg_str,
                 })

@@ -1,0 +1,431 @@
+//! Collector identity types, phase enum, errors, actions, tickets, table binding,
+//! recoverable capability errors, and checked arithmetic.
+
+package x.gc
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_resource_next_incarnation() -> u64
+
+/// Process-wide strictly unique, monotonic, non-zero collector domain identity (G1).
+@no_alloc
+@no_suspend
+pub fn next_collector_domain_id() -> u64 {
+    return unsafe { keel_resource_next_incarnation() }
+}
+
+pub const MAX_U32: u32 = 4294967295
+pub const MAX_U64: u64 = 18446744073709551615
+pub const MAX_I64: i64 = 9223372036854775807
+pub const INVALID_U32: u32 = 4294967295
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct GcTableId {
+    pub raw: u32,
+}
+
+impl GcTableId {
+    pub fn new(raw: u32) -> GcTableId {
+        return GcTableId { raw: raw }
+    }
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct GcSlotId {
+    pub raw: u32,
+}
+
+impl GcSlotId {
+    pub fn new(raw: u32) -> GcSlotId {
+        return GcSlotId { raw: raw }
+    }
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct GcRef {
+    pub table_id: GcTableId,
+    pub slot_id: GcSlotId,
+}
+
+impl GcRef {
+    pub fn new(table_id: GcTableId, slot_id: GcSlotId) -> GcRef {
+        return GcRef { table_id: table_id, slot_id: slot_id }
+    }
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct WeakParticipantId {
+    pub raw: u32,
+}
+
+impl WeakParticipantId {
+    pub fn new(raw: u32) -> WeakParticipantId {
+        return WeakParticipantId { raw: raw }
+    }
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct StringId {
+    pub raw: u32,
+}
+
+impl StringId {
+    pub fn new(raw: u32) -> StringId {
+        return StringId { raw: raw }
+    }
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct InternId {
+    pub raw: u32,
+}
+
+impl InternId {
+    pub fn new(raw: u32) -> InternId {
+        return InternId { raw: raw }
+    }
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum GcPhase {
+    Idle,
+    Marking,
+    Ephemerons,
+    WeakCleanup,
+    Sweeping,
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum GcReason {
+    Explicit,
+    AdaptiveThreshold,
+    AllocationCount,
+    Pressure,
+    Emergency,
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum GcError {
+    WrongPhase,
+    InvalidPhase,
+    InvalidTable,
+    InvalidRef,
+    InvalidParticipant,
+    InvalidEpoch,
+    InvalidDriver,
+    ForeignCollector,
+    InvalidTicket,
+    DuplicateCompletion,
+    RootsNotFinished,
+    OutstandingTrace,
+    WeakCleanupIncomplete,
+    SweepIncomplete,
+    CorruptTable,
+    Overflow,
+    CapacityExceeded,
+    AllocationFailed,
+    NeedsEmergencyGc,
+    OutOfBudget,
+    AlreadyPinned,
+    NotAlive,
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum RootError {
+    WrongStack,
+    ScopeMismatch,
+    ScopeDepthUnderflow,
+    InvalidPhase,
+    InvalidIndex,
+    CapacityExceeded,
+    NeedsEmergencyGc,
+    OutOfBudget,
+    Overflow,
+}
+
+/// Allocation error returning the unconsumed payload value `T` (G5 / G8).
+pub struct AllocError[T] {
+    pub kind: GcError,
+    pub value: T,
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum GcAction {
+    Trace,
+    CleanWeak(WeakParticipantId),
+    Sweep(GcTableId),
+    Complete,
+}
+
+/// Non-copyable, consumable capability proving exclusive table ownership inside a collector domain (G1, G5, G9).
+@unique
+pub struct TableBinding {
+    driver_id: u64,
+    table_id: GcTableId,
+}
+
+impl TableBinding {
+    @internal
+    pub fn create(driver_id: u64, table_id: GcTableId) -> TableBinding {
+        return TableBinding { driver_id: driver_id, table_id: table_id }
+    }
+
+    pub fn driver_id(self) -> u64 {
+        return self.driver_id
+    }
+
+    pub fn table_id(self) -> GcTableId {
+        return self.table_id
+    }
+}
+
+/// Non-copyable, cycle-epoch-bound trace obligation produced by `GcDriver.next_trace`.
+@unique
+pub struct TraceTicket {
+    driver_id: u64,
+    epoch: u64,
+    reference: GcRef,
+    completed: bool,
+}
+
+impl TraceTicket {
+    @internal
+    pub fn create(driver_id: u64, epoch: u64, reference: GcRef) -> TraceTicket {
+        return TraceTicket {
+            driver_id: driver_id,
+            epoch: epoch,
+            reference: reference,
+            completed: false,
+        }
+    }
+
+    pub fn reference(self) -> GcRef {
+        return self.reference
+    }
+
+    pub fn epoch(self) -> u64 {
+        return self.epoch
+    }
+
+    @internal
+    pub fn driver_id(self) -> u64 {
+        return self.driver_id
+    }
+
+    @internal
+    pub fn is_completed(self) -> bool {
+        return self.completed
+    }
+
+    @internal
+    pub fn mark_completed(mut self) -> void {
+        self.completed = true
+    }
+}
+
+/// Recoverable error carrying an unconsumed `TraceTicket` (R2 P1-2).
+@unique
+pub struct TraceTicketError {
+    pub kind: GcError,
+    pub ticket: TraceTicket,
+}
+
+/// Non-copyable, cycle-epoch-bound weak-cleanup obligation produced by `GcDriver.next_weak_cleanup`.
+@unique
+pub struct WeakCleanupTicket {
+    driver_id: u64,
+    epoch: u64,
+    participant_id: WeakParticipantId,
+    completed: bool,
+}
+
+impl WeakCleanupTicket {
+    @internal
+    pub fn create(driver_id: u64, epoch: u64, participant_id: WeakParticipantId) -> WeakCleanupTicket {
+        return WeakCleanupTicket {
+            driver_id: driver_id,
+            epoch: epoch,
+            participant_id: participant_id,
+            completed: false,
+        }
+    }
+
+    pub fn participant_id(self) -> WeakParticipantId {
+        return self.participant_id
+    }
+
+    pub fn epoch(self) -> u64 {
+        return self.epoch
+    }
+
+    @internal
+    pub fn driver_id(self) -> u64 {
+        return self.driver_id
+    }
+
+    @internal
+    pub fn is_completed(self) -> bool {
+        return self.completed
+    }
+
+    @internal
+    pub fn mark_completed(mut self) -> void {
+        self.completed = true
+    }
+}
+
+/// Recoverable error carrying an unconsumed `WeakCleanupTicket` (R2 P1-2).
+@unique
+pub struct WeakCleanupTicketError {
+    pub kind: GcError,
+    pub ticket: WeakCleanupTicket,
+}
+
+/// Non-copyable, cycle-epoch-bound sweep authorization token produced by `GcDriver.begin_table_sweep`.
+@unique
+pub struct SweepTicket {
+    driver_id: u64,
+    epoch: u64,
+    table_id: GcTableId,
+    completed: bool,
+}
+
+impl SweepTicket {
+    @internal
+    pub fn create(driver_id: u64, epoch: u64, table_id: GcTableId) -> SweepTicket {
+        return SweepTicket {
+            driver_id: driver_id,
+            epoch: epoch,
+            table_id: table_id,
+            completed: false,
+        }
+    }
+
+    pub fn table_id(self) -> GcTableId {
+        return self.table_id
+    }
+
+    pub fn epoch(self) -> u64 {
+        return self.epoch
+    }
+
+    @internal
+    pub fn driver_id(self) -> u64 {
+        return self.driver_id
+    }
+
+    @internal
+    pub fn is_completed(self) -> bool {
+        return self.completed
+    }
+
+    @internal
+    pub fn mark_completed(mut self) -> void {
+        self.completed = true
+    }
+}
+
+/// Recoverable error carrying an unconsumed `SweepTicket` (R2 P1-2).
+@unique
+pub struct SweepTicketError {
+    pub kind: GcError,
+    pub ticket: SweepTicket,
+}
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic helpers (G10)
+// ---------------------------------------------------------------------------
+
+@pure
+@no_alloc
+@no_suspend
+pub fn checked_add_u64(a: u64, b: u64) -> Result[u64, GcError] {
+    if b > MAX_U64 - a {
+        return Err(GcError.Overflow)
+    }
+    return Ok(a + b)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn checked_sub_u64(a: u64, b: u64) -> Result[u64, GcError] {
+    if b > a {
+        return Err(GcError.Overflow)
+    }
+    return Ok(a - b)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn checked_mul_u64(a: u64, b: u64) -> Result[u64, GcError] {
+    if a == 0 || b == 0 {
+        return Ok(0)
+    }
+    if a > MAX_U64 / b {
+        return Err(GcError.Overflow)
+    }
+    return Ok(a * b)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if b > MAX_U64 - a {
+        return MAX_U64
+    }
+    return a + b
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn checked_add_u32(a: u32, b: u32) -> Result[u32, GcError] {
+    if b > MAX_U32 - a {
+        return Err(GcError.Overflow)
+    }
+    return Ok(a + b)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn checked_u64_to_i64(n: u64) -> Result[i64, GcError] {
+    if n > (MAX_I64 as u64) {
+        return Err(GcError.Overflow)
+    }
+    return Ok(n as i64)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn checked_i64_to_u64(n: i64) -> Result[u64, GcError] {
+    if n < 0 {
+        return Err(GcError.Overflow)
+    }
+    return Ok(n as u64)
+}
+
+/// Computes the exact doubling growth capacity used by `std.collections.Vec`
+/// without calling internal stdlib helpers (G10).
+@pure
+@no_alloc
+@no_suspend
+pub fn planned_vec_growth(current_cap: i64, target_cap: i64) -> Result[u64, GcError] {
+    if target_cap < 0 || current_cap < 0 {
+        return Err(GcError.CapacityExceeded)
+    }
+    if target_cap <= current_cap {
+        return Ok(current_cap as u64)
+    }
+    let doubled = if current_cap <= MAX_I64 / 2 {
+        current_cap * 2
+    } else {
+        target_cap
+    }
+    let next = if target_cap < doubled { doubled } else { target_cap }
+    return Ok(next as u64)
+}

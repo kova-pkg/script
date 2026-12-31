@@ -1,15 +1,17 @@
 //! M1-B-owned GC, root-scope, memory-accounting, and string contract implementation.
 //!
-//! This file belongs strictly to M1-B's write_set. Frozen `m1_contract.kova`
-//! forwards public GC / memory / string helpers directly here so M1-B can
-//! integrate `TAG_HEAP_STR` and `kova-pkg/gc` without modifying frozen seams.
+//! Backed directly by `kova-pkg/gc` (`x.gc`) via `x/script/gc_engine.kova`.
 
 package x.script
 
 import atom
+import gc_engine
 import heap
 import m1_memory_types
 import value
+
+import std.collections.{Vec}
+import x.gc.{GcReason, InternId, RootScope}
 
 @no_suspend
 pub fn gc_root_scope_begin_impl(realm: Realm) -> i64 {
@@ -30,23 +32,17 @@ pub fn gc_root_scope_end_impl(mut realm: Realm, base: i64) -> void {
 
 @no_suspend
 pub fn gc_is_string_impl(val: ScriptValue) -> bool {
-    return val.tag == TAG_STRING
+    return val.tag == TAG_STRING || val.tag == TAG_HEAP_STR
 }
 
 @no_suspend
 pub fn gc_string_to_utf8_impl(realm: Realm, val: ScriptValue) -> String {
-    if val.tag == TAG_STRING {
-        return realm.atoms.resolve(val.atom_id())
-    }
-    return ""
+    return realm.str_val(val)
 }
 
 @no_suspend
 pub fn gc_string_is_empty_impl(realm: Realm, val: ScriptValue) -> bool {
-    if val.tag == TAG_STRING {
-        return val.atom_id() == ATOM_EMPTY || realm.atoms.resolve(val.atom_id()) == ""
-    }
-    return true
+    return realm.str_is_empty(val)
 }
 
 @no_suspend
@@ -54,10 +50,7 @@ pub fn gc_string_equal_impl(realm: Realm, a: ScriptValue, b: ScriptValue) -> boo
     if !gc_is_string_impl(a) || !gc_is_string_impl(b) {
         return false
     }
-    if a.tag == TAG_STRING && b.tag == TAG_STRING {
-        return a.atom_id() == b.atom_id()
-    }
-    return gc_string_to_utf8_impl(realm, a) == gc_string_to_utf8_impl(realm, b)
+    return realm.str_eq(a, b)
 }
 
 @no_suspend
@@ -80,10 +73,17 @@ pub fn gc_string_hash_impl(realm: Realm, val: ScriptValue) -> u32 {
 
 @no_suspend
 pub fn gc_lookup_property_atom_impl(realm: Realm, val: ScriptValue) -> Option[u32] {
+    // Missing property lookups MUST NOT intern strings into AtomTable or weak_atoms.
     if val.tag == TAG_STRING {
         return Some(val.atom_id())
     }
-    return if realm.atoms.strings.len() < 0 { Some(0) } else { None }
+    if val.tag == TAG_HEAP_STR {
+        let s = realm.str_val(val)
+        if let Some(existing) = realm.atoms.map.get_copy(s) {
+            return Some(existing as u32)
+        }
+    }
+    return None
 }
 
 @no_suspend
@@ -92,7 +92,13 @@ pub fn gc_retain_property_atom_impl(mut realm: Realm, val: ScriptValue) -> AtomR
         return AtomResult.Found(val.atom_id())
     }
     let s = gc_string_to_utf8_impl(realm, val)
-    return AtomResult.Retained(realm.atoms.intern(s))
+    if let Some(existing) = realm.atoms.map.get_copy(s) {
+        return AtomResult.Found(existing as u32)
+    }
+    return match realm.intern_weak_atom(s) {
+        Ok(iid) => AtomResult.Retained(iid.raw),
+        Err(err) => AtomResult.MemoryLimitExceeded(err),
+    }
 }
 
 pub fn gc_reserve_memory_impl(mut realm: Realm, bytes: i64) -> AllocationResult {
@@ -103,15 +109,15 @@ pub fn gc_reserve_memory_impl(mut realm: Realm, bytes: i64) -> AllocationResult 
 }
 
 pub fn gc_safepoint_impl(mut realm: Realm) -> GcResult {
-    if realm.counter(CNT_LIVE_OBJECTS) < 0 {
-        return GcResult.Collected(GcStats.empty())
+    if let Some(reason) = realm.gc_driver.should_collect() {
+        let mut empty = Vec[ScriptValue].new()
+        let stats = realm.collect_gc_via_x_gc(empty, empty, false, reason)
+        return GcResult.Collected(stats)
     }
     return GcResult.NotNeeded
 }
 
 pub fn gc_collect_garbage_impl(mut realm: Realm) -> GcStats {
-    if realm.counter(CNT_LIVE_OBJECTS) < 0 {
-        return GcStats.empty()
-    }
-    return GcStats.empty()
+    let mut empty = Vec[ScriptValue].new()
+    return realm.collect_gc_via_x_gc(empty, empty, false, GcReason.Explicit)
 }

@@ -1,0 +1,1184 @@
+//! Authoritative `x.gc` (`kova-pkg/gc`) integration bridge for `Realm`.
+//!
+//! All reachability, phase transitions (`Idle -> Marking -> Ephemerons ->
+//! WeakCleanup -> Sweeping -> Idle`), worklist draining, ephemeron fixpoint
+//! solving, weak interning cleanup, dynamic string reclamation, and adaptive
+//! budget triggering are delegated directly to `x.gc`.
+
+package x.script
+
+import atom
+import diagnostic
+import heap
+import m1_execution_types
+import m1_memory_types
+import shape
+import value
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import x.gc.{
+    AllocError, BudgetCategory, GcAction, GcConfig, GcDriver, GcError, GcPhase,
+    GcReason, GcRef, GcSlotId, GcSlotTable, GcStats as XGcStats, GcStringPool,
+    GcTableId, GcWeakInternPool, InternId, RootStack, StringId, TraceTicket,
+    WeakCleanupTicket, WeakParticipantId,
+}
+
+pub const DEFAULT_GC_HARD_LIMIT_BYTES: u64 = 67108864 // 64 MiB
+
+pub fn make_script_gc_config(hard_limit_bytes: u64) -> GcConfig {
+    let min_bytes: u64 = GC_MIN_ALLOC_INTERVAL_BYTES as u64
+    let effective_min = if min_bytes < hard_limit_bytes { min_bytes } else { hard_limit_bytes }
+    return GcConfig {
+        hard_limit_bytes: hard_limit_bytes,
+        min_gc_bytes: effective_min,
+        allocation_trigger: GC_OBJECT_ALLOC_TRIGGER as u64,
+        pressure_percent: GC_PRESSURE_PERCENT as u32,
+    }
+}
+
+@no_suspend
+fn collect_dead_slot(mut ctx: Vec[u32], sid: GcSlotId, marker: u8) -> void {
+    let _ = marker
+    ctx.push_reserved(sid.raw) catch {}
+}
+
+@no_suspend
+fn collect_root_val(mut ctx: Vec[ScriptValue], val: ScriptValue) -> void {
+    if val.tag == TAG_OBJECT || val.tag == TAG_HEAP_STR {
+        ctx.push_reserved(val) catch {}
+    }
+}
+
+struct StringCopyCtx {
+    out: String,
+}
+
+fn copy_bytes_to_string(bytes: []u8) -> String {
+    let n = bytes.len()
+    if n == 0 {
+        return ""
+    }
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+    let mut i = 0
+    while i < n {
+        unsafe { keel_buf_push_byte(buf, bytes[i] as i64) }
+        i += 1
+    }
+    return unsafe { keel_buf_as_str(buf) } + ""
+}
+
+fn check_bytes_ascii(bytes: []u8) -> bool {
+    let mut i = 0
+    while i < bytes.len() {
+        if bytes[i] >= 128 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn bytes_equal_str(bytes: []u8, text: String) -> bool {
+    let tlen = unsafe { keel_str_byte_len(text) }
+    if bytes.len() != tlen {
+        return false
+    }
+    let mut i = 0
+    while i < tlen {
+        if bytes[i] != (unsafe { keel_str_byte_at(text, i) } as u8) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn bytes_equal_slice(a: []u8, b: []u8) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let mut i = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn is_weak_key_marked_gc(d: GcDriver, t_obj: GcTableId, key: ScriptValue) -> bool {
+    if key.is_symbol() {
+        return true
+    }
+    if key.is_object() {
+        return d.is_marked(GcRef.new(t_obj, GcSlotId.new(key.obj_id())))
+    }
+    return false
+}
+
+fn make_gc_oom_error(msg: String) -> ScriptError {
+    return ScriptError.runtime(ScriptErrKind.MemoryQuotaExceeded, "RangeError", msg)
+}
+
+pub fn gc_init_pinned_atoms_impl(mut realm: Realm) -> void {
+    // Seed and permanently pin built-in well-known atoms 0..26 in the weak intern pool
+    // so dynamic property probes stay reclaimable while static keys never disappear.
+    let mut i: u32 = 0
+    let seed_len = realm.atoms.strings.len()
+    while (i as i64) < seed_len && i <= ATOM_RAW {
+        let s = realm.atoms.resolve(i)
+        let bytes = Bytes.from_str(s) catch { Bytes.new() }
+        match realm.weak_atoms.intern(mut realm.gc_driver, move bytes) {
+            Ok(iid) => {
+                let _ = realm.weak_atoms.pin(mut realm.gc_driver, iid)
+            },
+            Err(_) => {},
+        }
+        i += 1
+    }
+}
+
+impl Realm {
+    pub fn gc_stats_snapshot(self) -> XGcStats {
+        return self.gc_driver.stats()
+    }
+
+    pub fn gc_live_object_slots(self) -> u32 {
+        return self.gc_obj_slots.live_count(self.gc_driver)
+    }
+
+    pub fn gc_live_string_slots(self) -> u32 {
+        return self.heap_strings.live_count(self.gc_driver)
+    }
+
+    pub fn gc_live_weak_atom_slots(self) -> u32 {
+        return self.weak_atoms.live_count(self.gc_driver)
+    }
+
+    pub fn gc_live_upvalue_slots(self) -> u32 {
+        return self.gc_upv_slots.live_count(self.gc_driver)
+    }
+
+    @no_suspend
+    pub fn str_val(self, val: ScriptValue) -> String {
+        if val.tag == TAG_STRING {
+            return self.atoms.resolve(val.atom_id())
+        }
+        if val.tag == TAG_HEAP_STR {
+            return self.heap_strings.view_bytes(StringId.new(val.heap_str_id()), copy_bytes_to_string) ?? ""
+        }
+        return ""
+    }
+
+    @no_suspend
+    pub fn str_is_ascii(self, val: ScriptValue) -> bool {
+        if val.tag == TAG_STRING {
+            return self.atoms.is_ascii(val.atom_id())
+        }
+        if val.tag == TAG_HEAP_STR {
+            return self.heap_strings.view_bytes(StringId.new(val.heap_str_id()), check_bytes_ascii) ?? true
+        }
+        return true
+    }
+
+    @no_suspend
+    pub fn str_is_empty(self, val: ScriptValue) -> bool {
+        if val.tag == TAG_STRING {
+            return val.atom_id() == ATOM_EMPTY || self.atoms.resolve(val.atom_id()) == ""
+        }
+        if val.tag == TAG_HEAP_STR {
+            return (self.heap_strings.byte_len(StringId.new(val.heap_str_id())) ?? 0) == 0
+        }
+        return true
+    }
+
+    @no_suspend
+    pub fn str_eq(self, a: ScriptValue, b: ScriptValue) -> bool {
+        if a.tag == TAG_STRING && b.tag == TAG_STRING {
+            return a.atom_id() == b.atom_id()
+        }
+        if a.tag == TAG_HEAP_STR && b.tag == TAG_HEAP_STR {
+            if a.heap_str_id() == b.heap_str_id() {
+                return true
+            }
+            let sa = self.str_val(a)
+            return self.heap_strings.view_bytes(StringId.new(b.heap_str_id()), |bb| bytes_equal_str(bb, sa)) ?? false
+        }
+        if a.tag == TAG_HEAP_STR && b.tag == TAG_STRING {
+            let sb = self.atoms.resolve(b.atom_id())
+            return self.heap_strings.view_bytes(StringId.new(a.heap_str_id()), |ba| bytes_equal_str(ba, sb)) ?? false
+        }
+        if a.tag == TAG_STRING && b.tag == TAG_HEAP_STR {
+            let sa = self.atoms.resolve(a.atom_id())
+            return self.heap_strings.view_bytes(StringId.new(b.heap_str_id()), |bb| bytes_equal_str(bb, sa)) ?? false
+        }
+        return false
+    }
+
+    @no_suspend
+    pub fn val_strict_eq(self, a: ScriptValue, b: ScriptValue) -> bool {
+        if a.is_string() && b.is_string() {
+            return self.str_eq(a, b)
+        }
+        return a.strict_eq(b)
+    }
+
+    @no_suspend
+    pub fn val_same_value(self, a: ScriptValue, b: ScriptValue) -> bool {
+        if a.is_string() && b.is_string() {
+            return self.str_eq(a, b)
+        }
+        return a.same_value(b)
+    }
+
+    @no_suspend
+    pub fn val_same_value_zero(self, a: ScriptValue, b: ScriptValue) -> bool {
+        if a.is_string() && b.is_string() {
+            return self.str_eq(a, b)
+        }
+        return a.same_value_zero(b)
+    }
+
+    pub fn alloc_heap_str(mut self, text: String) -> Result[ScriptValue, ScriptError] {
+        let tlen = unsafe { keel_str_byte_len(text) }
+        if tlen == 0 {
+            return Ok(ScriptValue.from_atom(ATOM_EMPTY))
+        }
+        // Trigger adaptive collection at safepoint before allocating if budget/count requests it.
+        if let Some(reason) = self.gc_driver.should_collect() {
+            let mut empty = Vec[ScriptValue].new()
+            let _ = self.collect_gc_via_x_gc(empty, empty, false, reason)
+        }
+        let bytes = Bytes.from_str(text) catch {
+            return Err(make_gc_oom_error("failed to allocate heap string bytes"))
+        }
+        match self.heap_strings.alloc_with_retry(mut self.gc_driver, move bytes, false) {
+            Ok(sid) => return Ok(ScriptValue.from_heap_str(sid.raw)),
+            Err(err) => {
+                if err.kind == GcError.NeedsEmergencyGc {
+                    let AllocError { kind: _, value: back } = move err
+                    let mut empty = Vec[ScriptValue].new()
+                    let _ = self.collect_gc_via_x_gc(empty, empty, false, GcReason.Emergency)
+                    let _ = self.gc_driver.begin_emergency_retry()
+                    let retry_res = self.heap_strings.alloc_with_retry(mut self.gc_driver, move back, true)
+                    self.gc_driver.end_emergency_retry()
+                    match retry_res {
+                        Ok(sid) => return Ok(ScriptValue.from_heap_str(sid.raw)),
+                        Err(_) => return Err(make_gc_oom_error("realm heap string budget exceeded")),
+                    }
+                }
+                return Err(make_gc_oom_error("realm heap string budget exceeded"))
+            },
+        }
+    }
+
+    pub fn intern_weak_atom(mut self, text: String) -> Result[InternId, ScriptError] {
+        let bytes = Bytes.from_str(text) catch {
+            return Err(make_gc_oom_error("failed to allocate weak atom bytes"))
+        }
+        match self.weak_atoms.intern_with_retry(mut self.gc_driver, move bytes, false) {
+            Ok(iid) => return Ok(iid),
+            Err(err) => {
+                if err.kind == GcError.NeedsEmergencyGc {
+                    let AllocError { kind: _, value: back } = move err
+                    let mut empty = Vec[ScriptValue].new()
+                    let _ = self.collect_gc_via_x_gc(empty, empty, false, GcReason.Emergency)
+                    let _ = self.gc_driver.begin_emergency_retry()
+                    let retry_res = self.weak_atoms.intern_with_retry(mut self.gc_driver, move back, true)
+                    self.gc_driver.end_emergency_retry()
+                    match retry_res {
+                        Ok(iid) => return Ok(iid),
+                        Err(_) => return Err(make_gc_oom_error("realm weak atom budget exceeded")),
+                    }
+                }
+                return Err(make_gc_oom_error("realm weak atom budget exceeded"))
+            },
+        }
+    }
+
+    pub fn lookup_weak_atom(self, text: String) -> Option[InternId] {
+        let bytes = Bytes.from_str(text) catch { return None }
+        return self.weak_atoms.lookup(bytes.as_slice())
+    }
+
+    pub fn gc_alloc_obj_slot(mut self) -> Result[u32, ScriptError] {
+        if let Some(reason) = self.gc_driver.should_collect() {
+            let mut empty = Vec[ScriptValue].new()
+            let _ = self.collect_gc_via_x_gc(empty, empty, false, reason)
+        }
+        match self.gc_obj_slots.alloc_with_retry(mut self.gc_driver, 1, false) {
+            Ok(sid) => return Ok(sid.raw),
+            Err(err) => {
+                if err.kind == GcError.NeedsEmergencyGc {
+                    let mut empty = Vec[ScriptValue].new()
+                    let _ = self.collect_gc_via_x_gc(empty, empty, false, GcReason.Emergency)
+                    let _ = self.gc_driver.begin_emergency_retry()
+                    let retry_res = self.gc_obj_slots.alloc_with_retry(mut self.gc_driver, 1, true)
+                    self.gc_driver.end_emergency_retry()
+                    match retry_res {
+                        Ok(sid) => return Ok(sid.raw),
+                        Err(_) => return Err(make_gc_oom_error("realm object heap budget exceeded")),
+                    }
+                }
+                return Err(make_gc_oom_error("realm object heap budget exceeded"))
+            },
+        }
+    }
+
+    pub fn gc_alloc_upv_slot(mut self) -> Result[u32, ScriptError] {
+        match self.gc_upv_slots.alloc_with_retry(mut self.gc_driver, 1, false) {
+            Ok(sid) => return Ok(sid.raw),
+            Err(err) => {
+                if err.kind == GcError.NeedsEmergencyGc {
+                    let mut empty = Vec[ScriptValue].new()
+                    let _ = self.collect_gc_via_x_gc(empty, empty, false, GcReason.Emergency)
+                    let _ = self.gc_driver.begin_emergency_retry()
+                    let retry_res = self.gc_upv_slots.alloc_with_retry(mut self.gc_driver, 1, true)
+                    self.gc_driver.end_emergency_retry()
+                    match retry_res {
+                        Ok(sid) => return Ok(sid.raw),
+                        Err(_) => return Err(make_gc_oom_error("realm upvalue heap budget exceeded")),
+                    }
+                }
+                return Err(make_gc_oom_error("realm upvalue heap budget exceeded"))
+            },
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Free-list allocators for all 12 reclaimable exotic side tables + upvalues
+    // ------------------------------------------------------------------------
+
+    pub fn alloc_closure_slot(mut self, move cell: ClosureCell) -> u32 {
+        if let Some(reused) = self.free_closures.pop() {
+            let _ = self.closures.set(reused as i64, move cell)
+            return reused
+        }
+        let id = self.closures.len() as u32
+        self.closures.push(move cell)
+        return id
+    }
+
+    pub fn alloc_native_fn_slot(mut self, cell: NativeFnCell) -> u32 {
+        if let Some(reused) = self.free_native_fns.pop() {
+            let _ = self.native_fns.set(reused as i64, cell)
+            return reused
+        }
+        let id = self.native_fns.len() as u32
+        self.native_fns.push(cell)
+        return id
+    }
+
+    pub fn alloc_upvalue_slot(mut self, cell: UpvalueCell) -> Result[u32, ScriptError] {
+        let uid = self.gc_alloc_upv_slot()?
+        let idx = uid as i64
+        while self.upvalues.len() <= idx {
+            self.upvalues.push(UpvalueCell { is_open: false, abs_reg: -1, closed: ScriptValue.undefined() })
+        }
+        let _ = self.upvalues.set(idx, cell)
+        return Ok(uid)
+    }
+
+    pub fn alloc_promise_slot(mut self, move cell: PromiseCell) -> u32 {
+        if let Some(reused) = self.free_promises.pop() {
+            let _ = self.promises.set(reused as i64, move cell)
+            return reused
+        }
+        let id = self.promises.len() as u32
+        self.promises.push(move cell)
+        return id
+    }
+
+    pub fn alloc_suspended_slot(mut self, move cell: SuspendedCell) -> u32 {
+        if let Some(reused) = self.free_suspended.pop() {
+            let _ = self.suspended.set(reused as i64, move cell)
+            return reused
+        }
+        let id = self.suspended.len() as u32
+        self.suspended.push(move cell)
+        return id
+    }
+
+    pub fn alloc_map_slot(mut self, move cell: OrderedMapCell) -> u32 {
+        if let Some(reused) = self.free_maps.pop() {
+            let _ = self.maps.set(reused as i64, move cell)
+            return reused
+        }
+        let id = self.maps.len() as u32
+        self.maps.push(move cell)
+        return id
+    }
+
+    pub fn alloc_buffer_slot(mut self, move cell: ArrayBufferCell) -> u32 {
+        if let Some(reused) = self.free_buffers.pop() {
+            let _ = self.buffers.set(reused as i64, move cell)
+            return reused
+        }
+        let id = self.buffers.len() as u32
+        self.buffers.push(move cell)
+        return id
+    }
+
+    pub fn alloc_view_slot(mut self, cell: TypedViewCell) -> u32 {
+        if let Some(reused) = self.free_views.pop() {
+            let _ = self.views.set(reused as i64, cell)
+            return reused
+        }
+        let id = self.views.len() as u32
+        self.views.push(cell)
+        return id
+    }
+
+    pub fn alloc_iterator_slot(mut self, move cell: IteratorCell) -> u32 {
+        if let Some(reused) = self.free_iterators.pop() {
+            let _ = self.iterators.set(reused as i64, move cell)
+            return reused
+        }
+        let id = self.iterators.len() as u32
+        self.iterators.push(move cell)
+        return id
+    }
+
+    pub fn alloc_error_slot(mut self, move cell: ErrorCell) -> u32 {
+        if let Some(reused) = self.free_errors.pop() {
+            let _ = self.errors.set(reused as i64, move cell)
+            return reused
+        }
+        let id = self.errors.len() as u32
+        self.errors.push(move cell)
+        return id
+    }
+
+    pub fn alloc_regexp_slot(mut self, move cell: RegExpCell) -> u32 {
+        if let Some(reused) = self.free_regexps.pop() {
+            let _ = self.regexps.set(reused as i64, move cell)
+            return reused
+        }
+        let id = self.regexps.len() as u32
+        self.regexps.push(move cell)
+        return id
+    }
+
+    pub fn alloc_proxy_slot(mut self, cell: ProxyCell) -> u32 {
+        if let Some(reused) = self.free_proxies.pop() {
+            let _ = self.proxies.set(reused as i64, cell)
+            return reused
+        }
+        let id = self.proxies.len() as u32
+        self.proxies.push(cell)
+        return id
+    }
+
+    pub fn alloc_raw_json_slot(mut self, raw: String) -> u32 {
+        if let Some(reused) = self.free_raw_jsons.pop() {
+            let _ = self.raw_jsons.set(reused as i64, "" + raw)
+            return reused
+        }
+        let id = self.raw_jsons.len() as u32
+        self.raw_jsons.push("" + raw)
+        return id
+    }
+
+    pub fn release_exotic_side_slot(mut self, kind: u16, eidx: i64) -> i64 {
+        if eidx < 0 {
+            return 0
+        }
+        let slot = eidx as u32
+        if kind == EXOTIC_CLOSURE && eidx < self.closures.len() {
+            self.closures.as_mut_slice()[eidx].upvals.clear()
+            self.closures.as_mut_slice()[eidx].bound_args.clear()
+            self.closures.as_mut_slice()[eidx].has_bound_this = false
+            self.closures.as_mut_slice()[eidx].bound_this = ScriptValue.undefined()
+            self.closures.as_mut_slice()[eidx].home_obj = -1
+            self.closures.as_mut_slice()[eidx].super_ctor = -1
+            self.free_closures.push(slot)
+            return 1
+        }
+        if kind == EXOTIC_NATIVE_FN && eidx < self.native_fns.len() {
+            self.native_fns.as_mut_slice()[eidx].has_bound_recv = false
+            self.native_fns.as_mut_slice()[eidx].bound_recv = ScriptValue.undefined()
+            self.native_fns.as_mut_slice()[eidx].aux_val = ScriptValue.undefined()
+            self.free_native_fns.push(slot)
+            return 1
+        }
+        if kind == EXOTIC_SUSPENDED && eidx < self.suspended.len() {
+            self.suspended.as_mut_slice()[eidx].regs.clear()
+            self.suspended.as_mut_slice()[eidx].upvals.clear()
+            self.suspended.as_mut_slice()[eidx].try_stack.clear()
+            self.suspended.as_mut_slice()[eidx].dispose_stack.clear()
+            self.suspended.as_mut_slice()[eidx].dispose_work = None
+            self.suspended.as_mut_slice()[eidx].this_val = ScriptValue.undefined()
+            self.suspended.as_mut_slice()[eidx].async_promise_obj = -1
+            self.free_suspended.push(slot)
+            return 1
+        }
+        if kind == EXOTIC_PROMISE && eidx < self.promises.len() {
+            self.promises.as_mut_slice()[eidx].reactions.clear()
+            self.promises.as_mut_slice()[eidx].result = ScriptValue.undefined()
+            self.free_promises.push(slot)
+            return 1
+        }
+        if kind == EXOTIC_MAP && eidx < self.maps.len() {
+            self.maps.as_mut_slice()[eidx].entries.clear()
+            self.maps.as_mut_slice()[eidx].live_len = 0
+            self.maps.as_mut_slice()[eidx].active_iters = 0
+            self.free_maps.push(slot)
+            return 1
+        }
+        if kind == EXOTIC_ARRAY_BUFFER && eidx < self.buffers.len() {
+            self.buffers.as_mut_slice()[eidx].bytes.clear()
+            self.buffers.as_mut_slice()[eidx].detached = true
+            self.free_buffers.push(slot)
+            return 1
+        }
+        if kind == EXOTIC_TYPED_ARRAY && eidx < self.views.len() {
+            self.views.as_mut_slice()[eidx].buffer_obj = 0
+            self.views.as_mut_slice()[eidx].elem_len = 0
+            self.free_views.push(slot)
+            return 1
+        }
+        if kind == EXOTIC_ITERATOR && eidx < self.iterators.len() {
+            self.finish_collection_iter(eidx)
+            self.iterators.as_mut_slice()[eidx].target = ScriptValue.undefined()
+            self.iterators.as_mut_slice()[eidx].fn_val = ScriptValue.undefined()
+            self.iterators.as_mut_slice()[eidx].inner_iter = ScriptValue.undefined()
+            self.iterators.as_mut_slice()[eidx].sources.clear()
+            self.free_iterators.push(slot)
+            return 1
+        }
+        if kind == EXOTIC_ERROR && eidx < self.errors.len() {
+            self.errors.as_mut_slice()[eidx].error_name = ""
+            self.errors.as_mut_slice()[eidx].message = ""
+            self.errors.as_mut_slice()[eidx].has_cause = false
+            self.errors.as_mut_slice()[eidx].cause = ScriptValue.undefined()
+            self.errors.as_mut_slice()[eidx].is_suppressed = false
+            self.errors.as_mut_slice()[eidx].primary_err = ScriptValue.undefined()
+            self.errors.as_mut_slice()[eidx].suppressed_err = ScriptValue.undefined()
+            self.free_errors.push(slot)
+            return 1
+        }
+        if kind == EXOTIC_REGEXP && eidx < self.regexps.len() {
+            self.regexps.as_mut_slice()[eidx].pattern = ""
+            self.regexps.as_mut_slice()[eidx].flags = ""
+            self.free_regexps.push(slot)
+            return 1
+        }
+        if kind == EXOTIC_PROXY && eidx < self.proxies.len() {
+            self.proxies.as_mut_slice()[eidx].target = ScriptValue.undefined()
+            self.proxies.as_mut_slice()[eidx].handler = ScriptValue.undefined()
+            self.proxies.as_mut_slice()[eidx].revoked = true
+            self.free_proxies.push(slot)
+            return 1
+        }
+        if kind == EXOTIC_RAW_JSON && eidx < self.raw_jsons.len() {
+            let _ = self.raw_jsons.set(eidx, "")
+            self.free_raw_jsons.push(slot)
+            return 1
+        }
+        return 0
+    }
+
+    // ------------------------------------------------------------------------
+    // Pull-driven GC collection orchestrated by `x.gc`'s `GcDriver`
+    // ------------------------------------------------------------------------
+
+    fn gc_mark_val(mut self, val: ScriptValue) -> void {
+        if val.tag == TAG_OBJECT {
+            let oid = val.obj_id()
+            if (oid as i64) < self.objects.len() && self.objects.as_slice()[oid as i64].alive != 0 {
+                let _ = self.gc_driver.mark(GcRef.new(self.gc_tbl_objects, GcSlotId.new(oid)))
+            }
+        } else if val.tag == TAG_HEAP_STR {
+            let _ = self.gc_driver.mark(GcRef.new(self.heap_strings.table_id(), GcSlotId.new(val.heap_str_id())))
+        }
+    }
+
+    fn gc_mark_upv(mut self, uid: u32) -> void {
+        if (uid as i64) < self.upvalues.len() {
+            let _ = self.gc_driver.mark(GcRef.new(self.gc_tbl_upvalues, GcSlotId.new(uid)))
+        }
+    }
+
+    fn gc_mark_completion(mut self, comp: FrameCompletion) -> void {
+        match comp {
+            FrameCompletion.Return(v) => self.gc_mark_val(v),
+            FrameCompletion.Throw(e) => self.gc_mark_val(e.thrown),
+            FrameCompletion.Jump(_) => {},
+        }
+    }
+
+    fn gc_reserve_ephemerons_for_weak_maps(mut self) -> void {
+        let mut needed: u32 = 0
+        let obj_len = self.objects.len()
+        let mut i = 0
+        while i < obj_len {
+            if self.objects.as_slice()[i].alive != 0 && self.objects.as_slice()[i].exotic_kind == EXOTIC_MAP {
+                let eidx = self.objects.as_slice()[i].exotic_idx as i64
+                if eidx >= 0 && eidx < self.maps.len() && self.maps.as_slice()[eidx].is_weak {
+                    needed += self.maps.as_slice()[eidx].entries.len() as u32
+                }
+            }
+            i += 1
+        }
+        let cur_cap = self.gc_driver.ephemeron_capacity()
+        if needed > cur_cap {
+            let _ = self.gc_driver.reserve_ephemerons(needed - cur_cap)
+        }
+    }
+
+    fn gc_trace_object(mut self, oid: u32) -> void {
+        let idx = oid as i64
+        if idx < 0 || idx >= self.objects.len() || self.objects.as_slice()[idx].alive == 0 {
+            return
+        }
+        let shape_id = self.objects.as_slice()[idx].shape_id
+        let proto = self.shapes.get_proto(shape_id)
+        if proto >= 0 {
+            self.gc_mark_val(ScriptValue.from_object(proto as u32))
+        }
+        let slen = self.objects.as_slice()[idx].slots.len()
+        let mut i = 0
+        while i < slen {
+            let sv = self.objects.as_slice()[idx].slots.iter_get(i)
+            self.gc_mark_val(sv)
+            i += 1
+        }
+        let alen = self.objects.as_slice()[idx].accessors.len()
+        i = 0
+        while i < alen {
+            let acc = self.objects.as_slice()[idx].accessors.iter_get(i)
+            self.gc_mark_val(acc.getter)
+            self.gc_mark_val(acc.setter)
+            i += 1
+        }
+        let elen = self.objects.as_slice()[idx].elements.len()
+        i = 0
+        while i < elen {
+            let ev = self.objects.as_slice()[idx].elements.iter_get(i)
+            self.gc_mark_val(ev)
+            i += 1
+        }
+        let plen = self.objects.as_slice()[idx].private_vals.len()
+        i = 0
+        while i < plen {
+            let pv = self.objects.as_slice()[idx].private_vals.iter_get(i)
+            self.gc_mark_val(pv)
+            i += 1
+        }
+        let kind = self.objects.as_slice()[idx].exotic_kind
+        let eidx = self.objects.as_slice()[idx].exotic_idx as i64
+        if kind == EXOTIC_CLOSURE && eidx < self.closures.len() {
+            let has_bt = self.closures.as_slice()[eidx].has_bound_this
+            let bt = self.closures.as_slice()[eidx].bound_this
+            let home = self.closures.as_slice()[eidx].home_obj
+            let sup = self.closures.as_slice()[eidx].super_ctor
+            if has_bt { self.gc_mark_val(bt) }
+            if home >= 0 { self.gc_mark_val(ScriptValue.from_object(home as u32)) }
+            if sup >= 0 { self.gc_mark_val(ScriptValue.from_object(sup as u32)) }
+            let ulen = self.closures.as_slice()[eidx].upvals.len()
+            let mut ui = 0
+            while ui < ulen {
+                let uid = self.closures.as_slice()[eidx].upvals.iter_get(ui)
+                self.gc_mark_upv(uid)
+                ui += 1
+            }
+            let blen = self.closures.as_slice()[eidx].bound_args.len()
+            ui = 0
+            while ui < blen {
+                let bv = self.closures.as_slice()[eidx].bound_args.iter_get(ui)
+                self.gc_mark_val(bv)
+                ui += 1
+            }
+        } else if kind == EXOTIC_NATIVE_FN && eidx < self.native_fns.len() {
+            let nf = self.native_fns.iter_get(eidx)
+            if nf.has_bound_recv { self.gc_mark_val(nf.bound_recv) }
+            self.gc_mark_val(nf.aux_val)
+        } else if kind == EXOTIC_PROMISE && eidx < self.promises.len() {
+            let pr = self.promises.as_slice()[eidx].result
+            self.gc_mark_val(pr)
+            let rlen = self.promises.as_slice()[eidx].reactions.len()
+            let mut ri = 0
+            while ri < rlen {
+                let rx = self.promises.as_slice()[eidx].reactions.iter_get(ri)
+                self.gc_mark_val(rx.on_fulfilled)
+                self.gc_mark_val(rx.on_rejected)
+                if rx.child_promise >= 0 {
+                    self.gc_mark_val(ScriptValue.from_object(rx.child_promise as u32))
+                }
+                if rx.resume_susp_obj >= 0 {
+                    self.gc_mark_val(ScriptValue.from_object(rx.resume_susp_obj as u32))
+                }
+                ri += 1
+            }
+        } else if kind == EXOTIC_SUSPENDED && eidx < self.suspended.len() {
+            let sp_this = self.suspended.as_slice()[eidx].this_val
+            self.gc_mark_val(sp_this)
+            let sp_prom = self.suspended.as_slice()[eidx].async_promise_obj
+            if sp_prom >= 0 {
+                self.gc_mark_val(ScriptValue.from_object(sp_prom as u32))
+            }
+            let rlen = self.suspended.as_slice()[eidx].regs.len()
+            let mut ri = 0
+            while ri < rlen {
+                let rv = self.suspended.as_slice()[eidx].regs.iter_get(ri)
+                self.gc_mark_val(rv)
+                ri += 1
+            }
+            let ulen = self.suspended.as_slice()[eidx].upvals.len()
+            ri = 0
+            while ri < ulen {
+                let uid = self.suspended.as_slice()[eidx].upvals.iter_get(ri)
+                self.gc_mark_upv(uid)
+                ri += 1
+            }
+            if let Some(disposal) = self.suspended.as_slice()[eidx].dispose_work {
+                if let Some(err) = disposal.error { self.gc_mark_val(err.thrown) }
+                match disposal.after {
+                    DisposeAfter.Complete(completion) => { self.gc_mark_completion(completion) },
+                    DisposeAfter.CloseIterator(completion) => { self.gc_mark_completion(completion) },
+                    _ => {},
+                }
+            }
+            let tlen = self.suspended.as_slice()[eidx].try_stack.len()
+            let mut ti = 0
+            while ti < tlen {
+                if let Some(comp) = self.suspended.as_slice()[eidx].try_stack.as_slice()[ti].pending {
+                    self.gc_mark_completion(comp)
+                }
+                ti += 1
+            }
+            let dlen = self.suspended.as_slice()[eidx].dispose_stack.len()
+            let mut di = 0
+            while di < dlen {
+                let dr = self.suspended.as_slice()[eidx].dispose_stack.as_slice()[di].resource
+                let dm = self.suspended.as_slice()[eidx].dispose_stack.as_slice()[di].method
+                self.gc_mark_val(dr)
+                self.gc_mark_val(dm)
+                di += 1
+            }
+        } else if kind == EXOTIC_MAP && eidx < self.maps.len() {
+            let is_weak = self.maps.as_slice()[eidx].is_weak
+            let mlen = self.maps.as_slice()[eidx].entries.len()
+            let mut mi = 0
+            while mi < mlen {
+                let pair = self.maps.as_slice()[eidx].entries.iter_get(mi)
+                if pair.alive {
+                    if !is_weak {
+                        self.gc_mark_val(pair.key)
+                        self.gc_mark_val(pair.val)
+                    } else if pair.key.is_symbol() {
+                        self.gc_mark_val(pair.val)
+                    } else if pair.key.is_object() {
+                        let kref = GcRef.new(self.gc_tbl_objects, GcSlotId.new(pair.key.obj_id()))
+                        if pair.val.tag == TAG_OBJECT {
+                            let vref = GcRef.new(self.gc_tbl_objects, GcSlotId.new(pair.val.obj_id()))
+                            let _ = self.gc_driver.defer_ephemeron(kref, vref)
+                        } else if pair.val.tag == TAG_HEAP_STR {
+                            let vref = GcRef.new(self.heap_strings.table_id(), GcSlotId.new(pair.val.heap_str_id()))
+                            let _ = self.gc_driver.defer_ephemeron(kref, vref)
+                        }
+                    }
+                }
+                mi += 1
+            }
+        } else if kind == EXOTIC_TYPED_ARRAY && eidx < self.views.len() {
+            self.gc_mark_val(ScriptValue.from_object(self.views.iter_get(eidx).buffer_obj))
+        } else if kind == EXOTIC_ITERATOR && eidx < self.iterators.len() {
+            let t = self.iterators.as_slice()[eidx].target
+            let fv = self.iterators.as_slice()[eidx].fn_val
+            let ii = self.iterators.as_slice()[eidx].inner_iter
+            self.gc_mark_val(t)
+            self.gc_mark_val(fv)
+            self.gc_mark_val(ii)
+            let sl = self.iterators.as_slice()[eidx].sources.len()
+            let mut si = 0
+            while si < sl {
+                let sv = self.iterators.as_slice()[eidx].sources.iter_get(si)
+                self.gc_mark_val(sv)
+                si += 1
+            }
+        } else if kind == EXOTIC_ERROR && eidx < self.errors.len() {
+            let has_c = self.errors.as_slice()[eidx].has_cause
+            let cv = self.errors.as_slice()[eidx].cause
+            let is_s = self.errors.as_slice()[eidx].is_suppressed
+            let pe = self.errors.as_slice()[eidx].primary_err
+            let se = self.errors.as_slice()[eidx].suppressed_err
+            if has_c { self.gc_mark_val(cv) }
+            if is_s {
+                self.gc_mark_val(pe)
+                self.gc_mark_val(se)
+            }
+        } else if kind == EXOTIC_PROXY && eidx < self.proxies.len() {
+            let px = self.proxies.iter_get(eidx)
+            self.gc_mark_val(px.target)
+            self.gc_mark_val(px.handler)
+        }
+    }
+
+    fn gc_mark_all_roots(mut self, extra_roots: Vec[ScriptValue], reg_stack: Vec[ScriptValue], has_regs: bool) -> void {
+        let mut p = CNT_PROTO_OBJECT
+        while p < CNT_ROOT_OBJ_END {
+            let pid = self.counter(p)
+            if pid >= 0 {
+                self.gc_mark_val(ScriptValue.from_object(pid as u32))
+            }
+            p += 1
+        }
+        let gvals = self.globals.values()
+        let mut i = 0
+        while i < gvals.len() {
+            self.gc_mark_val(gvals.iter_get(i))
+            i += 1
+        }
+        let lvals = self.lexical_globals.values()
+        i = 0
+        while i < lvals.len() {
+            self.gc_mark_val(lvals.iter_get(i))
+            i += 1
+        }
+        i = 0
+        let mod_len = self.modules.len()
+        while i < mod_len {
+            let exp_obj = self.modules.as_slice()[i].exports_obj
+            let eval_prom = self.modules.as_slice()[i].evaluation_promise
+            let fail = self.modules.as_slice()[i].failure
+            let values = self.modules.as_slice()[i].bindings.values()
+            self.gc_mark_val(ScriptValue.from_object(exp_obj))
+            if eval_prom >= 0 {
+                self.gc_mark_val(ScriptValue.from_object(eval_prom as u32))
+            }
+            if let Some(err) = fail {
+                self.gc_mark_val(err.thrown)
+            }
+            let mut j = 0
+            while j < values.len() {
+                self.gc_mark_val(values.iter_get(j))
+                j += 1
+            }
+            i += 1
+        }
+        i = self.counter(CNT_MICROTASK_HEAD)
+        let mt_len = self.microtasks.len()
+        while i < mt_len {
+            let job = self.microtasks.iter_get(i)
+            self.gc_mark_val(job.handler)
+            self.gc_mark_val(job.arg)
+            if job.child_promise >= 0 {
+                self.gc_mark_val(ScriptValue.from_object(job.child_promise as u32))
+            }
+            if job.resume_susp_obj >= 0 {
+                self.gc_mark_val(ScriptValue.from_object(job.resume_susp_obj as u32))
+            }
+            i += 1
+        }
+        i = 0
+        let af_len = self.active_frames.len()
+        while i < af_len {
+            let af_base = self.active_frames.as_slice()[i].base
+            let af_count = self.active_frames.as_slice()[i].count
+            let af_this = self.active_frames.as_slice()[i].this_val
+            let af_susp = self.active_frames.as_slice()[i].susp_obj
+            self.gc_mark_val(af_this)
+            if af_susp >= 0 {
+                self.gc_mark_val(ScriptValue.from_object(af_susp as u32))
+            }
+            let mut ri = 0
+            while has_regs && ri < af_count {
+                if af_base + ri < reg_stack.len() {
+                    self.gc_mark_val(reg_stack.iter_get(af_base + ri))
+                }
+                ri += 1
+            }
+            let uv_len = self.active_frames.as_slice()[i].upvals.len()
+            let mut ui = 0
+            while ui < uv_len {
+                self.gc_mark_upv(self.active_frames.as_slice()[i].upvals.iter_get(ui))
+                ui += 1
+            }
+            let ts_len = self.active_frames.as_slice()[i].try_stack.len()
+            let mut ti = 0
+            while ti < ts_len {
+                if let Some(comp) = self.active_frames.as_slice()[i].try_stack.as_slice()[ti].pending {
+                    self.gc_mark_completion(comp)
+                }
+                ti += 1
+            }
+            let ds_len = self.active_frames.as_slice()[i].dispose_stack.len()
+            let mut di = 0
+            while di < ds_len {
+                let d_res = self.active_frames.as_slice()[i].dispose_stack.as_slice()[di].resource
+                let d_meth = self.active_frames.as_slice()[i].dispose_stack.as_slice()[di].method
+                self.gc_mark_val(d_res)
+                self.gc_mark_val(d_meth)
+                di += 1
+            }
+            i += 1
+        }
+        i = 0
+        let pr_len = self.pinned_roots.len()
+        while i < pr_len {
+            let prv = self.pinned_roots.iter_get(i)
+            self.gc_mark_val(prv)
+            i += 1
+        }
+        let gr_len = self.gc_roots.len() as i64
+        if gr_len > 0 {
+            let mut gr_buf = Vec[ScriptValue].new()
+            gr_buf.try_reserve_total(gr_len) catch {}
+            self.gc_roots.for_each_ctx(mut gr_buf, collect_root_val)
+            i = 0
+            while i < gr_buf.len() {
+                self.gc_mark_val(gr_buf.iter_get(i))
+                i += 1
+            }
+        }
+        i = 0
+        let nr_len = self.exec_state.native_roots.len()
+        while i < nr_len {
+            let nrv = self.exec_state.native_roots.iter_get(i)
+            self.gc_mark_val(nrv)
+            i += 1
+        }
+        i = 0
+        let es_rlen = self.exec_state.reg_stack.len()
+        while i < es_rlen {
+            let esrv = self.exec_state.reg_stack.iter_get(i)
+            self.gc_mark_val(esrv)
+            i += 1
+        }
+        i = 0
+        let es_flen = self.exec_state.frames.len()
+        while i < es_flen {
+            let ef = self.exec_state.frames.iter_get(i)
+            self.gc_mark_val(ef.continuation.receiver)
+            self.gc_mark_val(ef.pending.value)
+            if ef.susp_obj >= 0 {
+                self.gc_mark_val(ScriptValue.from_object(ef.susp_obj as u32))
+            }
+            i += 1
+        }
+        i = 0
+        let es_hlen = self.exec_state.handlers.len()
+        while i < es_hlen {
+            let hf = self.exec_state.handlers.iter_get(i)
+            if hf.has_saved_completion {
+                self.gc_mark_val(hf.saved_completion.value)
+            }
+            i += 1
+        }
+        i = 0
+        let es_dlen = self.exec_state.disposals.len()
+        while i < es_dlen {
+            let de = self.exec_state.disposals.iter_get(i)
+            self.gc_mark_val(de.resource)
+            self.gc_mark_val(de.method)
+            i += 1
+        }
+        i = 0
+        let es_ulen = self.exec_state.open_upvals.len()
+        while i < es_ulen {
+            let uid = self.exec_state.open_upvals.iter_get(i)
+            self.gc_mark_upv(uid)
+            if (uid as i64) < self.upvalues.len() {
+                let uv = self.upvalues.iter_get(uid as i64)
+                if uv.is_open && uv.abs_reg >= 0 && uv.abs_reg < self.exec_state.reg_stack.len() {
+                    let uvrv = self.exec_state.reg_stack.iter_get(uv.abs_reg)
+                    self.gc_mark_val(uvrv)
+                }
+            }
+            i += 1
+        }
+        // Keep static well-known atoms pinned in the weak intern pool.
+        self.weak_atoms.trace_pinned(mut self.gc_driver)
+        i = 0
+        while i < extra_roots.len() {
+            let erv = extra_roots.iter_get(i)
+            self.gc_mark_val(erv)
+            i += 1
+        }
+    }
+
+    fn gc_cleanup_weak_maps(mut self) -> u32 {
+        let mut cleared: u32 = 0
+        let obj_len = self.objects.len()
+        let mut i = 0
+        while i < obj_len {
+            let alive = self.objects.as_slice()[i].alive
+            let kind = self.objects.as_slice()[i].exotic_kind
+            let eidx = self.objects.as_slice()[i].exotic_idx as i64
+            if alive != 0 && kind == EXOTIC_MAP && eidx >= 0 && eidx < self.maps.len() {
+                let marked = self.gc_driver.is_marked(GcRef.new(self.gc_tbl_objects, GcSlotId.new(i as u32)))
+                if marked && self.maps.as_slice()[eidx].is_weak {
+                    let elen = self.maps.as_slice()[eidx].entries.len()
+                    let mut ei = 0
+                    while ei < elen {
+                        let pair = self.maps.as_slice()[eidx].entries.iter_get(ei)
+                        if pair.alive && !is_weak_key_marked_gc(self.gc_driver, self.gc_tbl_objects, pair.key) {
+                            let _ = self.maps.as_mut_slice()[eidx].entries.set(ei, MapPair {
+                                alive: false,
+                                key: ScriptValue.undefined(),
+                                val: ScriptValue.undefined(),
+                            })
+                            self.maps.as_mut_slice()[eidx].live_len -= 1
+                            cleared += 1
+                        }
+                        ei += 1
+                    }
+                }
+            }
+            i += 1
+        }
+        return cleared
+    }
+
+    pub fn collect_gc_via_x_gc(
+        mut self,
+        extra_roots: Vec[ScriptValue],
+        reg_stack: Vec[ScriptValue],
+        has_regs: bool,
+        reason: GcReason,
+    ) -> GcStats {
+        if self.gc_driver.phase() != GcPhase.Idle {
+            return GcStats.empty()
+        }
+        self.gc_reserve_ephemerons_for_weak_maps()
+        // Pre-reserve dead-slot buffer in Idle so sweep runs with zero allocations.
+        let obj_cap = self.gc_driver.table_capacity(self.gc_tbl_objects) as i64
+        let upv_cap = self.gc_driver.table_capacity(self.gc_tbl_upvalues) as i64
+        let need_dead = if obj_cap > upv_cap { obj_cap } else { upv_cap }
+        self.gc_dead_buf.clear()
+        if self.gc_dead_buf.capacity() < need_dead {
+            self.gc_dead_buf.try_reserve_total(need_dead) catch {}
+        }
+
+        if let Err(_) = self.gc_driver.begin_collection(reason) {
+            return GcStats.empty()
+        }
+        self.gc_mark_all_roots(extra_roots, reg_stack, has_regs)
+        let _ = self.gc_driver.finish_roots()
+
+        let mut reclaimed_objs: i64 = 0
+        let mut reclaimed_strs: i64 = 0
+        let mut reclaimed_atoms: i64 = 0
+        let mut reclaimed_side: i64 = 0
+        let weak_atom_pid = self.weak_atoms.weak_participant_id()
+
+        let mut done = false
+        while !done {
+            let adv = self.gc_driver.advance()
+            match adv {
+                Err(_) => {
+                    done = true
+                },
+                Ok(action) => {
+            match action {
+                GcAction.Trace => {
+                    while let Some(ticket) = self.gc_driver.next_trace() {
+                        let r = ticket.reference()
+                        if r.table_id == self.gc_tbl_objects {
+                            self.gc_trace_object(r.slot_id.raw)
+                        } else if r.table_id == self.gc_tbl_upvalues {
+                            let uid = r.slot_id.raw as i64
+                            if uid >= 0 && uid < self.upvalues.len() {
+                                let uv = self.upvalues.iter_get(uid)
+                                if !uv.is_open {
+                                    self.gc_mark_val(uv.closed)
+                                }
+                            }
+                        }
+                        let _ = self.gc_driver.finish_trace(move ticket)
+                    }
+                },
+                GcAction.CleanWeak(pid) => {
+                    if let Some(ticket) = self.gc_driver.next_weak_cleanup() {
+                        if pid == weak_atom_pid {
+                            let _ = self.weak_atoms.clear_dead(mut self.gc_driver, move ticket)
+                        } else if pid == self.weak_part_maps {
+                            let cleared = self.gc_cleanup_weak_maps()
+                            self.gc_driver.record_weak_cleared(cleared)
+                            let _ = self.gc_driver.finish_weak_cleanup(move ticket)
+                        } else {
+                            let _ = self.gc_driver.finish_weak_cleanup(move ticket)
+                        }
+                    }
+                },
+                GcAction.Sweep(tid) => {
+                    if tid == self.gc_tbl_objects {
+                        self.gc_dead_buf.clear()
+                        let _ = self.gc_obj_slots.sweep_with_ctx(mut self.gc_driver, mut self.gc_dead_buf, collect_dead_slot)
+                        let mut di = 0
+                        let dlen = self.gc_dead_buf.len()
+                        while di < dlen {
+                            let oid = self.gc_dead_buf.iter_get(di) as i64
+                            if oid >= 0 && oid < self.objects.len() && self.objects.as_slice()[oid].alive != 0 {
+                                let kind = self.objects.as_slice()[oid].exotic_kind
+                                let eidx = self.objects.as_slice()[oid].exotic_idx as i64
+                                reclaimed_side += self.release_exotic_side_slot(kind, eidx)
+                                self.objects.as_mut_slice()[oid].slots.clear()
+                                self.objects.as_mut_slice()[oid].accessors.clear()
+                                self.objects.as_mut_slice()[oid].elements.clear()
+                                self.objects.as_mut_slice()[oid].private_keys.clear()
+                                self.objects.as_mut_slice()[oid].private_vals.clear()
+                                self.objects.as_mut_slice()[oid].alive = 0
+                                self.objects.as_mut_slice()[oid].gc_mark = 0
+                                self.free_objects.push(oid as u32)
+                                reclaimed_objs += 1
+                            }
+                            di += 1
+                        }
+                        self.gc_dead_buf.clear()
+                    } else if tid == self.gc_tbl_upvalues {
+                        self.gc_dead_buf.clear()
+                        let _ = self.gc_upv_slots.sweep_with_ctx(mut self.gc_driver, mut self.gc_dead_buf, collect_dead_slot)
+                        let mut di = 0
+                        let dlen = self.gc_dead_buf.len()
+                        while di < dlen {
+                            let uid = self.gc_dead_buf.iter_get(di) as i64
+                            if uid >= 0 && uid < self.upvalues.len() {
+                                let _ = self.upvalues.set(uid, UpvalueCell {
+                                    is_open: false,
+                                    abs_reg: -1,
+                                    closed: ScriptValue.undefined(),
+                                })
+                                self.free_upvalues.push(uid as u32)
+                                reclaimed_side += 1
+                            }
+                            di += 1
+                        }
+                        self.gc_dead_buf.clear()
+                    } else if tid == self.heap_strings.table_id() {
+                        if let Ok(sw) = self.heap_strings.sweep(mut self.gc_driver) {
+                            reclaimed_strs += sw.reclaimed_slots as i64
+                        }
+                    } else if tid == self.weak_atoms.table_id() {
+                        if let Ok(sw) = self.weak_atoms.sweep(mut self.gc_driver) {
+                            reclaimed_atoms += sw.reclaimed_slots as i64
+                        }
+                    }
+                },
+                GcAction.Complete => {
+                    done = true
+                },
+            }
+                },
+            }
+        }
+
+        self.set_counter(CNT_LIVE_OBJECTS, self.gc_obj_slots.live_count(self.gc_driver) as i64)
+        self.set_counter(CNT_GC_RUNS, self.counter(CNT_GC_RUNS) + 1)
+        self.set_counter(CNT_GC_RECLAIMED, self.counter(CNT_GC_RECLAIMED) + reclaimed_objs)
+        let st = self.gc_driver.stats()
+        return GcStats {
+            reclaimed_objects: reclaimed_objs,
+            reclaimed_strings: reclaimed_strs,
+            reclaimed_atoms: reclaimed_atoms,
+            reclaimed_side_slots: reclaimed_side,
+            live_bytes_after: st.live_bytes as i64,
+            charged_bytes_after: st.retained_bytes as i64,
+            next_gc_bytes: self.gc_driver.next_gc_threshold() as i64,
+        }
+    }
+}

@@ -4,12 +4,17 @@ package x.script
 
 import atom
 import diagnostic
+import gc_engine
 import m1_execution_types
 import opcode
 import shape
 import value
 import std.collections.{Handle, HashMap, TaggedSlotMap, Vec}
 import std.mem.{ArenaMgr}
+import x.gc.{
+    GcDriver, GcReason, GcSlotTable, GcStringPool, GcTableId,
+    GcWeakInternPool, RootStack, WeakParticipantId,
+}
 
 pub const OBJ_EXTENSIBLE: u16 = 1
 pub const OBJ_SEALED: u16 = 2
@@ -448,18 +453,42 @@ pub struct Realm {
     pub objects: Vec[HeapObject],
     pub free_objects: Vec[u32],
     pub closures: Vec[ClosureCell],
+    pub free_closures: Vec[u32],
     pub native_fns: Vec[NativeFnCell],
+    pub free_native_fns: Vec[u32],
     pub upvalues: Vec[UpvalueCell],
+    pub free_upvalues: Vec[u32],
     pub promises: Vec[PromiseCell],
+    pub free_promises: Vec[u32],
     pub suspended: Vec[SuspendedCell],
+    pub free_suspended: Vec[u32],
     pub maps: Vec[OrderedMapCell],
+    pub free_maps: Vec[u32],
     pub buffers: Vec[ArrayBufferCell],
+    pub free_buffers: Vec[u32],
     pub views: Vec[TypedViewCell],
+    pub free_views: Vec[u32],
     pub iterators: Vec[IteratorCell],
+    pub free_iterators: Vec[u32],
     pub errors: Vec[ErrorCell],
+    pub free_errors: Vec[u32],
     pub regexps: Vec[RegExpCell],
+    pub free_regexps: Vec[u32],
     pub proxies: Vec[ProxyCell],
+    pub free_proxies: Vec[u32],
     pub raw_jsons: Vec[String],
+    pub free_raw_jsons: Vec[u32],
+    pub gc_driver: GcDriver,
+    pub gc_tbl_objects: GcTableId,
+    pub gc_tbl_upvalues: GcTableId,
+    pub gc_obj_slots: GcSlotTable[u8],
+    pub gc_upv_slots: GcSlotTable[u8],
+    pub heap_strings: GcStringPool,
+    pub weak_atoms: GcWeakInternPool,
+    pub gc_roots: RootStack[ScriptValue],
+    pub weak_part_maps: WeakParticipantId,
+    pub weak_part_shapes: WeakParticipantId,
+    pub gc_dead_buf: Vec[u32],
     pub globals: HashMap[i64, ScriptValue],
     pub lexical_globals: HashMap[i64, ScriptValue],
     pub lexical_const_globals: HashMap[i64, u8],
@@ -480,6 +509,39 @@ pub struct Realm {
 
 impl Realm {
     pub fn create(limits: SandboxLimits) -> Realm {
+        return Realm.create_with_gc_limit(limits, DEFAULT_GC_HARD_LIMIT_BYTES)
+    }
+
+    pub fn create_with_gc_limit(limits: SandboxLimits, hard_limit_bytes: u64) -> Realm {
+        let mut gc_driver = GcDriver.new(make_script_gc_config(hard_limit_bytes))
+        let obj_binding = gc_driver.register_table() catch {
+            assert_msg(false, "x.script: failed to register GC object table")
+            return Realm.create_with_gc_limit(limits, hard_limit_bytes)
+        }
+        let gc_tbl_objects = obj_binding.table_id()
+        let gc_obj_slots = GcSlotTable[u8].new(move obj_binding)
+        let upv_binding = gc_driver.register_table() catch {
+            assert_msg(false, "x.script: failed to register GC upvalue table")
+            return Realm.create_with_gc_limit(limits, hard_limit_bytes)
+        }
+        let gc_tbl_upvalues = upv_binding.table_id()
+        let gc_upv_slots = GcSlotTable[u8].new(move upv_binding)
+        let heap_strings = GcStringPool.new(mut gc_driver) catch {
+            assert_msg(false, "x.script: failed to register GC string pool")
+            return Realm.create_with_gc_limit(limits, hard_limit_bytes)
+        }
+        let weak_atoms = GcWeakInternPool.new(mut gc_driver) catch {
+            assert_msg(false, "x.script: failed to register GC weak intern pool")
+            return Realm.create_with_gc_limit(limits, hard_limit_bytes)
+        }
+        let weak_part_maps = gc_driver.register_weak_participant() catch {
+            assert_msg(false, "x.script: failed to register GC weak map participant")
+            return Realm.create_with_gc_limit(limits, hard_limit_bytes)
+        }
+        let weak_part_shapes = gc_driver.register_weak_participant() catch {
+            assert_msg(false, "x.script: failed to register GC weak shape participant")
+            return Realm.create_with_gc_limit(limits, hard_limit_bytes)
+        }
         let mut counters = Vec[i64].with_capacity(CNT_COUNT)
         let mut i = 0
         while i < CNT_COUNT {
@@ -492,7 +554,7 @@ impl Realm {
         let _ = counters.set(CNT_ARENA_BUDGET_BYTES, 0)
         let _ = counters.set(CNT_SHAPE_ALLOCS, 1)
         let _ = counters.set(CNT_SHAPE_TRANSITIONS, 0)
-        return Realm {
+        let mut realm = Realm {
             realm_id: next_incarnation_id(),
             atoms: AtomTable.create(),
             shapes: ShapeTable.create(),
@@ -500,18 +562,42 @@ impl Realm {
             objects: Vec[HeapObject].with_capacity(64),
             free_objects: Vec[u32].with_capacity(16),
             closures: Vec[ClosureCell].with_capacity(16),
+            free_closures: Vec[u32].with_capacity(8),
             native_fns: Vec[NativeFnCell].with_capacity(64),
+            free_native_fns: Vec[u32].with_capacity(8),
             upvalues: Vec[UpvalueCell].with_capacity(16),
+            free_upvalues: Vec[u32].with_capacity(8),
             promises: Vec[PromiseCell].with_capacity(16),
+            free_promises: Vec[u32].with_capacity(8),
             suspended: Vec[SuspendedCell].with_capacity(8),
+            free_suspended: Vec[u32].with_capacity(4),
             maps: Vec[OrderedMapCell].with_capacity(8),
+            free_maps: Vec[u32].with_capacity(4),
             buffers: Vec[ArrayBufferCell].with_capacity(8),
+            free_buffers: Vec[u32].with_capacity(4),
             views: Vec[TypedViewCell].with_capacity(8),
+            free_views: Vec[u32].with_capacity(4),
             iterators: Vec[IteratorCell].with_capacity(16),
+            free_iterators: Vec[u32].with_capacity(8),
             errors: Vec[ErrorCell].with_capacity(8),
+            free_errors: Vec[u32].with_capacity(4),
             regexps: Vec[RegExpCell].with_capacity(4),
+            free_regexps: Vec[u32].with_capacity(4),
             proxies: Vec[ProxyCell].with_capacity(4),
+            free_proxies: Vec[u32].with_capacity(4),
             raw_jsons: Vec[String].with_capacity(4),
+            free_raw_jsons: Vec[u32].with_capacity(4),
+            gc_driver: gc_driver,
+            gc_tbl_objects: gc_tbl_objects,
+            gc_tbl_upvalues: gc_tbl_upvalues,
+            gc_obj_slots: move gc_obj_slots,
+            gc_upv_slots: move gc_upv_slots,
+            heap_strings: move heap_strings,
+            weak_atoms: move weak_atoms,
+            gc_roots: RootStack[ScriptValue].new_unique(),
+            weak_part_maps: weak_part_maps,
+            weak_part_shapes: weak_part_shapes,
+            gc_dead_buf: Vec[u32].with_capacity(64),
             globals: HashMap[i64, ScriptValue].with_capacity(64),
             lexical_globals: HashMap[i64, ScriptValue].with_capacity(16),
             lexical_const_globals: HashMap[i64, u8].with_capacity(16),
@@ -529,6 +615,8 @@ impl Realm {
             exec_state: ExecutionState.create(),
             arena: None,
         }
+        gc_init_pinned_atoms_impl(mut realm)
+        return move realm
     }
 
     pub fn counter(self, idx: i64) -> i64 {
@@ -599,8 +687,15 @@ impl Realm {
         let live = self.counter(CNT_LIVE_OBJECTS)
         let max_objs = self.counter(CNT_MAX_OBJECTS)
         if max_objs > 0 && live >= max_objs {
-            return Err(ScriptError.runtime(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "realm object quota exceeded"))
+            // Attempt one emergency GC before failing the object quota.
+            let mut empty = Vec[ScriptValue].new()
+            let _ = self.collect_gc_via_x_gc(empty, empty, false, GcReason.Emergency)
+            let live_after = self.counter(CNT_LIVE_OBJECTS)
+            if live_after >= max_objs {
+                return Err(ScriptError.runtime(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "realm object quota exceeded"))
+            }
         }
+        let id = self.gc_alloc_obj_slot()?
         let shape_id = self.shapes.get_or_create_root(proto_obj, OBJ_EXTENSIBLE)
         let obj = HeapObject {
             alive: 1,
@@ -615,13 +710,24 @@ impl Realm {
             private_keys: Vec[u32].new(),
             private_vals: Vec[ScriptValue].new(),
         }
-        self.set_counter(CNT_LIVE_OBJECTS, live + 1)
-        if let Some(reused) = self.free_objects.pop() {
-            let _ = self.objects.set(reused as i64, obj)
-            return Ok(reused)
+        let idx = id as i64
+        while self.objects.len() <= idx {
+            self.objects.push(HeapObject {
+                alive: 0,
+                gc_mark: 0,
+                flags: 0,
+                shape_id: 0,
+                exotic_kind: 0,
+                exotic_idx: 0,
+                slots: Vec[ScriptValue].new(),
+                accessors: Vec[AccessorPair].new(),
+                elements: Vec[ScriptValue].new(),
+                private_keys: Vec[u32].new(),
+                private_vals: Vec[ScriptValue].new(),
+            })
         }
-        let id = self.objects.len() as u32
-        self.objects.push(obj)
+        let _ = self.objects.set(idx, obj)
+        self.set_counter(CNT_LIVE_OBJECTS, self.gc_obj_slots.live_count(self.gc_driver) as i64)
         return Ok(id)
     }
 
@@ -638,12 +744,8 @@ impl Realm {
     }
 
     pub fn alloc_native_fn(mut self, name: String, builtin_id: i64, host_idx: i64) -> Result[u32, ScriptError] {
-        let fn_idx = self.native_fns.len() as u32
-        let obj_id = self.alloc_object_with_proto(self.counter(CNT_PROTO_FUNCTION), EXOTIC_NATIVE_FN, fn_idx)?
         let name_atom = self.atoms.intern(name)
-        // Materialize `.name` as configurable, non-writable, non-enumerable own data property.
-        self.define_own_prop(obj_id, ATOM_NAME, ScriptValue.from_atom(name_atom), PROP_CONFIGURABLE)?
-        self.native_fns.push(NativeFnCell {
+        let fn_idx = self.alloc_native_fn_slot(NativeFnCell {
             name_atom: name_atom,
             builtin_id: builtin_id,
             host_idx: host_idx,
@@ -652,6 +754,12 @@ impl Realm {
             aux_i64: 0,
             aux_val: ScriptValue.undefined(),
         })
+        let obj_id = self.alloc_object_with_proto(self.counter(CNT_PROTO_FUNCTION), EXOTIC_NATIVE_FN, fn_idx) catch err {
+            let _ = self.release_exotic_side_slot(EXOTIC_NATIVE_FN, fn_idx as i64)
+            return Err(err)
+        }
+        // Materialize `.name` as configurable, non-writable, non-enumerable own data property.
+        self.define_own_prop(obj_id, ATOM_NAME, ScriptValue.from_atom(name_atom), PROP_CONFIGURABLE)?
         return Ok(obj_id)
     }
 
@@ -673,8 +781,10 @@ impl Realm {
     }
 
     pub fn alloc_error(mut self, err_name: String, msg: String, has_cause: bool, cause: ScriptValue) -> Result[u32, ScriptError] {
-        let idx = self.errors.len() as u32
-        self.errors.push(ErrorCell {
+        let _pin_ae = self.pinned_roots.len()
+        defer { while self.pinned_roots.len() > _pin_ae { let _ = self.pinned_roots.pop() } }
+        if has_cause { self.pinned_roots.push(cause) }
+        let idx = self.alloc_error_slot(ErrorCell {
             error_name: "" + err_name,
             message: "" + msg,
             has_cause: has_cause,
@@ -683,7 +793,10 @@ impl Realm {
             primary_err: ScriptValue.undefined(),
             suppressed_err: ScriptValue.undefined(),
         })
-        let obj_id = self.alloc_object_with_proto(self.error_proto_for_name(err_name), EXOTIC_ERROR, idx)?
+        let obj_id = self.alloc_object_with_proto(self.error_proto_for_name(err_name), EXOTIC_ERROR, idx) catch err {
+            let _ = self.release_exotic_side_slot(EXOTIC_ERROR, idx as i64)
+            return Err(err)
+        }
         let name_atom = self.atoms.intern(err_name)
         let msg_atom = self.atoms.intern(msg)
         self.define_own_prop(obj_id, ATOM_NAME, ScriptValue.from_atom(name_atom), PROP_DEFAULT)?
@@ -695,8 +808,11 @@ impl Realm {
     }
 
     pub fn alloc_suppressed_error(mut self, err_val: ScriptValue, suppressed_val: ScriptValue, msg: String) -> Result[u32, ScriptError] {
-        let idx = self.errors.len() as u32
-        self.errors.push(ErrorCell {
+        let _pin_se = self.pinned_roots.len()
+        defer { while self.pinned_roots.len() > _pin_se { let _ = self.pinned_roots.pop() } }
+        self.pinned_roots.push(err_val)
+        self.pinned_roots.push(suppressed_val)
+        let idx = self.alloc_error_slot(ErrorCell {
             error_name: "SuppressedError",
             message: "" + msg,
             has_cause: false,
@@ -705,7 +821,10 @@ impl Realm {
             primary_err: err_val,
             suppressed_err: suppressed_val,
         })
-        let obj_id = self.alloc_object_with_proto(self.error_proto_for_name("SuppressedError"), EXOTIC_ERROR, idx)?
+        let obj_id = self.alloc_object_with_proto(self.error_proto_for_name("SuppressedError"), EXOTIC_ERROR, idx) catch err {
+            let _ = self.release_exotic_side_slot(EXOTIC_ERROR, idx as i64)
+            return Err(err)
+        }
         let name_atom = self.atoms.intern("SuppressedError")
         let msg_atom = self.atoms.intern(msg)
         self.define_own_prop(obj_id, ATOM_NAME, ScriptValue.from_atom(name_atom), PROP_DEFAULT)?
@@ -979,11 +1098,13 @@ impl Realm {
 
     pub fn collect_gc(mut self, extra_roots: Vec[ScriptValue]) -> i64 {
         let mut empty = Vec[ScriptValue].new()
-        return self.collect_gc_inner(extra_roots, empty, false)
+        let stats = self.collect_gc_via_x_gc(extra_roots, empty, false, GcReason.Explicit)
+        return stats.reclaimed_objects
     }
 
     pub fn collect_gc_with_regs(mut self, extra_roots: Vec[ScriptValue], reg_stack: Vec[ScriptValue]) -> i64 {
-        return self.collect_gc_inner(extra_roots, reg_stack, true)
+        let stats = self.collect_gc_via_x_gc(extra_roots, reg_stack, true, GcReason.Explicit)
+        return stats.reclaimed_objects
     }
 
     fn collect_gc_inner(mut self, extra_roots: Vec[ScriptValue], reg_stack: Vec[ScriptValue], has_regs: bool) -> i64 {

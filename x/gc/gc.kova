@@ -1,0 +1,14 @@
+//! Public surface of `x.gc` — pure-Kova, pull-driven, indexed mark-sweep GC.
+
+package x.gc
+
+import identity
+import stats
+import controller
+import worklist
+import ephemeron
+import driver
+import slot_table
+import root_stack
+import string_pool
+import weak_intern

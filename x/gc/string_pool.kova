@@ -1,0 +1,216 @@
+//! Non-interned collectible byte/string storage backed by `GcSlotTable` (G1, G2, G5, G7, G8).
+
+package x.gc
+
+import identity
+import stats
+import controller
+import driver
+import slot_table
+import std.bytes.{Bytes}
+import std.hash.{fnv1a_64}
+
+pub struct GcStringEntry {
+    pub bytes: Bytes,
+    pub hash: u64,
+}
+
+impl GcStringEntry {
+    pub fn new(move bytes: Bytes) -> GcStringEntry {
+        let h = fnv1a_64(bytes.as_slice())
+        return GcStringEntry { bytes: move bytes, hash: h }
+    }
+
+    pub fn byte_len(self) -> u64 {
+        return self.bytes.len() as u64
+    }
+
+    pub fn byte_cap(self) -> u64 {
+        return self.bytes.capacity() as u64
+    }
+}
+
+struct StringSweepCtx {
+    reclaimed_payload_bytes: u64,
+    released_capacity_bytes: u64,
+}
+
+fn release_string_entry(mut ctx: StringSweepCtx, sid: GcSlotId, entry: GcStringEntry) -> void {
+    let _ = sid
+    ctx.reclaimed_payload_bytes = saturating_add_u64(ctx.reclaimed_payload_bytes, entry.byte_len())
+    ctx.released_capacity_bytes = saturating_add_u64(ctx.released_capacity_bytes, entry.byte_cap())
+}
+
+@unique
+pub struct GcStringPool {
+    table: GcSlotTable[GcStringEntry],
+    payload_bytes: u64,
+}
+
+impl GcStringPool {
+    pub fn new(mut d: GcDriver) -> Result[GcStringPool, GcError] {
+        return GcStringPool.new_with_retry(mut d, false)
+    }
+
+    pub fn new_with_retry(mut d: GcDriver, is_retry: bool) -> Result[GcStringPool, GcError] {
+        let binding = d.register_table_with_retry(is_retry)?
+        return Ok(GcStringPool.from_binding(move binding))
+    }
+
+    @internal
+    pub fn from_binding(move binding: TableBinding) -> GcStringPool {
+        return GcStringPool {
+            table: GcSlotTable[GcStringEntry].new(move binding),
+            payload_bytes: 0,
+        }
+    }
+
+    pub fn driver_id(self) -> u64 {
+        return self.table.driver_id()
+    }
+
+    pub fn table_id(self) -> GcTableId {
+        return self.table.table_id()
+    }
+
+    pub fn reference(self, id: StringId) -> GcRef {
+        return GcRef.new(self.table.table_id(), GcSlotId.new(id.raw))
+    }
+
+    pub fn live_count(self, d: GcDriver) -> u32 {
+        return self.table.live_count(d)
+    }
+
+    pub fn capacity(self) -> u32 {
+        return self.table.capacity()
+    }
+
+    pub fn retained_bytes(self) -> u64 {
+        return saturating_add_u64(self.table.retained_bytes(), self.payload_bytes)
+    }
+
+    pub fn payload_bytes(self) -> u64 {
+        return self.payload_bytes
+    }
+
+    pub fn is_alive(self, d: GcDriver, id: StringId) -> bool {
+        return self.table.is_alive(d, GcSlotId.new(id.raw))
+    }
+
+    pub fn reserve(mut self, mut d: GcDriver, additional: u32) -> Result[void, GcError] {
+        return self.table.reserve(mut d, additional)
+    }
+
+    pub fn reserve_with_retry(
+        mut self,
+        mut d: GcDriver,
+        additional: u32,
+        is_retry: bool,
+    ) -> Result[void, GcError] {
+        return self.table.reserve_with_retry(mut d, additional, is_retry)
+    }
+
+    pub fn alloc(
+        mut self,
+        mut d: GcDriver,
+        move bytes: Bytes,
+    ) -> Result[StringId, AllocError[Bytes]] {
+        return self.alloc_with_retry(mut d, move bytes, false)
+    }
+
+    /// Allocates a collectible dynamic string, propagating `is_retry` consistently
+    /// through the nested table growth step (G8, G14).
+    pub fn alloc_with_retry(
+        mut self,
+        mut d: GcDriver,
+        move bytes: Bytes,
+        is_retry: bool,
+    ) -> Result[StringId, AllocError[Bytes]] {
+        d.check_table_binding(self.table.driver_id(), self.table.table_id()) catch err {
+            return Err(AllocError[Bytes] { kind: err, value: move bytes })
+        }
+        if d.phase() != GcPhase.Idle {
+            return Err(AllocError[Bytes] { kind: GcError.InvalidPhase, value: move bytes })
+        }
+        let cap_bytes = bytes.capacity() as u64
+        let live_len = bytes.len() as u64
+        match d.try_reserve_category_with_retry(cap_bytes, BudgetCategory.PayloadBytes, is_retry) {
+            ReservationDecision.Approved(move r) => {
+                let entry = GcStringEntry.new(move bytes)
+                match self.table.alloc_with_retry(mut d, move entry, is_retry) {
+                    Ok(slot_id) => {
+                        let _ = d.adjust_and_commit(move r, cap_bytes, is_retry)
+                        self.payload_bytes = saturating_add_u64(self.payload_bytes, cap_bytes)
+                        let _ = d.add_live_bytes(live_len)
+                        return Ok(StringId.new(slot_id.raw))
+                    },
+                    Err(err) => {
+                        let _ = d.cancel_reservation(move r)
+                        let GcStringEntry { bytes: back, hash: _ } = move err.value
+                        return Err(AllocError[Bytes] { kind: err.kind, value: move back })
+                    },
+                }
+            },
+            ReservationDecision.NeedsEmergencyGc { required_bytes: _ } => {
+                return Err(AllocError[Bytes] { kind: GcError.NeedsEmergencyGc, value: move bytes })
+            },
+            ReservationDecision.OutOfBudget { required_bytes: _, limit_bytes: _ } => {
+                return Err(AllocError[Bytes] { kind: GcError.OutOfBudget, value: move bytes })
+            },
+        }
+    }
+
+    pub fn hash(self, id: StringId) -> Option[u64] {
+        return self.table.view_at(GcSlotId.new(id.raw), |e| e.hash)
+    }
+
+    pub fn byte_len(self, id: StringId) -> Option[i64] {
+        return self.table.view_at(GcSlotId.new(id.raw), |e| e.bytes.len())
+    }
+
+    @effects_of(visit)
+    pub fn view_bytes[R](self, id: StringId, visit: sync scoped @no_suspend fn([]u8) -> R) -> Option[R] {
+        return self.table.view_at(GcSlotId.new(id.raw), |e| visit(e.bytes.as_slice()))
+    }
+
+    pub fn equals_slice(self, id: StringId, target: []u8) -> bool {
+        let matched = self.table.view_at(GcSlotId.new(id.raw), |e| {
+            let s = e.bytes.as_slice()
+            if s.len() != target.len() {
+                return false
+            }
+            let mut i = 0
+            while i < s.len() {
+                if s[i] != target[i] {
+                    return false
+                }
+                i += 1
+            }
+            return true
+        })
+        match matched {
+            Some(v) => { return v },
+            None => { return false },
+        }
+    }
+
+    pub fn sweep(mut self, mut d: GcDriver) -> Result[SweepStats, GcError] {
+        let mut ctx = StringSweepCtx {
+            reclaimed_payload_bytes: 0,
+            released_capacity_bytes: 0,
+        }
+        let base = self.table.sweep_with_ctx(mut d, mut ctx, release_string_entry)?
+        let _ = d.record_released_capacity(ctx.released_capacity_bytes, BudgetCategory.PayloadBytes)
+        d.record_reclaimed_payload(ctx.reclaimed_payload_bytes)
+        self.payload_bytes = if ctx.released_capacity_bytes > self.payload_bytes {
+            0
+        } else {
+            self.payload_bytes - ctx.released_capacity_bytes
+        }
+        return Ok(SweepStats {
+            reclaimed_slots: base.reclaimed_slots,
+            reclaimed_payload_bytes: ctx.reclaimed_payload_bytes,
+            released_capacity_bytes: ctx.released_capacity_bytes,
+        })
+    }
+}

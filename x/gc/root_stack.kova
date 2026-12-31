@@ -1,0 +1,231 @@
+//! Explicit temporary root stack with strict LIFO lexical scopes (G3).
+
+package x.gc
+
+import identity
+import controller
+import driver
+import std.collections.{Vec}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct RootIndex {
+    pub raw: u32,
+}
+
+@unique
+pub struct RootScope {
+    stack_id: u64,
+    depth: u32,
+    saved_len: u32,
+    closed: bool,
+}
+
+impl RootScope {
+    pub fn depth(self) -> u32 {
+        return self.depth
+    }
+
+    pub fn saved_len(self) -> u32 {
+        return self.saved_len
+    }
+}
+
+/// Unconsumed `RootScope` returned on `end_scope` failure so callers can recover
+/// and close scopes in strict LIFO order (G3).
+@unique
+pub struct RootEndError {
+    pub kind: RootError,
+    pub scope: RootScope,
+}
+
+pub struct RootStack[V] {
+    stack_id: u64,
+    label_id: u64,
+    entries: Vec[V],
+    scope_depth: u32,
+    retained_bytes: u64,
+}
+
+impl[V] RootStack[V] {
+    /// Creates a root stack with an unforgeable internal `stack_id` (R2 P1-4).
+    /// `label_id` is retained purely for diagnostics and never used for scope validation.
+    pub fn new(label_id: u64) -> RootStack[V] {
+        return RootStack[V] {
+            stack_id: next_collector_domain_id(),
+            label_id: label_id,
+            entries: Vec[V].new(),
+            scope_depth: 0,
+            retained_bytes: 0,
+        }
+    }
+
+    pub fn new_unique() -> RootStack[V] {
+        return RootStack[V].new(0)
+    }
+
+    pub fn stack_id(self) -> u64 {
+        return self.stack_id
+    }
+
+    pub fn label_id(self) -> u64 {
+        return self.label_id
+    }
+
+    pub fn entry_bytes() -> u64 {
+        let s = builtin.size_of[V]()
+        return if s > 0 { s as u64 } else { 1 }
+    }
+
+    pub fn len(self) -> u32 {
+        return self.entries.len() as u32
+    }
+
+    pub fn capacity(self) -> u32 {
+        return self.entries.capacity() as u32
+    }
+
+    pub fn scope_depth(self) -> u32 {
+        return self.scope_depth
+    }
+
+    pub fn retained_bytes(self) -> u64 {
+        return self.retained_bytes
+    }
+
+    pub fn begin_scope(mut self) -> RootScope {
+        self.scope_depth += 1
+        return RootScope {
+            stack_id: self.stack_id,
+            depth: self.scope_depth,
+            saved_len: self.entries.len() as u32,
+            closed: false,
+        }
+    }
+
+    /// Closes `scope` in strict LIFO order. On any error, returns the unconsumed
+    /// `RootScope` inside `RootEndError` so callers can recover cleanly (G3).
+    pub fn end_scope(mut self, move scope: RootScope) -> Result[void, RootEndError] {
+        if scope.stack_id != self.stack_id {
+            return Err(RootEndError { kind: RootError.WrongStack, scope: move scope })
+        }
+        if scope.closed || self.scope_depth == 0 {
+            return Err(RootEndError { kind: RootError.ScopeDepthUnderflow, scope: move scope })
+        }
+        if scope.depth != self.scope_depth {
+            return Err(RootEndError { kind: RootError.ScopeMismatch, scope: move scope })
+        }
+        if (scope.saved_len as i64) > self.entries.len() {
+            return Err(RootEndError { kind: RootError.ScopeMismatch, scope: move scope })
+        }
+        self.entries.truncate(scope.saved_len as i64)
+        self.scope_depth -= 1
+        return Ok(void)
+    }
+
+    /// Pre-reserves root slots and charges retained capacity under `BudgetCategory.RootStack`.
+    /// Rejected outside `GcPhase.Idle` BEFORE requesting backing storage (R2 P1-6).
+    pub fn reserve(mut self, mut d: GcDriver, additional: u32) -> Result[void, RootError] {
+        return self.reserve_with_retry(mut d, additional, false)
+    }
+
+    pub fn reserve_with_retry(
+        mut self,
+        mut d: GcDriver,
+        additional: u32,
+        is_retry: bool,
+    ) -> Result[void, RootError] {
+        if d.phase() != GcPhase.Idle {
+            return Err(RootError.InvalidPhase)
+        }
+        let cur_len = self.entries.len() as u32
+        let target = checked_add_u32(cur_len, additional) catch {
+            return Err(RootError.Overflow)
+        }
+        let target_i64 = target as i64
+        if target_i64 <= self.entries.capacity() {
+            return Ok(void)
+        }
+        let old_bytes = self.retained_bytes
+        let next_cap = planned_vec_growth(self.entries.capacity(), target_i64) catch {
+            return Err(RootError.CapacityExceeded)
+        }
+        let planned_bytes = checked_mul_u64(next_cap, RootStack[V].entry_bytes()) catch {
+            return Err(RootError.Overflow)
+        }
+        let delta = if planned_bytes > old_bytes { planned_bytes - old_bytes } else { 0 }
+        match d.try_reserve_category_with_retry(delta, BudgetCategory.RootStack, is_retry) {
+            ReservationDecision.Approved(move r) => {
+                self.entries.try_reserve_total(target_i64) catch {
+                    let _ = d.cancel_reservation(move r)
+                    return Err(RootError.CapacityExceeded)
+                }
+                let new_bytes = checked_mul_u64(
+                    self.entries.capacity() as u64,
+                    RootStack[V].entry_bytes(),
+                ) catch {
+                    let _ = d.cancel_reservation(move r)
+                    return Err(RootError.Overflow)
+                }
+                let actual_delta = if new_bytes > old_bytes { new_bytes - old_bytes } else { 0 }
+                match d.adjust_and_commit(move r, actual_delta, is_retry) {
+                    Ok(_) => {},
+                    Err(err) => {
+                        match err.kind {
+                            GcError.NeedsEmergencyGc => { return Err(RootError.NeedsEmergencyGc) },
+                            GcError.OutOfBudget => { return Err(RootError.OutOfBudget) },
+                            _ => { return Err(RootError.Overflow) },
+                        }
+                    },
+                }
+                self.retained_bytes = new_bytes
+                return Ok(void)
+            },
+            ReservationDecision.NeedsEmergencyGc { required_bytes: _ } => {
+                return Err(RootError.NeedsEmergencyGc)
+            },
+            ReservationDecision.OutOfBudget { required_bytes: _, limit_bytes: _ } => {
+                return Err(RootError.OutOfBudget)
+            },
+        }
+    }
+
+    /// Zero-allocation push into pre-reserved root capacity (G3).
+    pub fn push(mut self, move value: V) -> Result[RootIndex, RootError] {
+        let idx = self.entries.len() as u32
+        self.entries.push_reserved(move value) catch {
+            return Err(RootError.CapacityExceeded)
+        }
+        return Ok(RootIndex { raw: idx })
+    }
+
+    @effects_of(visit)
+    pub fn view_at[R](self, index: RootIndex, visit: sync scoped @no_suspend fn(V) -> R) -> Option[R] {
+        return self.entries.view_at(index.raw as i64, visit)
+    }
+
+    /// Enumerates all live temporary roots without allocating.
+    @effects_of(visit)
+    pub fn for_each(self, visit: sync scoped @no_suspend fn(V) -> void) -> void {
+        let slice = self.entries.as_slice()
+        let mut i = 0
+        while i < slice.len() {
+            visit(slice[i])
+            i += 1
+        }
+    }
+
+    /// Context-passing root enumeration (avoids non-Copy mut closure captures).
+    @effects_of(visit)
+    pub fn for_each_ctx[C](
+        self,
+        mut ctx: C,
+        visit: sync scoped @no_suspend fn(mut C, V) -> void,
+    ) -> void {
+        let slice = self.entries.as_slice()
+        let mut i = 0
+        while i < slice.len() {
+            visit(mut ctx, slice[i])
+            i += 1
+        }
+    }
+}

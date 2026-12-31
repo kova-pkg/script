@@ -1,0 +1,627 @@
+//! Generic typed payload table bound uniquely to one collector domain table via `TableBinding`.
+//! Stable u32 IDs, O(1) reuse, transactional growth, phase-gated barrier-aware mutation,
+//! ticket-authorized weak cleanup views, pre-validated exact-once sweep reclamation, and
+//! abort-on-corrupt sweep semantics (G1, G5, G6, G7, G8, G9, G11).
+
+package x.gc
+
+import identity
+import stats
+import controller
+import driver
+import std.collections.{Vec}
+
+@unique
+pub struct GcSlotTable[T] {
+    driver_id: u64,
+    table_id: GcTableId,
+    slots: Vec[Option[T]],
+    retained_bytes: u64,
+}
+
+impl[T] GcSlotTable[T] {
+    /// Consumes the unique `TableBinding` capability returned by `GcDriver.register_table`.
+    pub fn new(move binding: TableBinding) -> GcSlotTable[T] {
+        let did = binding.driver_id()
+        let tid = binding.table_id()
+        return GcSlotTable[T] {
+            driver_id: did,
+            table_id: tid,
+            slots: Vec[Option[T]].new(),
+            retained_bytes: 0,
+        }
+    }
+
+    pub fn driver_id(self) -> u64 {
+        return self.driver_id
+    }
+
+    pub fn table_id(self) -> GcTableId {
+        return self.table_id
+    }
+
+    pub fn reference(self, id: GcSlotId) -> GcRef {
+        return GcRef.new(self.table_id, id)
+    }
+
+    pub fn entry_bytes() -> u64 {
+        let s = builtin.size_of[Option[T]]()
+        return if s > 0 { s as u64 } else { 1 }
+    }
+
+    pub fn retained_bytes(self) -> u64 {
+        return self.retained_bytes
+    }
+
+    pub fn capacity(self) -> u32 {
+        return self.slots.capacity() as u32
+    }
+
+    pub fn live_count(self, d: GcDriver) -> u32 {
+        if d.driver_id() != self.driver_id {
+            return 0
+        }
+        return d.table_live_count(self.table_id)
+    }
+
+    pub fn is_alive(self, d: GcDriver, id: GcSlotId) -> bool {
+        if d.driver_id() != self.driver_id {
+            return false
+        }
+        return d.is_slot_alive(self.reference(id))
+    }
+
+    pub fn reserve(mut self, mut d: GcDriver, additional: u32) -> Result[void, GcError] {
+        return self.reserve_with_retry(mut d, additional, false)
+    }
+
+    /// Transactionally stages payload array + driver metadata + worklist growth BEFORE
+    /// publishing new logical registry capacity (G2, G7, G8, G14).
+    pub fn reserve_with_retry(
+        mut self,
+        mut d: GcDriver,
+        additional: u32,
+        is_retry: bool,
+    ) -> Result[void, GcError] {
+        d.check_table_binding(self.driver_id, self.table_id)?
+        if d.phase() != GcPhase.Idle {
+            return Err(GcError.InvalidPhase)
+        }
+        let cur_cap = d.table_capacity(self.table_id)
+        let target_cap = checked_add_u32(cur_cap, additional)?
+        let target_i64 = target_cap as i64
+
+        let old_slot_bytes = self.retained_bytes
+        let planned_slot_cap = planned_vec_growth(self.slots.capacity(), target_i64)?
+        let planned_slot_bytes = checked_mul_u64(planned_slot_cap, GcSlotTable[T].entry_bytes())?
+        let slot_delta = if planned_slot_bytes > old_slot_bytes {
+            planned_slot_bytes - old_slot_bytes
+        } else {
+            0
+        }
+        let driver_delta = d.plan_table_growth_bytes(self.table_id, target_cap)?
+        let combined_delta = checked_add_u64(slot_delta, driver_delta)?
+
+        match d.try_reserve_category_with_retry(combined_delta, BudgetCategory.SlotArray, is_retry) {
+            ReservationDecision.Approved(move pre) => {
+                match d.cancel_reservation(move pre) {
+                    Ok(_) => {},
+                    Err(err) => { return Err(err.kind) },
+                }
+            },
+            ReservationDecision.NeedsEmergencyGc { required_bytes: _ } => {
+                return Err(GcError.NeedsEmergencyGc)
+            },
+            ReservationDecision.OutOfBudget { required_bytes: _, limit_bytes: _ } => {
+                return Err(GcError.OutOfBudget)
+            },
+        }
+
+        match d.try_reserve_category_with_retry(slot_delta, BudgetCategory.SlotArray, is_retry) {
+            ReservationDecision.Approved(move sr) => {
+                if target_i64 > self.slots.capacity() {
+                    self.slots.try_reserve_total(target_i64) catch {
+                        let _ = d.cancel_reservation(move sr)
+                        return Err(GcError.AllocationFailed)
+                    }
+                }
+                let new_slot_bytes = checked_mul_u64(
+                    self.slots.capacity() as u64,
+                    GcSlotTable[T].entry_bytes(),
+                )?
+                let actual_delta = if new_slot_bytes > old_slot_bytes {
+                    new_slot_bytes - old_slot_bytes
+                } else {
+                    0
+                }
+                match d.adjust_and_commit(move sr, actual_delta, is_retry) {
+                    Ok(_) => {},
+                    Err(err) => { return Err(err.kind) },
+                }
+                self.retained_bytes = new_slot_bytes
+            },
+            ReservationDecision.NeedsEmergencyGc { required_bytes: _ } => {
+                return Err(GcError.NeedsEmergencyGc)
+            },
+            ReservationDecision.OutOfBudget { required_bytes: _, limit_bytes: _ } => {
+                return Err(GcError.OutOfBudget)
+            },
+        }
+
+        d.grow_table_metadata_for_capacity(self.table_id, target_cap, is_retry)?;
+        return Ok(void)
+    }
+
+    /// Allocates a slot for `value` (Idle only). On any failure, preserves ownership of `value`
+    /// and rolls back the fresh uncommitted registry slot cleanly (G5, G8).
+    pub fn alloc(mut self, mut d: GcDriver, move value: T) -> Result[GcSlotId, AllocError[T]] {
+        return self.alloc_with_retry(mut d, move value, false)
+    }
+
+    pub fn alloc_with_retry(
+        mut self,
+        mut d: GcDriver,
+        move value: T,
+        is_retry: bool,
+    ) -> Result[GcSlotId, AllocError[T]] {
+        d.check_table_binding(self.driver_id, self.table_id) catch err {
+            return Err(AllocError[T] { kind: err, value: move value })
+        }
+        if d.phase() != GcPhase.Idle {
+            return Err(AllocError[T] { kind: GcError.InvalidPhase, value: move value })
+        }
+        if !d.has_free_slot(self.table_id) {
+            let cur_cap = d.table_capacity(self.table_id)
+            let grow: u32 = if cur_cap == 0 { 8 } else { cur_cap }
+            self.reserve_with_retry(mut d, grow, is_retry) catch err {
+                return Err(AllocError[T] { kind: err, value: move value })
+            }
+        }
+        let was_reused = d.will_reuse_free_slot(self.table_id)
+        let slot_id = d.alloc_slot_id(self.table_id) catch err {
+            return Err(AllocError[T] { kind: err, value: move value })
+        }
+        let idx = slot_id.raw as i64
+        if idx == self.slots.len() {
+            self.slots.push_reserved(Some(move value)) catch rejected {
+                let _ = d.rollback_alloc_slot_id(self.table_id, slot_id, was_reused)
+                match rejected.value {
+                    Some(move v) => {
+                        return Err(AllocError[T] { kind: GcError.CapacityExceeded, value: move v })
+                    },
+                    None => {
+                        assert_msg(false, "unreachable empty slot rejection")
+                    },
+                }
+            }
+        } else {
+            match self.slots.replace(idx, Some(move value)) {
+                Ok(prev) => {
+                    if let Some(move unexpected) = prev {
+                        let swapped = self.slots.replace(idx, Some(move unexpected))
+                        let _ = d.rollback_alloc_slot_id(self.table_id, slot_id, was_reused)
+                        if let Ok(Some(move back)) = swapped {
+                            return Err(AllocError[T] { kind: GcError.CorruptTable, value: move back })
+                        }
+                        assert_msg(false, "free slot unexpectedly occupied")
+                    }
+                },
+                Err(rejected) => {
+                    let _ = d.rollback_alloc_slot_id(self.table_id, slot_id, was_reused)
+                    match rejected.value {
+                        Some(move v) => {
+                            return Err(AllocError[T] { kind: GcError.CorruptTable, value: move v })
+                        },
+                        None => {
+                            assert_msg(false, "unreachable empty replace rejection")
+                        },
+                    }
+                },
+            }
+        }
+        d.commit_alloc_slot_id(self.table_id, slot_id)
+        d.record_logical_alloc()
+        return Ok(slot_id)
+    }
+
+    /// Zero-copy lexical read borrow of a slot payload (works for Copy and `@unique` T).
+    @effects_of(visit)
+    pub fn view_at[R](self, id: GcSlotId, visit: sync scoped @no_suspend fn(T) -> R) -> Option[R] {
+        let idx = id.raw as i64
+        if idx < 0 || idx >= self.slots.len() {
+            return None
+        }
+        let slice = self.slots.as_slice()
+        match slice[idx] {
+            Some(v) => {
+                return Some(visit(v))
+            },
+            None => {
+                return None
+            },
+        }
+    }
+
+    /// Context-passing zero-copy read view (avoids non-Copy mut closure captures).
+    @effects_of(visit)
+    pub fn view_at_ctx[C, R](
+        self,
+        id: GcSlotId,
+        mut ctx: C,
+        visit: sync scoped @no_suspend fn(mut C, T) -> R,
+    ) -> Option[R] {
+        let idx = id.raw as i64
+        if idx < 0 || idx >= self.slots.len() {
+            return None
+        }
+        let slice = self.slots.as_slice()
+        match slice[idx] {
+            Some(v) => {
+                return Some(visit(mut ctx, v))
+            },
+            None => {
+                return None
+            },
+        }
+    }
+
+    /// Phase-gated, barrier-aware mutable view of a live slot payload (Idle only, G6, G11).
+    @effects_of(visit)
+    pub fn view_mut_at[R](
+        mut self,
+        mut d: GcDriver,
+        id: GcSlotId,
+        visit: sync scoped @no_suspend fn(mut T) -> R,
+    ) -> Result[Option[R], GcError] {
+        d.check_table_binding(self.driver_id, self.table_id)?
+        if d.phase() != GcPhase.Idle {
+            return Err(GcError.InvalidPhase)
+        }
+        let idx = id.raw as i64
+        if idx < 0 || idx >= self.slots.len() {
+            return Ok(None)
+        }
+        if !d.is_slot_alive(self.reference(id)) {
+            return Ok(None)
+        }
+        d.prepare_mutation(self.reference(id))
+        let old_opt = self.slots.replace(idx, None) catch {
+            return Err(GcError.CorruptTable)
+        }
+        match old_opt {
+            Some(move val) => {
+                let mut v = move val
+                let result = visit(mut v)
+                let _ = self.slots.replace(idx, Some(move v))
+                return Ok(Some(result))
+            },
+            None => {
+                return Err(GcError.CorruptTable)
+            },
+        }
+    }
+
+    /// Context-passing, phase-gated, barrier-aware mutable view (Idle only, G6, G11).
+    @effects_of(visit)
+    pub fn view_mut_at_ctx[C, R](
+        mut self,
+        mut d: GcDriver,
+        id: GcSlotId,
+        mut ctx: C,
+        visit: sync scoped @no_suspend fn(mut C, mut T) -> R,
+    ) -> Result[Option[R], GcError] {
+        d.check_table_binding(self.driver_id, self.table_id)?
+        if d.phase() != GcPhase.Idle {
+            return Err(GcError.InvalidPhase)
+        }
+        let idx = id.raw as i64
+        if idx < 0 || idx >= self.slots.len() {
+            return Ok(None)
+        }
+        if !d.is_slot_alive(self.reference(id)) {
+            return Ok(None)
+        }
+        d.prepare_mutation(self.reference(id))
+        let old_opt = self.slots.replace(idx, None) catch {
+            return Err(GcError.CorruptTable)
+        }
+        match old_opt {
+            Some(move val) => {
+                let mut v = move val
+                let result = visit(mut ctx, mut v)
+                let _ = self.slots.replace(idx, Some(move v))
+                return Ok(Some(result))
+            },
+            None => {
+                return Err(GcError.CorruptTable)
+            },
+        }
+    }
+
+    /// Ticket-authorized mutable view strictly for clearing dead weak references during `WeakCleanup` (G1, G6).
+    @effects_of(visit)
+    pub fn view_mut_for_weak_cleanup[R](
+        mut self,
+        mut d: GcDriver,
+        ticket: WeakCleanupTicket,
+        id: GcSlotId,
+        visit: sync scoped @no_suspend fn(mut T) -> R,
+    ) -> Result[Option[R], GcError] {
+        d.check_table_binding(self.driver_id, self.table_id)?
+        d.validate_weak_cleanup_ticket(ticket)?
+        let idx = id.raw as i64
+        if idx < 0 || idx >= self.slots.len() {
+            return Ok(None)
+        }
+        if !d.is_marked(self.reference(id)) {
+            return Ok(None)
+        }
+        d.prepare_mutation(self.reference(id))
+        let old_opt = self.slots.replace(idx, None) catch {
+            return Err(GcError.CorruptTable)
+        }
+        match old_opt {
+            Some(move val) => {
+                let mut v = move val
+                let result = visit(mut v)
+                let _ = self.slots.replace(idx, Some(move v))
+                return Ok(Some(result))
+            },
+            None => {
+                return Err(GcError.CorruptTable)
+            },
+        }
+    }
+
+    /// Context-passing ticket-authorized mutable view strictly for `WeakCleanup` (G1, G6).
+    @effects_of(visit)
+    pub fn view_mut_for_weak_cleanup_ctx[C, R](
+        mut self,
+        mut d: GcDriver,
+        ticket: WeakCleanupTicket,
+        id: GcSlotId,
+        mut ctx: C,
+        visit: sync scoped @no_suspend fn(mut C, mut T) -> R,
+    ) -> Result[Option[R], GcError] {
+        d.check_table_binding(self.driver_id, self.table_id)?
+        d.validate_weak_cleanup_ticket(ticket)?
+        let idx = id.raw as i64
+        if idx < 0 || idx >= self.slots.len() {
+            return Ok(None)
+        }
+        if !d.is_marked(self.reference(id)) {
+            return Ok(None)
+        }
+        d.prepare_mutation(self.reference(id))
+        let old_opt = self.slots.replace(idx, None) catch {
+            return Err(GcError.CorruptTable)
+        }
+        match old_opt {
+            Some(move val) => {
+                let mut v = move val
+                let result = visit(mut ctx, mut v)
+                let _ = self.slots.replace(idx, Some(move v))
+                return Ok(Some(result))
+            },
+            None => {
+                return Err(GcError.CorruptTable)
+            },
+        }
+    }
+
+    /// Phase-gated, barrier-aware payload replacement returning the previous value (Idle only).
+    pub fn replace(
+        mut self,
+        mut d: GcDriver,
+        id: GcSlotId,
+        move value: T,
+    ) -> Result[T, AllocError[T]] {
+        d.check_table_binding(self.driver_id, self.table_id) catch err {
+            return Err(AllocError[T] { kind: err, value: move value })
+        }
+        if d.phase() != GcPhase.Idle {
+            return Err(AllocError[T] { kind: GcError.InvalidPhase, value: move value })
+        }
+        let idx = id.raw as i64
+        if idx < 0 || idx >= self.slots.len() || !d.is_slot_alive(self.reference(id)) {
+            return Err(AllocError[T] { kind: GcError.NotAlive, value: move value })
+        }
+        d.prepare_mutation(self.reference(id))
+        match self.slots.replace(idx, Some(move value)) {
+            Ok(old_opt) => {
+                match old_opt {
+                    Some(move old) => {
+                        return Ok(move old)
+                    },
+                    None => {
+                        assert_msg(false, "alive slot was vacant")
+                    },
+                }
+            },
+            Err(rejected) => {
+                match rejected.value {
+                    Some(move v) => {
+                        return Err(AllocError[T] { kind: GcError.CorruptTable, value: move v })
+                    },
+                    None => {
+                        assert_msg(false, "unreachable empty replace rejection")
+                    },
+                }
+            },
+        }
+    }
+
+    /// Verifies EVERY unmarked alive reclamation candidate has a present payload
+    /// BEFORE any destructive sweep mutation occurs (R2 P0-3).
+    fn validate_sweep_candidates(self, d: GcDriver, hw: u32) -> bool {
+        let mut i: u32 = 0
+        while i < hw {
+            let sid = GcSlotId.new(i)
+            if d.should_reclaim_in_sweep(self.table_id, sid) {
+                let idx = i as i64
+                if idx >= self.slots.len() {
+                    return false
+                }
+                let present = match self.slots.as_slice()[idx] {
+                    Some(_) => true,
+                    None => false,
+                }
+                if !present {
+                    return false
+                }
+            }
+            i += 1
+        }
+        return true
+    }
+
+    /// Reclaims every unmarked alive slot exactly once during `Sweeping` (G1, G2, G5, G6).
+    /// On corruption, aborts the sweep WITHOUT marking the table swept (R2 P0-3).
+    pub fn sweep(
+        mut self,
+        mut d: GcDriver,
+        release: fn(GcSlotId, T) -> void,
+    ) -> Result[SweepStats, GcError] {
+        d.check_table_binding(self.driver_id, self.table_id)?
+        let ticket = d.begin_table_sweep(self.table_id)?
+        let hw = d.table_high_water(self.table_id)
+        if !self.validate_sweep_candidates(d, hw) {
+            let _ = d.abort_table_sweep(move ticket)
+            return Err(GcError.CorruptTable)
+        }
+        let mut reclaimed: u32 = 0
+        let mut i: u32 = 0
+        while i < hw {
+            let sid = GcSlotId.new(i)
+            if d.should_reclaim_in_sweep(self.table_id, sid) {
+                let idx = i as i64
+                let old_opt = self.slots.replace(idx, None) catch {
+                    let _ = d.abort_table_sweep(move ticket)
+                    return Err(GcError.CorruptTable)
+                }
+                match old_opt {
+                    Some(move payload) => {
+                        release(sid, move payload)
+                    },
+                    None => {
+                        let _ = d.abort_table_sweep(move ticket)
+                        return Err(GcError.CorruptTable)
+                    },
+                }
+                d.reclaim_slot_in_sweep(ticket, sid) catch err {
+                    let _ = d.abort_table_sweep(move ticket)
+                    return Err(err)
+                }
+                reclaimed += 1
+            }
+            i += 1
+        }
+        match d.finish_table_sweep(move ticket) {
+            Ok(_) => {},
+            Err(err) => { return Err(err.kind) },
+        }
+        return Ok(SweepStats {
+            reclaimed_slots: reclaimed,
+            reclaimed_payload_bytes: 0,
+            released_capacity_bytes: 0,
+        })
+    }
+
+    /// Context-passing sweep variant for callers that avoid mutable closure captures.
+    @no_suspend
+    pub fn sweep_with_ctx[C](
+        mut self,
+        mut d: GcDriver,
+        mut ctx: C,
+        release: @no_suspend fn(mut C, GcSlotId, T) -> void,
+    ) -> Result[SweepStats, GcError] {
+        d.check_table_binding(self.driver_id, self.table_id)?
+        let ticket = d.begin_table_sweep(self.table_id)?
+        let hw = d.table_high_water(self.table_id)
+        if !self.validate_sweep_candidates(d, hw) {
+            let _ = d.abort_table_sweep(move ticket)
+            return Err(GcError.CorruptTable)
+        }
+        let mut reclaimed: u32 = 0
+        let mut i: u32 = 0
+        while i < hw {
+            let sid = GcSlotId.new(i)
+            if d.should_reclaim_in_sweep(self.table_id, sid) {
+                let idx = i as i64
+                let old_opt = self.slots.replace(idx, None) catch {
+                    let _ = d.abort_table_sweep(move ticket)
+                    return Err(GcError.CorruptTable)
+                }
+                match old_opt {
+                    Some(move payload) => {
+                        release(mut ctx, sid, move payload)
+                    },
+                    None => {
+                        let _ = d.abort_table_sweep(move ticket)
+                        return Err(GcError.CorruptTable)
+                    },
+                }
+                d.reclaim_slot_in_sweep(ticket, sid) catch err {
+                    let _ = d.abort_table_sweep(move ticket)
+                    return Err(err)
+                }
+                reclaimed += 1
+            }
+            i += 1
+        }
+        match d.finish_table_sweep(move ticket) {
+            Ok(_) => {},
+            Err(err) => { return Err(err.kind) },
+        }
+        return Ok(SweepStats {
+            reclaimed_slots: reclaimed,
+            reclaimed_payload_bytes: 0,
+            released_capacity_bytes: 0,
+        })
+    }
+
+    /// Default sweep that drops each unmarked payload in place.
+    pub fn sweep_drop(mut self, mut d: GcDriver) -> Result[SweepStats, GcError] {
+        d.check_table_binding(self.driver_id, self.table_id)?
+        let ticket = d.begin_table_sweep(self.table_id)?
+        let hw = d.table_high_water(self.table_id)
+        if !self.validate_sweep_candidates(d, hw) {
+            let _ = d.abort_table_sweep(move ticket)
+            return Err(GcError.CorruptTable)
+        }
+        let mut reclaimed: u32 = 0
+        let mut i: u32 = 0
+        while i < hw {
+            let sid = GcSlotId.new(i)
+            if d.should_reclaim_in_sweep(self.table_id, sid) {
+                let idx = i as i64
+                let old_opt = self.slots.replace(idx, None) catch {
+                    let _ = d.abort_table_sweep(move ticket)
+                    return Err(GcError.CorruptTable)
+                }
+                match old_opt {
+                    Some(_) => {},
+                    None => {
+                        let _ = d.abort_table_sweep(move ticket)
+                        return Err(GcError.CorruptTable)
+                    },
+                }
+                d.reclaim_slot_in_sweep(ticket, sid) catch err {
+                    let _ = d.abort_table_sweep(move ticket)
+                    return Err(err)
+                }
+                reclaimed += 1
+            }
+            i += 1
+        }
+        match d.finish_table_sweep(move ticket) {
+            Ok(_) => {},
+            Err(err) => { return Err(err.kind) },
+        }
+        return Ok(SweepStats {
+            reclaimed_slots: reclaimed,
+            reclaimed_payload_bytes: 0,
+            released_capacity_bytes: 0,
+        })
+    }
+}

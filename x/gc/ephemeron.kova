@@ -1,0 +1,101 @@
+//! Library-owned deferred conditional-edge buffer for ephemeron fixpoint solving (G2, G4).
+
+package x.gc
+
+import identity
+import std.collections.{Vec}
+
+@derive(BitwiseCopy)
+pub struct EphemeronEdge {
+    pub key: GcRef,
+    pub value: GcRef,
+}
+
+pub struct EphemeronBuffer {
+    edges: Vec[EphemeronEdge],
+    reserved_bytes: u64,
+    declared_capacity: u32,
+}
+
+impl EphemeronBuffer {
+    pub fn new() -> EphemeronBuffer {
+        return EphemeronBuffer {
+            edges: Vec[EphemeronEdge].new(),
+            reserved_bytes: 0,
+            declared_capacity: 0,
+        }
+    }
+
+    pub fn entry_bytes() -> u64 {
+        let s = builtin.size_of[EphemeronEdge]()
+        return if s > 0 { s as u64 } else { 16 }
+    }
+
+    pub fn len(self) -> u32 {
+        return self.edges.len() as u32
+    }
+
+    pub fn capacity(self) -> u32 {
+        return self.edges.capacity() as u32
+    }
+
+    pub fn declared_capacity(self) -> u32 {
+        return self.declared_capacity
+    }
+
+    pub fn retained_bytes(self) -> u64 {
+        return self.reserved_bytes
+    }
+
+    pub fn clear(mut self) -> void {
+        self.edges.clear()
+    }
+
+    pub fn planned_capacity(self, target_cap: u32) -> Result[u64, GcError] {
+        return planned_vec_growth(self.edges.capacity(), target_cap as i64)
+    }
+
+    pub fn try_reserve_total(mut self, target_cap: u32) -> Result[u64, GcError] {
+        let target = target_cap as i64
+        if target > self.edges.capacity() {
+            self.edges.try_reserve_total(target) catch {
+                return Err(GcError.AllocationFailed)
+            }
+        }
+        if target_cap > self.declared_capacity {
+            self.declared_capacity = target_cap
+        }
+        let new_bytes = checked_mul_u64(self.edges.capacity() as u64, EphemeronBuffer.entry_bytes())?
+        self.reserved_bytes = new_bytes
+        return Ok(new_bytes)
+    }
+
+    /// Zero-allocation submission of a conditional edge into pre-reserved capacity (G2).
+    pub fn push_reserved(mut self, key: GcRef, value: GcRef) -> Result[void, GcError] {
+        self.edges.push_reserved(EphemeronEdge { key: key, value: value }) catch {
+            return Err(GcError.CapacityExceeded)
+        }
+        return Ok(void)
+    }
+
+    pub fn get(self, index: u32) -> Option[EphemeronEdge] {
+        let idx = index as i64
+        if idx < 0 || idx >= self.edges.len() {
+            return None
+        }
+        return Some(self.edges.as_slice()[idx])
+    }
+
+    /// Overwrites `index` in place during zero-allocation compaction.
+    pub fn set_edge(mut self, index: u32, edge: EphemeronEdge) -> void {
+        let idx = index as i64
+        if idx >= 0 && idx < self.edges.len() {
+            let _ = self.edges.set(idx, edge)
+        }
+    }
+
+    /// Truncates logical length to `new_len` without releasing backing storage.
+    pub fn truncate(mut self, new_len: u32) -> void {
+        self.edges.truncate(new_len as i64)
+    }
+}
