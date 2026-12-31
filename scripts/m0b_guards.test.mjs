@@ -74,6 +74,52 @@ test("classifyFailure only marks expected 0.5.2 diagnostics as blocked_kova_052_
     timedOut: false,
     output: "anything",
   }), "fail");
+
+  // Panic / runtime trap / [FAIL] alongside expected diagnostic MUST be hard FAIL
+  for (const badSuffix of [
+    "keel runtime trap: index out of bounds",
+    "panic: unreachable",
+    "bash: kova: command not found",
+    "cat: foo: No such file or directory",
+    "[FAIL] regression_test",
+  ]) {
+    assert.equal(classifyFailure(SAMPLE_BLOCKED_SUITE, {
+      code: 1,
+      signal: null,
+      spawnError: null,
+      timedOut: false,
+      output: `x/script/atom.kova:6:1: [E0925] cannot import internal module \`std.internal.rt\`\n${badSuffix}\n`,
+    }), "fail", `must reject forbidden diagnostic: ${badSuffix}`);
+  }
+
+  // Exact full-output anchored fmt --check pattern matches clean drift only,
+  // rejecting unrelated errors that happen to contain the banner and filename.
+  const fmtSuite = {
+    id: "dwu_090_property_escape",
+    expectedStatus: "blocked_kova_052_port",
+    expectedDiagnosticRegex: "^==> Checking formatting\\r?\\n/[^\\r\\n]+/src/regexp/property_escape/case_fold_data\\.kova\\s*$",
+  };
+  assert.equal(classifyFailure(fmtSuite, {
+    code: 1,
+    signal: null,
+    spawnError: null,
+    timedOut: false,
+    output: "==> Checking formatting\n/tmp/repo/src/regexp/property_escape/case_fold_data.kova\n",
+  }), "blocked_kova_052_port");
+  assert.equal(classifyFailure(fmtSuite, {
+    code: 1,
+    signal: null,
+    spawnError: null,
+    timedOut: false,
+    output: "==> Checking formatting\nsome unrelated error referencing src/regexp/property_escape/case_fold_data.kova\n",
+  }), "fail");
+  assert.equal(classifyFailure(fmtSuite, {
+    code: 1,
+    signal: null,
+    spawnError: null,
+    timedOut: false,
+    output: "==> Checking formatting\n/tmp/repo/src/regexp/property_escape/case_fold_data.kova\nunexpected trailing error line\n",
+  }), "fail");
 });
 
 test("evaluateNodeResult rejects zero tests, missing summary, and skipped tests", () => {

@@ -114,6 +114,9 @@ function runNodeSuite(suite) {
   };
 }
 
+const DEFAULT_FORBIDDEN_DIAGNOSTIC_REGEX =
+  /runtime trap|panic|segmentation fault|bus error|command not found|No such file or directory|permission denied|\[FAIL\]|Assertion(?:Error| failed)|undefined symbol|ETIMEDOUT/i;
+
 function classifyFailure(suite, execution, opts = {}) {
   if (opts.strictKova) return "fail";
   if (suite.expectedStatus !== "blocked_kova_052_port") return "fail";
@@ -123,6 +126,16 @@ function classifyFailure(suite, execution, opts = {}) {
     return "fail";
   }
   const output = execution.output ?? "";
+  if (DEFAULT_FORBIDDEN_DIAGNOSTIC_REGEX.test(output)) {
+    return "fail";
+  }
+  if (typeof suite.forbiddenDiagnosticRegex === "string" && suite.forbiddenDiagnosticRegex.length > 0) {
+    try {
+      if (new RegExp(suite.forbiddenDiagnosticRegex, "i").test(output)) return "fail";
+    } catch {
+      return "fail";
+    }
+  }
   let pattern;
   try {
     pattern = new RegExp(suite.expectedDiagnosticRegex);

@@ -79,7 +79,7 @@
       "command": ["bash", "tests/dwu/090/run_tests.sh"],
       "expectedStatus": "blocked_kova_052_port",
       "errorCategory": "kova_052_fmt_drift",
-      "expectedDiagnosticRegex": "==> Checking formatting[\\s\\S]*src/regexp/property_escape/case_fold_data\\.kova",
+      "expectedDiagnosticRegex": "^==> Checking formatting\\r?\\n/[^\\r\\n]+/src/regexp/property_escape/case_fold_data\\.kova\\s*$",
       "reason": "src/regexp/property_escape/case_fold_data.kova fails Kova 0.5.2 fmt --check (and property_escape.kova imports std.internal.rt)"
     },
     {
@@ -88,7 +88,7 @@
       "command": ["bash", "tests/dwu/091/run_tests.sh"],
       "expectedStatus": "blocked_kova_052_port",
       "errorCategory": "kova_052_fmt_drift",
-      "expectedDiagnosticRegex": "==> Checking formatting[\\s\\S]*src/regexp/v_sets/casefold\\.kova",
+      "expectedDiagnosticRegex": "^==> Checking formatting\\r?\\n/[^\\r\\n]+/src/regexp/v_sets/casefold\\.kova\\s*$",
       "reason": "src/regexp/v_sets/casefold.kova fails Kova 0.5.2 fmt --check (and imports std.internal.rt)"
     },
     {
@@ -106,7 +106,7 @@
       "command": ["bash", "tests/dwu/093/run_tests.sh"],
       "expectedStatus": "blocked_kova_052_port",
       "errorCategory": "kova_052_fmt_drift",
-      "expectedDiagnosticRegex": "==> Checking formatting[\\s\\S]*src/builtins/url/unicode_normalization_data\\.kova",
+      "expectedDiagnosticRegex": "^==> Checking formatting\\r?\\n/[^\\r\\n]+/src/builtins/url/unicode_normalization_data\\.kova\\s*$",
       "reason": "src/builtins/url/unicode_normalization_data.kova fails Kova 0.5.2 fmt --check (and url_encoding.kova imports std.internal.rt)"
     },
     {
@@ -124,7 +124,7 @@
       "command": ["bash", "tests/dwu/113/run_tests.sh"],
       "expectedStatus": "blocked_kova_052_port",
       "errorCategory": "kova_052_fmt_drift",
-      "expectedDiagnosticRegex": "==> Checking formatting[\\s\\S]*src/regexp/grammar_gate/legacy_case\\.kova",
+      "expectedDiagnosticRegex": "^==> Checking formatting\\r?\\n/[^\\r\\n]+/src/regexp/grammar_gate/legacy_case\\.kova\\s*$",
       "reason": "Wrapper enforces skip-rejection & --sanitize=mem; blocked at fmt --check on src/regexp/grammar_gate/legacy_case.kova (and v_sets imports std.internal.rt)"
     },
     {
@@ -133,7 +133,7 @@
       "command": ["bash", "tests/dwu/114/run_tests.sh"],
       "expectedStatus": "blocked_kova_052_port",
       "errorCategory": "kova_052_fmt_drift",
-      "expectedDiagnosticRegex": "==> Checking shared-memory formatting[\\s\\S]*tests/shared_memory_test\\.kova",
+      "expectedDiagnosticRegex": "^==> Checking shared-memory formatting\\r?\\n/[^\\r\\n]+/tests/shared_memory_test\\.kova\\s*$",
       "reason": "tests/shared_memory_test.kova fails Kova 0.5.2 fmt --check (and SharedMemoryErrorKind requires PartialEq.eq)"
     },
     {
@@ -160,7 +160,7 @@
       "command": ["bash", "tests/dwu/117/run_tests.sh"],
       "expectedStatus": "blocked_kova_052_port",
       "errorCategory": "kova_052_fmt_drift",
-      "expectedDiagnosticRegex": "==> Checking formatting[\\s\\S]*src/builtins/structured_clone/structured_clone\\.kova",
+      "expectedDiagnosticRegex": "^==> Checking formatting\\r?\\n/[^\\r\\n]+/src/builtins/structured_clone/structured_clone\\.kova\\s*$",
       "reason": "src/builtins/structured_clone/structured_clone.kova fails Kova 0.5.2 fmt --check (and Vec[i64].destroy removed)"
     },
     {
@@ -178,7 +178,7 @@
       "command": ["bash", "tests/dwu/125/run_tests.sh"],
       "expectedStatus": "blocked_kova_052_port",
       "errorCategory": "kova_052_fmt_drift",
-      "expectedDiagnosticRegex": "==> Checking Atomics formatting[\\s\\S]*tests/wait_async_test\\.kova",
+      "expectedDiagnosticRegex": "^==> Checking Atomics formatting\\r?\\n/[^\\r\\n]+/tests/wait_async_test\\.kova\\s*$",
       "reason": "Wrapper enforces skip-rejection & --sanitize=mem; blocked at fmt --check on tests/wait_async_test.kova (and wait_async.kova imports std.internal.rt)"
     },
     {
