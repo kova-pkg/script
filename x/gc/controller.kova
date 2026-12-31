@@ -1,0 +1,562 @@
+//! Single authoritative memory budget controller with transactional reservations (G7, G8, G10).
+
+package x.gc
+
+import identity
+import stats
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum BudgetCategory {
+    SlotArray,
+    PayloadBytes,
+    HashIndex,
+    Worklist,
+    Metadata,
+    Ephemeron,
+    RootStack,
+    Auxiliary,
+}
+
+@unique
+pub struct Reservation {
+    controller_id: u64,
+    bytes: u64,
+    category: BudgetCategory,
+    active: bool,
+}
+
+impl Reservation {
+    pub fn bytes(self) -> u64 {
+        return self.bytes
+    }
+
+    pub fn category(self) -> BudgetCategory {
+        return self.category
+    }
+
+    pub fn is_active(self) -> bool {
+        return self.active
+    }
+}
+
+/// Recoverable error carrying an unconsumed `Reservation` (R2 P1-2).
+@unique
+pub struct ReservationError {
+    pub kind: GcError,
+    pub reservation: Reservation,
+}
+
+pub enum ReservationDecision {
+    Approved(Reservation),
+    NeedsEmergencyGc { required_bytes: u64 },
+    OutOfBudget { required_bytes: u64, limit_bytes: u64 },
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_at_or_above_pressure(retained: u64, limit: u64, pressure_percent: u32) -> bool {
+    if limit == 0 || pressure_percent == 0 {
+        return false
+    }
+    if pressure_percent >= 100 {
+        return retained >= limit
+    }
+    let p = pressure_percent as u64
+    let q = limit / 100
+    let r = limit % 100
+    let threshold = q * p + (r * p) / 100
+    return retained >= threshold
+}
+
+pub struct GcBudgetController {
+    controller_id: u64,
+    label_id: u64,
+    config: GcConfig,
+    retained_bytes: u64,
+    pending_bytes: u64,
+    live_bytes: u64,
+    peak_retained_bytes: u64,
+    slot_bytes: u64,
+    payload_bytes: u64,
+    index_bytes: u64,
+    metadata_bytes: u64,
+    worklist_bytes: u64,
+    ephemeron_bytes: u64,
+    root_stack_bytes: u64,
+    aux_bytes: u64,
+    allocation_count: u64,
+    allocs_since_gc: u64,
+    collections: u64,
+    emergency_collections: u64,
+    out_of_budget_count: u64,
+    last_marked_slots: u32,
+    last_reclaimed_slots: u32,
+    last_reclaimed_payload_bytes: u64,
+    last_released_capacity_bytes: u64,
+    last_ephemeron_rounds: u32,
+    last_weak_entries_cleared: u32,
+    next_gc_threshold: u64,
+    pressure_armed: bool,
+    pressure_pending: bool,
+    emergency_retry_active: bool,
+    collection_alloc_count: u64,
+}
+
+impl GcBudgetController {
+    /// Creates a budget controller with an unforgeable internal `controller_id` (R2 P0-1).
+    /// `label_id` is retained purely for diagnostic identification.
+    pub fn new(config: GcConfig, label_id: u64) -> GcBudgetController {
+        let unique_id = next_collector_domain_id()
+        let initial_threshold = config.min_gc_bytes
+        return GcBudgetController {
+            controller_id: unique_id,
+            label_id: label_id,
+            config: config,
+            retained_bytes: 0,
+            pending_bytes: 0,
+            live_bytes: 0,
+            peak_retained_bytes: 0,
+            slot_bytes: 0,
+            payload_bytes: 0,
+            index_bytes: 0,
+            metadata_bytes: 0,
+            worklist_bytes: 0,
+            ephemeron_bytes: 0,
+            root_stack_bytes: 0,
+            aux_bytes: 0,
+            allocation_count: 0,
+            allocs_since_gc: 0,
+            collections: 0,
+            emergency_collections: 0,
+            out_of_budget_count: 0,
+            last_marked_slots: 0,
+            last_reclaimed_slots: 0,
+            last_reclaimed_payload_bytes: 0,
+            last_released_capacity_bytes: 0,
+            last_ephemeron_rounds: 0,
+            last_weak_entries_cleared: 0,
+            next_gc_threshold: initial_threshold,
+            pressure_armed: true,
+            pressure_pending: false,
+            emergency_retry_active: false,
+            collection_alloc_count: 0,
+        }
+    }
+
+    pub fn controller_id(self) -> u64 {
+        return self.controller_id
+    }
+
+    pub fn label_id(self) -> u64 {
+        return self.label_id
+    }
+
+    pub fn config(self) -> GcConfig {
+        return self.config
+    }
+
+    pub fn retained_bytes(self) -> u64 {
+        return self.retained_bytes
+    }
+
+    pub fn pending_bytes(self) -> u64 {
+        return self.pending_bytes
+    }
+
+    pub fn live_bytes(self) -> u64 {
+        return self.live_bytes
+    }
+
+    pub fn next_gc_threshold(self) -> u64 {
+        return self.next_gc_threshold
+    }
+
+    pub fn hard_limit_bytes(self) -> u64 {
+        return self.config.hard_limit_bytes
+    }
+
+    pub fn try_reserve(mut self, bytes: u64) -> ReservationDecision {
+        return self.try_reserve_category(bytes, BudgetCategory.Auxiliary)
+    }
+
+    pub fn try_reserve_category(mut self, bytes: u64, category: BudgetCategory) -> ReservationDecision {
+        return self.try_reserve_with_retry(bytes, category, self.emergency_retry_active)
+    }
+
+    pub fn try_reserve_with_retry(
+        mut self,
+        bytes: u64,
+        category: BudgetCategory,
+        is_retry: bool,
+    ) -> ReservationDecision {
+        let used = match checked_add_u64(self.retained_bytes, self.pending_bytes) {
+            Ok(v) => v,
+            Err(_) => {
+                if is_retry {
+                    self.out_of_budget_count = saturating_add_u64(self.out_of_budget_count, 1)
+                    return ReservationDecision.OutOfBudget {
+                        required_bytes: bytes,
+                        limit_bytes: self.config.hard_limit_bytes,
+                    }
+                }
+                return ReservationDecision.NeedsEmergencyGc { required_bytes: bytes }
+            },
+        }
+        let projected = match checked_add_u64(used, bytes) {
+            Ok(v) => v,
+            Err(_) => {
+                if is_retry {
+                    self.out_of_budget_count = saturating_add_u64(self.out_of_budget_count, 1)
+                    return ReservationDecision.OutOfBudget {
+                        required_bytes: bytes,
+                        limit_bytes: self.config.hard_limit_bytes,
+                    }
+                }
+                return ReservationDecision.NeedsEmergencyGc { required_bytes: bytes }
+            },
+        }
+        if projected > self.config.hard_limit_bytes {
+            if is_retry {
+                self.out_of_budget_count = saturating_add_u64(self.out_of_budget_count, 1)
+                return ReservationDecision.OutOfBudget {
+                    required_bytes: bytes,
+                    limit_bytes: self.config.hard_limit_bytes,
+                }
+            }
+            return ReservationDecision.NeedsEmergencyGc { required_bytes: bytes }
+        }
+        self.pending_bytes = checked_add_u64(self.pending_bytes, bytes) catch {
+            if is_retry {
+                self.out_of_budget_count = saturating_add_u64(self.out_of_budget_count, 1)
+                return ReservationDecision.OutOfBudget {
+                    required_bytes: bytes,
+                    limit_bytes: self.config.hard_limit_bytes,
+                }
+            }
+            return ReservationDecision.NeedsEmergencyGc { required_bytes: bytes }
+        }
+        return ReservationDecision.Approved(Reservation {
+            controller_id: self.controller_id,
+            bytes: bytes,
+            category: category,
+            active: true,
+        })
+    }
+
+    pub fn begin_emergency_retry(mut self) -> Result[void, GcError] {
+        if self.emergency_retry_active {
+            self.out_of_budget_count = saturating_add_u64(self.out_of_budget_count, 1)
+            return Err(GcError.OutOfBudget)
+        }
+        self.emergency_retry_active = true
+        return Ok(void)
+    }
+
+    pub fn end_emergency_retry(mut self) -> void {
+        self.emergency_retry_active = false
+    }
+
+    pub fn is_emergency_retry_active(self) -> bool {
+        return self.emergency_retry_active
+    }
+
+    pub fn commit(mut self, move reservation: Reservation) -> Result[void, ReservationError] {
+        let mut res = move reservation
+        if !res.active || res.controller_id != self.controller_id {
+            return Err(ReservationError { kind: GcError.ForeignCollector, reservation: move res })
+        }
+        if res.bytes > self.pending_bytes {
+            return Err(ReservationError { kind: GcError.Overflow, reservation: move res })
+        }
+        let bytes = res.bytes
+        let cat = res.category
+        let new_retained = checked_add_u64(self.retained_bytes, bytes) catch err {
+            self.pending_bytes -= bytes
+            res.active = false
+            return Err(ReservationError { kind: err, reservation: move res })
+        }
+        self.pending_bytes -= bytes
+        self.retained_bytes = new_retained
+        if self.retained_bytes > self.peak_retained_bytes {
+            self.peak_retained_bytes = self.retained_bytes
+        }
+        self.add_category(cat, bytes)
+        self.allocation_count = saturating_add_u64(self.allocation_count, 1)
+        self.allocs_since_gc = saturating_add_u64(self.allocs_since_gc, 1)
+        self.update_pressure_edge()
+        res.active = false
+        return Ok(void)
+    }
+
+    /// Commits `actual_bytes` (releasing any unused slack back from `pending_bytes`)
+    /// without cancelling and re-reserving. If `actual_bytes > reservation.bytes`,
+    /// checks the extra delta against `hard_limit_bytes` with `is_retry`, routing
+    /// ANY overflow through the same pending-release failure path so pending bytes
+    /// can never leak (R2 P1-5).
+    pub fn adjust_and_commit(
+        mut self,
+        move reservation: Reservation,
+        actual_bytes: u64,
+        is_retry: bool,
+    ) -> Result[void, ReservationError] {
+        let mut res = move reservation
+        if !res.active || res.controller_id != self.controller_id {
+            return Err(ReservationError { kind: GcError.ForeignCollector, reservation: move res })
+        }
+        if res.bytes > self.pending_bytes {
+            return Err(ReservationError { kind: GcError.Overflow, reservation: move res })
+        }
+        let reserved = res.bytes
+        let cat = res.category
+        if actual_bytes <= reserved {
+            let new_retained = checked_add_u64(self.retained_bytes, actual_bytes) catch err {
+                self.pending_bytes -= reserved
+                res.active = false
+                return Err(ReservationError { kind: err, reservation: move res })
+            }
+            self.pending_bytes -= reserved
+            self.retained_bytes = new_retained
+        } else {
+            let extra = actual_bytes - reserved
+            let used = checked_add_u64(self.retained_bytes, self.pending_bytes) catch {
+                self.pending_bytes -= reserved
+                res.active = false
+                if is_retry {
+                    self.out_of_budget_count = saturating_add_u64(self.out_of_budget_count, 1)
+                    return Err(ReservationError { kind: GcError.OutOfBudget, reservation: move res })
+                }
+                return Err(ReservationError { kind: GcError.NeedsEmergencyGc, reservation: move res })
+            }
+            let projected = checked_add_u64(used, extra) catch {
+                self.pending_bytes -= reserved
+                res.active = false
+                if is_retry {
+                    self.out_of_budget_count = saturating_add_u64(self.out_of_budget_count, 1)
+                    return Err(ReservationError { kind: GcError.OutOfBudget, reservation: move res })
+                }
+                return Err(ReservationError { kind: GcError.NeedsEmergencyGc, reservation: move res })
+            }
+            if projected > self.config.hard_limit_bytes {
+                self.pending_bytes -= reserved
+                res.active = false
+                if is_retry {
+                    self.out_of_budget_count = saturating_add_u64(self.out_of_budget_count, 1)
+                    return Err(ReservationError { kind: GcError.OutOfBudget, reservation: move res })
+                }
+                return Err(ReservationError { kind: GcError.NeedsEmergencyGc, reservation: move res })
+            }
+            let new_retained = checked_add_u64(self.retained_bytes, actual_bytes) catch {
+                self.pending_bytes -= reserved
+                res.active = false
+                if is_retry {
+                    self.out_of_budget_count = saturating_add_u64(self.out_of_budget_count, 1)
+                    return Err(ReservationError { kind: GcError.OutOfBudget, reservation: move res })
+                }
+                return Err(ReservationError { kind: GcError.NeedsEmergencyGc, reservation: move res })
+            }
+            self.pending_bytes -= reserved
+            self.retained_bytes = new_retained
+        }
+        if self.retained_bytes > self.peak_retained_bytes {
+            self.peak_retained_bytes = self.retained_bytes
+        }
+        self.add_category(cat, actual_bytes)
+        if actual_bytes > 0 {
+            self.allocation_count = saturating_add_u64(self.allocation_count, 1)
+            self.allocs_since_gc = saturating_add_u64(self.allocs_since_gc, 1)
+        }
+        self.update_pressure_edge()
+        res.active = false
+        return Ok(void)
+    }
+
+    pub fn cancel(mut self, move reservation: Reservation) -> Result[void, ReservationError] {
+        let mut res = move reservation
+        if !res.active || res.controller_id != self.controller_id {
+            return Err(ReservationError { kind: GcError.ForeignCollector, reservation: move res })
+        }
+        if res.bytes > self.pending_bytes {
+            return Err(ReservationError { kind: GcError.Overflow, reservation: move res })
+        }
+        self.pending_bytes -= res.bytes
+        res.active = false
+        return Ok(void)
+    }
+
+    pub fn release(mut self, bytes: u64) -> Result[void, GcError] {
+        return self.release_category(bytes, BudgetCategory.Auxiliary)
+    }
+
+    pub fn release_category(mut self, bytes: u64, category: BudgetCategory) -> Result[void, GcError] {
+        if bytes > self.retained_bytes {
+            return Err(GcError.Overflow)
+        }
+        self.retained_bytes -= bytes
+        self.sub_category(category, bytes)
+        if !is_at_or_above_pressure(
+            self.retained_bytes,
+            self.config.hard_limit_bytes,
+            self.config.normalized_pressure_percent(),
+        ) {
+            self.pressure_armed = true
+            self.pressure_pending = false
+        }
+        return Ok(void)
+    }
+
+    pub fn add_live_bytes(mut self, bytes: u64) -> Result[void, GcError] {
+        self.live_bytes = checked_add_u64(self.live_bytes, bytes)?
+        return Ok(void)
+    }
+
+    pub fn sub_live_bytes(mut self, bytes: u64) -> Result[void, GcError] {
+        if bytes > self.live_bytes {
+            self.live_bytes = 0
+            return Ok(void)
+        }
+        self.live_bytes -= bytes
+        return Ok(void)
+    }
+
+    pub fn record_logical_alloc(mut self) -> void {
+        self.allocation_count = saturating_add_u64(self.allocation_count, 1)
+        self.allocs_since_gc = saturating_add_u64(self.allocs_since_gc, 1)
+    }
+
+    pub fn record_collection_alloc(mut self) -> void {
+        self.collection_alloc_count = saturating_add_u64(self.collection_alloc_count, 1)
+    }
+
+    pub fn should_collect(self) -> Option[GcReason] {
+        if self.pressure_pending {
+            return Some(GcReason.Pressure)
+        }
+        if self.next_gc_threshold > 0 && self.retained_bytes >= self.next_gc_threshold {
+            return Some(GcReason.AdaptiveThreshold)
+        }
+        if self.config.allocation_trigger > 0 && self.allocs_since_gc >= self.config.allocation_trigger {
+            return Some(GcReason.AllocationCount)
+        }
+        return None
+    }
+
+    pub fn clear_pressure_pending(mut self) -> void {
+        self.pressure_pending = false
+    }
+
+    pub fn finish_collection(mut self, cycle: CycleStats) -> void {
+        self.collections = saturating_add_u64(self.collections, 1)
+        if cycle.emergency {
+            self.emergency_collections = saturating_add_u64(self.emergency_collections, 1)
+        }
+        self.allocs_since_gc = 0
+        self.live_bytes = cycle.live_bytes
+        self.last_marked_slots = cycle.marked_slots
+        self.last_reclaimed_slots = cycle.reclaimed_slots
+        self.last_reclaimed_payload_bytes = cycle.reclaimed_payload_bytes
+        self.last_released_capacity_bytes = cycle.released_capacity_bytes
+        self.last_ephemeron_rounds = cycle.ephemeron_rounds
+        self.last_weak_entries_cleared = cycle.weak_entries_cleared
+        let half_live = cycle.live_bytes / 2
+        let allowance = if self.config.min_gc_bytes > half_live {
+            self.config.min_gc_bytes
+        } else {
+            half_live
+        }
+        self.next_gc_threshold = saturating_add_u64(self.retained_bytes, allowance)
+        self.pressure_pending = false
+        if !is_at_or_above_pressure(
+            self.retained_bytes,
+            self.config.hard_limit_bytes,
+            self.config.normalized_pressure_percent(),
+        ) {
+            self.pressure_armed = true
+        }
+    }
+
+    pub fn stats(self) -> GcStats {
+        return GcStats {
+            retained_bytes: self.retained_bytes,
+            pending_bytes: self.pending_bytes,
+            live_bytes: self.live_bytes,
+            peak_retained_bytes: self.peak_retained_bytes,
+            slot_bytes: self.slot_bytes,
+            payload_bytes: self.payload_bytes,
+            index_bytes: self.index_bytes,
+            metadata_bytes: self.metadata_bytes,
+            worklist_bytes: self.worklist_bytes,
+            ephemeron_bytes: self.ephemeron_bytes,
+            root_stack_bytes: self.root_stack_bytes,
+            aux_bytes: self.aux_bytes,
+            allocation_count: self.allocation_count,
+            collections: self.collections,
+            emergency_collections: self.emergency_collections,
+            out_of_budget_count: self.out_of_budget_count,
+            last_marked_slots: self.last_marked_slots,
+            last_reclaimed_slots: self.last_reclaimed_slots,
+            last_reclaimed_payload_bytes: self.last_reclaimed_payload_bytes,
+            last_released_capacity_bytes: self.last_released_capacity_bytes,
+            last_ephemeron_rounds: self.last_ephemeron_rounds,
+            last_weak_entries_cleared: self.last_weak_entries_cleared,
+            next_gc_threshold: self.next_gc_threshold,
+            pressure_armed: self.pressure_armed,
+            collection_alloc_count: self.collection_alloc_count,
+        }
+    }
+
+    fn update_pressure_edge(mut self) -> void {
+        let pct = self.config.normalized_pressure_percent()
+        if is_at_or_above_pressure(self.retained_bytes, self.config.hard_limit_bytes, pct) {
+            if self.pressure_armed {
+                self.pressure_pending = true
+                self.pressure_armed = false
+            }
+        } else {
+            self.pressure_armed = true
+            self.pressure_pending = false
+        }
+    }
+
+    fn add_category(mut self, cat: BudgetCategory, bytes: u64) -> void {
+        match cat {
+            BudgetCategory.SlotArray => { self.slot_bytes = saturating_add_u64(self.slot_bytes, bytes) },
+            BudgetCategory.PayloadBytes => { self.payload_bytes = saturating_add_u64(self.payload_bytes, bytes) },
+            BudgetCategory.HashIndex => { self.index_bytes = saturating_add_u64(self.index_bytes, bytes) },
+            BudgetCategory.Worklist => { self.worklist_bytes = saturating_add_u64(self.worklist_bytes, bytes) },
+            BudgetCategory.Metadata => { self.metadata_bytes = saturating_add_u64(self.metadata_bytes, bytes) },
+            BudgetCategory.Ephemeron => { self.ephemeron_bytes = saturating_add_u64(self.ephemeron_bytes, bytes) },
+            BudgetCategory.RootStack => { self.root_stack_bytes = saturating_add_u64(self.root_stack_bytes, bytes) },
+            BudgetCategory.Auxiliary => { self.aux_bytes = saturating_add_u64(self.aux_bytes, bytes) },
+        }
+    }
+
+    fn sub_category(mut self, cat: BudgetCategory, bytes: u64) -> void {
+        match cat {
+            BudgetCategory.SlotArray => {
+                self.slot_bytes = if bytes > self.slot_bytes { 0 } else { self.slot_bytes - bytes }
+            },
+            BudgetCategory.PayloadBytes => {
+                self.payload_bytes = if bytes > self.payload_bytes { 0 } else { self.payload_bytes - bytes }
+            },
+            BudgetCategory.HashIndex => {
+                self.index_bytes = if bytes > self.index_bytes { 0 } else { self.index_bytes - bytes }
+            },
+            BudgetCategory.Worklist => {
+                self.worklist_bytes = if bytes > self.worklist_bytes { 0 } else { self.worklist_bytes - bytes }
+            },
+            BudgetCategory.Metadata => {
+                self.metadata_bytes = if bytes > self.metadata_bytes { 0 } else { self.metadata_bytes - bytes }
+            },
+            BudgetCategory.Ephemeron => {
+                self.ephemeron_bytes = if bytes > self.ephemeron_bytes { 0 } else { self.ephemeron_bytes - bytes }
+            },
+            BudgetCategory.RootStack => {
+                self.root_stack_bytes = if bytes > self.root_stack_bytes { 0 } else { self.root_stack_bytes - bytes }
+            },
+            BudgetCategory.Auxiliary => {
+                self.aux_bytes = if bytes > self.aux_bytes { 0 } else { self.aux_bytes - bytes }
+            },
+        }
+    }
+}

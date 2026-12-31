@@ -21,6 +21,7 @@ pub const TAG_BIGINT: u8 = 7
 pub const TAG_OBJECT: u8 = 8
 pub const TAG_EXTERNAL: u8 = 9
 pub const TAG_UNINITIALIZED: u8 = 10
+pub const TAG_HEAP_STR: u8 = 11
 
 // Pure-value IEEE-754 binary64 <-> i64 bit pattern conversion via native bitcast.
 pub fn f64_to_bits(value: f64) -> i64 {
@@ -170,6 +171,10 @@ impl ScriptValue {
         return ScriptValue { tag: TAG_STRING, flags: 0, extra: 0, aux: atom_id, payload: atom_id as i64 }
     }
 
+    pub fn from_heap_str(str_id: u32) -> ScriptValue {
+        return ScriptValue { tag: TAG_HEAP_STR, flags: 0, extra: 0, aux: str_id, payload: str_id as i64 }
+    }
+
     pub fn from_symbol(sym_id: u32) -> ScriptValue {
         return ScriptValue { tag: TAG_SYMBOL, flags: 0, extra: 0, aux: sym_id, payload: sym_id as i64 }
     }
@@ -213,7 +218,10 @@ impl ScriptValue {
     pub fn is_int(self) -> bool { return self.tag == TAG_INT }
     pub fn is_float(self) -> bool { return self.tag == TAG_FLOAT }
     pub fn is_number(self) -> bool { return self.tag == TAG_INT || self.tag == TAG_FLOAT }
-    pub fn is_string(self) -> bool { return self.tag == TAG_STRING }
+    pub fn is_atom_string(self) -> bool { return self.tag == TAG_STRING }
+    pub fn is_heap_string(self) -> bool { return self.tag == TAG_HEAP_STR }
+    pub fn is_string(self) -> bool { return self.tag == TAG_STRING || self.tag == TAG_HEAP_STR }
+    pub fn heap_str_id(self) -> u32 { return self.aux }
     pub fn is_symbol(self) -> bool { return self.tag == TAG_SYMBOL }
     pub fn is_bigint(self) -> bool { return self.tag == TAG_BIGINT }
     pub fn is_object(self) -> bool { return self.tag == TAG_OBJECT }

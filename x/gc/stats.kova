@@ -1,0 +1,115 @@
+//! Configuration and telemetry structs for `x.gc`.
+
+package x.gc
+
+@derive(BitwiseCopy)
+pub struct GcConfig {
+    pub hard_limit_bytes: u64,
+    pub min_gc_bytes: u64,
+    pub allocation_trigger: u64,
+    pub pressure_percent: u32,
+}
+
+impl GcConfig {
+    pub fn default_with_limit(hard_limit_bytes: u64) -> GcConfig {
+        let min_bytes: u64 = 4096
+        let effective_min = if min_bytes < hard_limit_bytes { min_bytes } else { hard_limit_bytes }
+        return GcConfig {
+            hard_limit_bytes: hard_limit_bytes,
+            min_gc_bytes: effective_min,
+            allocation_trigger: 1024,
+            pressure_percent: 80,
+        }
+    }
+
+    pub fn normalized_pressure_percent(self) -> u32 {
+        if self.pressure_percent > 100 {
+            return 100
+        }
+        return self.pressure_percent
+    }
+}
+
+@derive(BitwiseCopy)
+pub struct SweepStats {
+    pub reclaimed_slots: u32,
+    pub reclaimed_payload_bytes: u64,
+    pub released_capacity_bytes: u64,
+}
+
+impl SweepStats {
+    pub fn empty() -> SweepStats {
+        return SweepStats {
+            reclaimed_slots: 0,
+            reclaimed_payload_bytes: 0,
+            released_capacity_bytes: 0,
+        }
+    }
+}
+
+@derive(BitwiseCopy)
+pub struct WeakCleanupStats {
+    pub cleared_entries: u32,
+}
+
+impl WeakCleanupStats {
+    pub fn empty() -> WeakCleanupStats {
+        return WeakCleanupStats { cleared_entries: 0 }
+    }
+}
+
+@derive(BitwiseCopy)
+pub struct CycleStats {
+    pub live_bytes: u64,
+    pub marked_slots: u32,
+    pub reclaimed_slots: u32,
+    pub reclaimed_payload_bytes: u64,
+    pub released_capacity_bytes: u64,
+    pub ephemeron_rounds: u32,
+    pub weak_entries_cleared: u32,
+    pub emergency: bool,
+}
+
+impl CycleStats {
+    pub fn empty() -> CycleStats {
+        return CycleStats {
+            live_bytes: 0,
+            marked_slots: 0,
+            reclaimed_slots: 0,
+            reclaimed_payload_bytes: 0,
+            released_capacity_bytes: 0,
+            ephemeron_rounds: 0,
+            weak_entries_cleared: 0,
+            emergency: false,
+        }
+    }
+}
+
+@derive(BitwiseCopy)
+pub struct GcStats {
+    pub retained_bytes: u64,
+    pub pending_bytes: u64,
+    pub live_bytes: u64,
+    pub peak_retained_bytes: u64,
+    pub slot_bytes: u64,
+    pub payload_bytes: u64,
+    pub index_bytes: u64,
+    pub metadata_bytes: u64,
+    pub worklist_bytes: u64,
+    pub ephemeron_bytes: u64,
+    pub root_stack_bytes: u64,
+    pub aux_bytes: u64,
+    pub allocation_count: u64,
+    pub collections: u64,
+    pub emergency_collections: u64,
+    pub out_of_budget_count: u64,
+    pub last_marked_slots: u32,
+    pub last_reclaimed_slots: u32,
+    pub last_reclaimed_payload_bytes: u64,
+    pub last_released_capacity_bytes: u64,
+    pub last_ephemeron_rounds: u32,
+    pub last_weak_entries_cleared: u32,
+    pub next_gc_threshold: u64,
+    pub pressure_armed: bool,
+    pub collection_alloc_count: u64,
+}

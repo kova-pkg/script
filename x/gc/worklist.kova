@@ -1,0 +1,79 @@
+//! Pre-accounted, bounded, iterative tagged mark worklist (G2).
+
+package x.gc
+
+import identity
+import std.collections.{Vec}
+
+pub struct MarkWorklist {
+    queue: Vec[GcRef],
+    reserved_bytes: u64,
+}
+
+impl MarkWorklist {
+    pub fn new() -> MarkWorklist {
+        return MarkWorklist {
+            queue: Vec[GcRef].new(),
+            reserved_bytes: 0,
+        }
+    }
+
+    pub fn entry_bytes() -> u64 {
+        let s = builtin.size_of[GcRef]()
+        return if s > 0 { s as u64 } else { 8 }
+    }
+
+    pub fn len(self) -> u32 {
+        return self.queue.len() as u32
+    }
+
+    pub fn capacity(self) -> u32 {
+        return self.queue.capacity() as u32
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.queue.is_empty()
+    }
+
+    pub fn retained_bytes(self) -> u64 {
+        return self.reserved_bytes
+    }
+
+    pub fn clear(mut self) -> void {
+        self.queue.clear()
+    }
+
+    /// Computes required retained byte count if backing capacity grows to fit `target_cap`.
+    /// Returns `Ok(0)` when current capacity already satisfies `target_cap`.
+    pub fn planned_capacity(self, target_cap: u32) -> Result[u64, GcError] {
+        return planned_vec_growth(self.queue.capacity(), target_cap as i64)
+    }
+
+    /// Performs fallible backing growth to at least `target_cap`.
+    /// Updates `reserved_bytes` to reflect the authoritative backing capacity.
+    pub fn try_reserve_total(mut self, target_cap: u32) -> Result[u64, GcError] {
+        let target = target_cap as i64
+        if target <= self.queue.capacity() {
+            return Ok(self.reserved_bytes)
+        }
+        self.queue.try_reserve_total(target) catch {
+            return Err(GcError.AllocationFailed)
+        }
+        let new_bytes = checked_mul_u64(self.queue.capacity() as u64, MarkWorklist.entry_bytes())?
+        self.reserved_bytes = new_bytes
+        return Ok(new_bytes)
+    }
+
+    /// Zero-allocation push into pre-reserved storage (G2).
+    pub fn push_reserved(mut self, reference: GcRef) -> Result[void, GcError] {
+        self.queue.push_reserved(reference) catch {
+            return Err(GcError.CapacityExceeded)
+        }
+        return Ok(void)
+    }
+
+    /// Zero-allocation LIFO pop (iterative DFS marking).
+    pub fn pop(mut self) -> Option[GcRef] {
+        return self.queue.pop()
+    }
+}

@@ -33,20 +33,22 @@ extern "C" fn copysign(magnitude: f64, sign: f64) -> f64
 // ============================================================================
 
 pub fn alloc_map_like(mut vm: RegisterVm, is_set: bool, is_weak: bool, init_arg: ScriptValue) -> Result[ScriptValue, ScriptError] {
-    let midx = vm.realm.maps.len() as u32
-    let proto_slot = if is_set {
-        if is_weak { CNT_PROTO_WEAKSET } else { CNT_PROTO_SET }
-    } else {
-        if is_weak { CNT_PROTO_WEAKMAP } else { CNT_PROTO_MAP }
-    }
-    let oid = vm.realm.alloc_object_with_proto(vm.realm.counter(proto_slot), EXOTIC_MAP, midx)?
-    vm.realm.maps.push(OrderedMapCell {
+    let midx = vm.realm.alloc_map_slot(OrderedMapCell {
         is_set: is_set,
         is_weak: is_weak,
         entries: Vec[MapPair].new(),
         live_len: 0,
         active_iters: 0,
     })
+    let proto_slot = if is_set {
+        if is_weak { CNT_PROTO_WEAKSET } else { CNT_PROTO_SET }
+    } else {
+        if is_weak { CNT_PROTO_WEAKMAP } else { CNT_PROTO_MAP }
+    }
+    let oid = vm.realm.alloc_object_with_proto(vm.realm.counter(proto_slot), EXOTIC_MAP, midx) catch err {
+        let _ = vm.realm.release_exotic_side_slot(EXOTIC_MAP, midx as i64)
+        return Err(err)
+    }
     let map_val = ScriptValue.from_object(oid)
     if !init_arg.is_nullish() {
         let _pin_ml = vm.realm.pinned_roots.len()
@@ -82,11 +84,11 @@ pub fn check_weak_key(mut vm: RegisterVm, key: ScriptValue) -> Result[void, Scri
     return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Invalid value used as weak collection key"))
 }
 
-pub fn map_find_index(mc: OrderedMapCell, key: ScriptValue) -> i64 {
+pub fn map_find_index_in_realm(realm: x.script.Realm, mc: OrderedMapCell, key: ScriptValue) -> i64 {
     let mut i = 0
     while i < mc.entries.len() {
         let p = mc.entries.iter_get(i)
-        if p.alive && p.key.same_value_zero(key) {
+        if p.alive && realm.val_same_value_zero(p.key, key) {
             return i
         }
         i += 1
@@ -107,7 +109,7 @@ pub fn map_cell_put(mut vm: RegisterVm, obj_id: u32, mut key: ScriptValue, val: 
     if key.is_number() && key.as_f64() == 0.0 {
         key = ScriptValue.from_i64(0)
     }
-    let idx = map_find_index(vm.realm.maps.as_slice()[exotic_idx], key)
+    let idx = map_find_index_in_realm(vm.realm, vm.realm.maps.as_slice()[exotic_idx], key)
     if idx >= 0 {
         let existing_key = vm.realm.maps.as_slice()[exotic_idx].entries.as_slice()[idx].key
         let _ = vm.realm.maps.as_mut_slice()[exotic_idx].entries.set(idx, MapPair { alive: true, key: existing_key, val: val })
@@ -124,7 +126,7 @@ pub fn map_cell_get(mut vm: RegisterVm, obj_id: u32, key: ScriptValue) -> Result
     if exotic_kind != EXOTIC_MAP {
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Method requires a Map or Set receiver"))
     }
-    let idx = map_find_index(vm.realm.maps.as_slice()[exotic_idx], key)
+    let idx = map_find_index_in_realm(vm.realm, vm.realm.maps.as_slice()[exotic_idx], key)
     if idx < 0 { return Ok(None) }
     return Ok(Some(vm.realm.maps.as_slice()[exotic_idx].entries.as_slice()[idx].val))
 }
@@ -135,7 +137,7 @@ pub fn map_cell_delete(mut vm: RegisterVm, obj_id: u32, key: ScriptValue) -> Res
     if exotic_kind != EXOTIC_MAP {
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Method requires a Map or Set receiver"))
     }
-    let idx = map_find_index(vm.realm.maps.as_slice()[exotic_idx], key)
+    let idx = map_find_index_in_realm(vm.realm, vm.realm.maps.as_slice()[exotic_idx], key)
     if idx < 0 { return Ok(false) }
     let _ = vm.realm.maps.as_mut_slice()[exotic_idx].entries.set(idx, MapPair { alive: false, key: ScriptValue.undefined(), val: ScriptValue.undefined() })
     vm.realm.maps.as_mut_slice()[exotic_idx].live_len -= 1
@@ -171,7 +173,7 @@ fn map_find_index_live(vm: RegisterVm, set_idx: i64, key: ScriptValue) -> i64 {
     let mut i = 0
     while i < entries.len() {
         let p = entries[i]
-        if p.alive && p.key.same_value_zero(key) {
+        if p.alive && vm.realm.val_same_value_zero(p.key, key) {
             return i
         }
         i += 1
@@ -298,18 +300,34 @@ pub fn exec_set_algebra(mut vm: RegisterVm, bid: i64, set_idx: i64, other: SetLi
 // ============================================================================
 
 pub fn alloc_iterator_obj(mut vm: RegisterVm, move cell: IteratorCell) -> Result[ScriptValue, ScriptError] {
-    let idx = vm.realm.iterators.len() as u32
+    let _pin_it = vm.realm.pinned_roots.len()
+    defer { while vm.realm.pinned_roots.len() > _pin_it { let _ = vm.realm.pinned_roots.pop() } }
+    if cell.target.is_object() || cell.target.is_heap_string() { vm.realm.pinned_roots.push(cell.target) }
+    if cell.fn_val.is_object() || cell.fn_val.is_heap_string() { vm.realm.pinned_roots.push(cell.fn_val) }
+    if cell.inner_iter.is_object() || cell.inner_iter.is_heap_string() { vm.realm.pinned_roots.push(cell.inner_iter) }
+    let mut _si = 0
+    while _si < cell.sources.len() {
+        let _sv = cell.sources.iter_get(_si)
+        if _sv.is_object() || _sv.is_heap_string() { vm.realm.pinned_roots.push(_sv) }
+        _si += 1
+    }
+    let kind_saved = cell.kind
+    let target_saved = cell.target
+    let idx = vm.realm.alloc_iterator_slot(move cell)
     let proto_id = vm.realm.counter(CNT_PROTO_ITERATOR)
-    let oid = vm.realm.alloc_object_with_proto(proto_id, EXOTIC_ITERATOR, idx)?
-    if (cell.kind == ITER_MAP_ENTRIES || cell.kind == ITER_MAP_KEYS ||
-        cell.kind == ITER_MAP_VALUES || cell.kind == ITER_SET_VALUES) && cell.target.is_object() {
-        let tid = cell.target.obj_id() as i64
+    let oid = vm.realm.alloc_object_with_proto(proto_id, EXOTIC_ITERATOR, idx) catch err {
+        vm.realm.iterators.as_mut_slice()[idx as i64].done = true
+        let _ = vm.realm.release_exotic_side_slot(EXOTIC_ITERATOR, idx as i64)
+        return Err(err)
+    }
+    if (kind_saved == ITER_MAP_ENTRIES || kind_saved == ITER_MAP_KEYS ||
+        kind_saved == ITER_MAP_VALUES || kind_saved == ITER_SET_VALUES) && target_saved.is_object() {
+        let tid = target_saved.obj_id() as i64
         if vm.realm.objects.as_slice()[tid].exotic_kind == EXOTIC_MAP {
             let midx = vm.realm.objects.as_slice()[tid].exotic_idx as i64
             vm.realm.maps.as_mut_slice()[midx].active_iters += 1
         }
     }
-    vm.realm.iterators.push(move cell)
     return Ok(ScriptValue.from_object(oid))
 }
 
@@ -394,7 +412,7 @@ pub fn step_exotic_iterator(mut vm: RegisterVm, iter_oid: u32) -> Result[IterSte
     }
 
     if it_kind == ITER_STRING_CHARS {
-        let s = vm.realm.atoms.resolve(it_target.atom_id())
+        let s = vm.realm.str_val(it_target)
         let slen = unsafe { keel_str_byte_len(s) }
         let cur_idx = vm.realm.iterators.as_slice()[it_idx].index
         if cur_idx >= slen {
@@ -677,20 +695,22 @@ pub fn alloc_array_buffer(mut vm: RegisterVm, byte_len: i64, max_len: i64, resiz
     }
     vm.realm.reserve_arena_bytes(byte_len)?
     vm.charge_fuel(1 + byte_len / 4096)?
-    let bidx = vm.realm.buffers.len() as u32
-    let oid = vm.realm.alloc_object_with_proto(vm.realm.counter(CNT_PROTO_ARRAYBUFFER), EXOTIC_ARRAY_BUFFER, bidx)?
     let mut bytes = Vec[u8].with_capacity(byte_len)
     let mut i = 0
     while i < byte_len {
         bytes.push(0)
         i += 1
     }
-    vm.realm.buffers.push(ArrayBufferCell {
+    let bidx = vm.realm.alloc_buffer_slot(ArrayBufferCell {
         bytes: bytes,
         max_byte_len: if resizable { max_len } else { byte_len },
         resizable: resizable,
         detached: false,
     })
+    let oid = vm.realm.alloc_object_with_proto(vm.realm.counter(CNT_PROTO_ARRAYBUFFER), EXOTIC_ARRAY_BUFFER, bidx) catch err {
+        let _ = vm.realm.release_exotic_side_slot(EXOTIC_ARRAY_BUFFER, bidx as i64)
+        return Err(err)
+    }
     return Ok(oid)
 }
 
@@ -713,14 +733,19 @@ pub fn alloc_typed_array_view(mut vm: RegisterVm, kind: u8, buffer: u32, offset:
         (length < 0 && !auto_len && remaining % elem_size != 0) {
         return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid TypedArray view"))
     }
-    let vidx = vm.realm.views.len() as u32
-    let proto = if kind == TYPED_FLOAT16 { CNT_PROTO_FLOAT16ARRAY } else { CNT_PROTO_UINT8ARRAY }
-    let proto_id = vm.realm.counter(proto)
-    let oid = vm.realm.alloc_object_with_proto(proto_id, EXOTIC_TYPED_ARRAY, vidx)?
-    vm.realm.views.push(TypedViewCell {
+    let _pin_tv = vm.realm.pinned_roots.len()
+    defer { while vm.realm.pinned_roots.len() > _pin_tv { let _ = vm.realm.pinned_roots.pop() } }
+    vm.realm.pinned_roots.push(ScriptValue.from_object(buffer))
+    let vidx = vm.realm.alloc_view_slot(TypedViewCell {
         kind: kind, buffer_obj: buffer, byte_offset: offset,
         elem_len: if length < 0 { remaining / elem_size } else { length }, auto_len: auto_len,
     })
+    let proto = if kind == TYPED_FLOAT16 { CNT_PROTO_FLOAT16ARRAY } else { CNT_PROTO_UINT8ARRAY }
+    let proto_id = vm.realm.counter(proto)
+    let oid = vm.realm.alloc_object_with_proto(proto_id, EXOTIC_TYPED_ARRAY, vidx) catch err {
+        let _ = vm.realm.release_exotic_side_slot(EXOTIC_TYPED_ARRAY, vidx as i64)
+        return Err(err)
+    }
     return Ok(ScriptValue.from_object(oid))
 }
 
@@ -1136,6 +1161,9 @@ fn parse_json_node(mut vm: RegisterVm, mut st: JsonParseState, depth: i64) -> Re
     if ch == 91 {
         st.set_cur(start + 1)
         let arr = vm.realm.alloc_array(4)?
+        let _pin_ja = vm.realm.pinned_roots.len()
+        defer { while vm.realm.pinned_roots.len() > _pin_ja { let _ = vm.realm.pinned_roots.pop() } }
+        vm.realm.pinned_roots.push(ScriptValue.from_object(arr))
         st.skip_ws()
         if st.at(st.cur()) != 93 {
             while true {
@@ -1160,6 +1188,9 @@ fn parse_json_node(mut vm: RegisterVm, mut st: JsonParseState, depth: i64) -> Re
     if ch == 123 {
         st.set_cur(start + 1)
         let obj = vm.realm.alloc_ordinary()?
+        let _pin_jo = vm.realm.pinned_roots.len()
+        defer { while vm.realm.pinned_roots.len() > _pin_jo { let _ = vm.realm.pinned_roots.pop() } }
+        vm.realm.pinned_roots.push(ScriptValue.from_object(obj))
         st.skip_ws()
         if st.at(st.cur()) != 125 {
             while true {
@@ -1244,7 +1275,12 @@ fn apply_json_reviver(mut vm: RegisterVm, st: JsonParseState, reviver: ScriptVal
     if depth > MAX_JSON_DEPTH {
         return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "JSON reviver nesting limit exceeded"))
     }
+    let _pin_rv = vm.realm.pinned_roots.len()
+    defer { while vm.realm.pinned_roots.len() > _pin_rv { let _ = vm.realm.pinned_roots.pop() } }
+    if holder.is_object() { vm.realm.pinned_roots.push(holder) }
+    if reviver.is_object() { vm.realm.pinned_roots.push(reviver) }
     let value = vm.get_prop_fast_or_slow(holder, key, -1)?
+    if value.is_object() || value.is_heap_string() { vm.realm.pinned_roots.push(value) }
     if value.is_object() {
         let lang = vm.lang
         let obj_id = value.obj_id() as i64
@@ -1276,9 +1312,10 @@ fn apply_json_reviver(mut vm: RegisterVm, st: JsonParseState, reviver: ScriptVal
         }
     }
     let context_id = vm.realm.alloc_ordinary()?
+    vm.realm.pinned_roots.push(ScriptValue.from_object(context_id))
     if st.has_sources {
         if let Some(node) = st.sources.get(json_source_key(holder.obj_id(), key)) {
-            if node[0].end > node[0].start && value.same_value(node[0].val) {
+            if node[0].end > node[0].start && vm.realm.val_same_value(value, node[0].val) {
                 let text = byte_slice_raw(st.text, node[0].start, node[0].end)
                 let tatom = vm.realm.atoms.intern(text)
                 vm.realm.define_own_prop(context_id, ATOM_SOURCE, ScriptValue.from_atom(tatom), PROP_DEFAULT)?
@@ -1298,12 +1335,17 @@ pub fn exec_json_parse(mut vm: RegisterVm, text: String, reviver: ScriptValue) -
     let has_sources = !reviver.is_undefined()
     let mut st = JsonParseState { text: text, len: unsafe { keel_str_byte_len(text) }, pos: pos, has_sources: has_sources, sources: HashMap[i64, JsonParsedNode].new() }
     let root = parse_json_node(mut vm, mut st, 0)?
+    let _pin_jp = vm.realm.pinned_roots.len()
+    defer { while vm.realm.pinned_roots.len() > _pin_jp { let _ = vm.realm.pinned_roots.pop() } }
+    if root.val.is_object() || root.val.is_heap_string() { vm.realm.pinned_roots.push(root.val) }
+    if reviver.is_object() { vm.realm.pinned_roots.push(reviver) }
     st.skip_ws()
     if st.cur() != st.len {
         return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Unexpected trailing characters in JSON"))
     }
     if !reviver.is_undefined() {
         let holder = vm.realm.alloc_ordinary()?
+        vm.realm.pinned_roots.push(ScriptValue.from_object(holder))
         vm.realm.define_own_prop(holder, 0, root.val, PROP_DEFAULT)?
         st.record_source(holder, 0, root)
         return apply_json_reviver(mut vm, st, reviver, ScriptValue.from_object(holder), 0, 0)
@@ -1324,9 +1366,11 @@ pub fn exec_json_raw_json(mut vm: RegisterVm, raw: String) -> Result[ScriptValue
     if node.end != st.len {
         return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "JSON.rawJSON requires a primitive JSON token without whitespace"))
     }
-    let ridx = vm.realm.raw_jsons.len() as u32
-    let oid = vm.realm.alloc_object_with_proto(-1, EXOTIC_RAW_JSON, ridx)?
-    vm.realm.raw_jsons.push("" + raw)
+    let ridx = vm.realm.alloc_raw_json_slot("" + raw)
+    let oid = vm.realm.alloc_object_with_proto(-1, EXOTIC_RAW_JSON, ridx) catch err {
+        let _ = vm.realm.release_exotic_side_slot(EXOTIC_RAW_JSON, ridx as i64)
+        return Err(err)
+    }
     let raw_atom = vm.realm.atoms.intern(raw)
     vm.realm.define_own_prop(oid, ATOM_RAW_JSON, ScriptValue.from_atom(raw_atom), PROP_ENUMERABLE)?
     vm.realm.objects.as_mut_slice()[oid as i64].flags = OBJ_FROZEN | OBJ_SEALED
@@ -1429,7 +1473,7 @@ fn stringify_into(mut vm: RegisterVm, buf: i64, val: ScriptValue, replacer: Scri
         return Ok(true)
     }
     if val.is_string() {
-        push_json_escaped_str(buf, vm.realm.atoms.resolve(val.atom_id()))
+        push_json_escaped_str(buf, vm.realm.str_val(val))
         return Ok(true)
     }
     if val.is_bigint() {
