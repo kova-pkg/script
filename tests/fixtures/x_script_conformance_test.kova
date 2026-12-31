@@ -176,6 +176,15 @@ fn r2_regression_source() -> String {
         "let r3lex = 1;\n" +
         "r3lex = 2;\n" +
         "check(r3lex === 2 && globalThis.r3lex === 0, 'R3 lexical let independent of shadowed global property');\n" +
+        // P1 (R4): top-level lexical `const` does not pollute `const_globals` for globalThis property ops.
+        "const r4c = 1;\n" +
+        "globalThis.r4c = 2;\n" +
+        "check(r4c === 1 && globalThis.r4c === 2, 'R4 lexical const separate from globalThis create');\n" +
+        "globalThis.r4c = 3;\n" +
+        "check(r4c === 1 && globalThis.r4c === 3, 'R4 lexical const separate from globalThis mutate');\n" +
+        "check(delete globalThis.r4c && !Object.hasOwn(globalThis, 'r4c') && r4c === 1, 'R4 lexical const separate from globalThis delete');\n" +
+        "let r4cBlocked = false; try { r4c = 9; } catch (e) { r4cBlocked = e instanceof TypeError; }\n" +
+        "check(r4cBlocked && r4c === 1, 'R4 lexical const assignment still throws TypeError');\n" +
         // P1 (R3): writable non-configurable global descriptor prepared for host overwrite checks.
         "Object.defineProperty(globalThis, 'r3nc', { value: 1, writable: true, configurable: false });\n" +
         // P1: global assignment invokes inherited setter even when globalThis is non-extensible.

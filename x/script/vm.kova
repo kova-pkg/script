@@ -1760,7 +1760,7 @@ impl RegisterVm {
                 } else if ins.c == 0 && self.realm.lexical_globals.contains(gatom as i64) {
                     let _ = self.realm.lexical_globals.insert(gatom as i64, val)
                     if ins.b != 0 {
-                        let _ = self.realm.const_globals.insert(gatom as i64, 1)
+                        let _ = self.realm.lexical_const_globals.insert(gatom as i64, 1)
                     }
                 } else {
                     let goid = self.realm.counter(CNT_GLOBAL_OBJ)
@@ -1859,7 +1859,7 @@ impl RegisterVm {
                     let cur_lex = self.realm.lexical_globals.get_copy(gatom as i64) ?? ScriptValue.undefined()
                     if cur_lex.is_uninitialized() {
                         pending_err = Some(ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "Cannot access '" + self.realm.atoms.resolve(gatom) + "' before initialization"))
-                    } else if (self.realm.const_globals.get_copy(gatom as i64) ?? 0) != 0 {
+                    } else if (self.realm.lexical_const_globals.get_copy(gatom as i64) ?? 0) != 0 {
                         pending_err = Some(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Assignment to constant variable"))
                     } else {
                         let _ = self.realm.lexical_globals.insert(gatom as i64, self.reg_stack.iter_get(ra))
