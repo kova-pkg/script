@@ -1,0 +1,74 @@
+//! M1-A deterministic call-heavy microbenchmark for M1-D 2x verification.
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.task.{monotonic_now_ns}
+import x.script.{SandboxLimits}
+import x.script.ts.{TsRuntime}
+
+fn sample_us(elapsed_ns: i64) -> i64 {
+    if elapsed_ns <= 0 { return 0 }
+    return (elapsed_ns + 500) / 1000
+}
+
+fn sort_samples(mut samples: Vec[i64]) -> void {
+    let mut i = 1
+    while i < samples.len() {
+        let v = samples.iter_get(i)
+        let mut j = i - 1
+        while j >= 0 && samples.iter_get(j) > v {
+            let _ = samples.set(j + 1, samples.iter_get(j))
+            j -= 1
+        }
+        let _ = samples.set(j + 1, v)
+        i += 1
+    }
+}
+
+fn main() -> void {
+    let limits = SandboxLimits {
+        fuel: 200000000,
+        max_call_depth: 512,
+        max_objects: 2000000,
+    }
+    let mut rt = TsRuntime.with_limits(limits, 32 * 1024 * 1024) catch err {
+        assert_msg(false, "failed to create TsRuntime: " + err.format())
+        return
+    }
+    defer rt.destroy()
+
+    let setup =
+        "function leaf(a, b) { return a + b; }\n" +
+        "function step(x) { return leaf(x, 1) + leaf(x, 2); }\n" +
+        "function deep(n) { if (n <= 0) return 0; return 1 + deep(n - 1); }\n" +
+        "function runAll() {\n" +
+        "  let acc = 0;\n" +
+        "  for (let i = 0; i < 4000; i++) { acc += step(i); }\n" +
+        "  for (let r = 0; r < 20; r++) { acc += deep(128); }\n" +
+        "  return acc;\n" +
+        "}\n" +
+        "runAll();"
+    let expected = rt.eval_to_string(setup) catch err {
+        assert_msg(false, "setup failed: " + err.format())
+        return
+    }
+    assert_msg(expected == "16010560", "unexpected checksum: " + expected)
+
+    let mut samples = Vec[i64].with_capacity(5)
+    let mut iter = 0
+    while iter < 5 {
+        rt.vm.realm.set_fuel(200000000)
+        let started = monotonic_now_ns()
+        let out = rt.eval_to_string("runAll();") catch err {
+            assert_msg(false, "bench iteration failed: " + err.format())
+            return
+        }
+        let elapsed = monotonic_now_ns() - started
+        assert_msg(out == expected, "checksum mismatch: " + out)
+        samples.push(sample_us(elapsed))
+        iter += 1
+    }
+    sort_samples(mut samples)
+    let median_us = samples.iter_get(samples.len() / 2)
+    print("{\"bench\":\"m1_a_call_heavy\",\"iterations\":5,\"checksum\":\"" + expected + "\",\"median_us\":" + fmt_i64(median_us) + "}")
+}

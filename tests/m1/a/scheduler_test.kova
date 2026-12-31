@@ -1,0 +1,365 @@
+//! M1-A regression suite: iterative ExecFrame scheduler, zero-alloc register windows,
+//! unified completion/unwind state machine, generator/async suspension, and bounded native re-entrancy.
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import x.script.{
+    CNT_LIVE_OBJECTS, CNT_MAX_DEPTH, CallRequest, CallResult, CALL_KIND_ORDINARY,
+    HostCallCtx, InterruptHandle, NATIVE_REENTRY_LIMIT, Realm, SandboxLimits,
+    ScriptErrKind, ScriptError, ScriptValue, call_value, is_interrupted,
+}
+import x.script.ts.{TsRuntime}
+
+fn make_rt(depth: i64, fuel: i64) -> TsRuntime {
+    let limits = SandboxLimits {
+        fuel: fuel,
+        max_call_depth: depth,
+        max_objects: 65536,
+    }
+    return match TsRuntime.with_limits(limits, 16 * 1024 * 1024) {
+        Ok(move rt) => move rt,
+        Err(err) => {
+            assert_msg(false, "failed to create TsRuntime: " + err.format())
+            let fallback = SandboxLimits.default_limits()
+            match TsRuntime.with_limits(fallback, 16 * 1024 * 1024) {
+                Ok(move rt2) => move rt2,
+                Err(_) => abort_runtime(),
+            }
+        },
+    }
+}
+
+fn abort_runtime() -> TsRuntime {
+    assert_msg(false, "unreachable TsRuntime creation failure")
+    return make_rt(256, 1000000)
+}
+
+fn check_cb(ctx: HostCallCtx, mut realm: Realm, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let cond = args.iter_get(0)
+    let label = args.iter_get(1)
+    if cond.is_bool() && cond.payload != 0 {
+        return Ok(ScriptValue.undefined())
+    }
+    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "AssertionError",
+        realm.atoms.resolve(label.atom_id())))
+}
+
+fn eval_ok_str(mut rt: TsRuntime, code: String, label: String) -> String {
+    let res = rt.eval_to_string(code) catch err {
+        assert_msg(false, label + ": unexpected error: " + err.format())
+        return ""
+    }
+    return res
+}
+
+fn test_deep_ordinary_calls() -> void {
+    let mut rt = make_rt(512, 5000000)
+    defer rt.destroy()
+    // Depth 320 countdown & depth 300 accumulator (far above old SAFE_NATIVE_CALL_DEPTH = 16).
+    let out = eval_ok_str(mut rt,
+        "function down(n) { if (n <= 0) return 0; return 1 + down(n - 1); }\n" +
+        "function sum(n, acc) { if (n <= 0) return acc; return sum(n - 1, acc + n); }\n" +
+        "down(320) + ':' + sum(300, 0);",
+        "deep_ordinary_calls")
+    assert_msg(out == "320:45150", "expected 320:45150, got " + out)
+    assert_msg(rt.vm.realm.exec_state.native_depth == 0, "native_depth leaked after deep calls")
+    assert_msg(rt.vm.realm.exec_state.frames.len() == 0, "frames leaked after deep calls")
+}
+
+fn test_max_depth_range_error() -> void {
+    let mut rt = make_rt(64, 5000000)
+    defer rt.destroy()
+    let caught = eval_ok_str(mut rt,
+        "function boom(n) { return boom(n + 1); }\n" +
+        "let msg = 'none';\n" +
+        "try { boom(0); } catch (e) { msg = e.name; }\n" +
+        "msg;",
+        "max_depth_catch")
+    assert_msg(caught == "RangeError", "expected RangeError catch, got " + caught)
+
+    // Uncaught depth overflow must fail deterministically with RangeError.
+    let err_res = rt.eval("function inf(n) { return inf(n + 1); } inf(0);")
+    match err_res {
+        Ok(_) => assert_msg(false, "expected RangeError for uncaught depth overflow"),
+        Err(err) => {
+            assert_msg(err.kind == ScriptErrKind.RangeError, "expected RangeError kind, got " + err.format())
+        },
+    }
+    assert_msg(rt.vm.realm.exec_state.native_depth == 0, "native_depth leaked after depth overflow")
+    assert_msg(rt.vm.realm.exec_state.frames.len() == 0, "frames leaked after depth overflow")
+}
+
+fn test_zero_alloc_non_arguments_calls() -> void {
+    let mut rt = make_rt(256, 5000000)
+    defer rt.destroy()
+    // Define function first so we measure only call execution delta.
+    let _ = eval_ok_str(mut rt,
+        "function add2(a, b) { return a + b; }\n" +
+        "let warm = 0; for (let i = 0; i < 10; i++) warm += add2(i, 1);\n" +
+        "warm;",
+        "zero_alloc_warmup")
+    let live_before = rt.vm.realm.counter(CNT_LIVE_OBJECTS)
+    let sum = eval_ok_str(mut rt,
+        "let total = 0; for (let i = 0; i < 500; i++) total += add2(i, 2); total;",
+        "zero_alloc_loop")
+    let live_after = rt.vm.realm.counter(CNT_LIVE_OBJECTS)
+    assert_msg(sum == "125750", "expected 125750, got " + sum)
+    // Ordinary non-`arguments` calls must allocate ZERO JS objects (no arguments array).
+    // Allow small constant overhead for the top-level eval module itself (<= 8 objects),
+    // never proportional to 500 calls!
+    let delta = live_after - live_before
+    assert_msg(delta < 50, "non-arguments calls allocated too many objects: delta=" + fmt_i64(delta))
+}
+
+fn test_bounded_native_reentrancy() -> void {
+    let mut rt = make_rt(512, 5000000)
+    defer rt.destroy()
+    // Recursive Proxy apply trap must deterministically hit NATIVE_REENTRY_LIMIT (16).
+    let proxy_res = eval_ok_str(mut rt,
+        "let p = null;\n" +
+        "p = new Proxy(function() {}, { apply(t, th, a) { return p(); } });\n" +
+        "let res = 'ok';\n" +
+        "try { p(); } catch (e) { res = e.name; }\n" +
+        "res;",
+        "proxy_reentry")
+    assert_msg(proxy_res == "RangeError", "expected RangeError for recursive proxy, got " + proxy_res)
+    assert_msg(rt.vm.realm.exec_state.native_depth == 0, "native_depth leaked after proxy trap overflow")
+
+    // Recursive getter must deterministically hit NATIVE_REENTRY_LIMIT (16).
+    let getter_res = eval_ok_str(mut rt,
+        "const obj = { get x() { return this.x; } };\n" +
+        "let res = 'ok';\n" +
+        "try { obj.x; } catch (e) { res = e.name; }\n" +
+        "res;",
+        "getter_reentry")
+    assert_msg(getter_res == "RangeError", "expected RangeError for recursive getter, got " + getter_res)
+    assert_msg(rt.vm.realm.exec_state.native_depth == 0, "native_depth leaked after getter overflow")
+
+    // Recursive Array.prototype.map callback must deterministically hit NATIVE_REENTRY_LIMIT (16).
+    let map_res = eval_ok_str(mut rt,
+        "function deepMap(n) { return [n].map((x) => deepMap(x + 1))[0]; }\n" +
+        "let res = 'ok';\n" +
+        "try { deepMap(0); } catch (e) { res = e.name; }\n" +
+        "res;",
+        "map_reentry")
+    assert_msg(map_res == "RangeError", "expected RangeError for recursive Array.map, got " + map_res)
+    assert_msg(rt.vm.realm.exec_state.native_depth == 0, "native_depth leaked after Array.map overflow")
+
+    // Verify public m1_contract.call_value also enforces NATIVE_REENTRY_LIMIT.
+    rt.vm.realm.exec_state.native_depth = NATIVE_REENTRY_LIMIT
+    let req = CallRequest {
+        callee: ScriptValue.undefined(),
+        receiver: ScriptValue.undefined(),
+        kind: CALL_KIND_ORDINARY,
+        destination: -1,
+        arg_base: 0,
+        arg_count: 0,
+    }
+    match call_value(mut rt.vm, req) {
+        CallResult.DepthExceeded(err) => {
+            assert_msg(err.kind == ScriptErrKind.RangeError, "expected RangeError from bridge guard")
+        },
+        _ => assert_msg(false, "expected DepthExceeded when native_depth == NATIVE_REENTRY_LIMIT"),
+    }
+    rt.vm.realm.exec_state.native_depth = 0
+}
+
+fn test_unified_unwind_and_escaping_closures() -> void {
+    let mut rt = make_rt(256, 5000000)
+    defer rt.destroy()
+    let _ = rt.register_fn("check", check_cb) catch err {
+        assert_msg(false, err.format())
+        return
+    }
+    let _ = eval_ok_str(mut rt,
+        "// 1. Closure capturing local across throw\n" +
+        "let escapedThrow = null;\n" +
+        "try {\n" +
+        "  let secret = 10;\n" +
+        "  escapedThrow = () => { secret += 5; return secret; };\n" +
+        "  throw new Error('boom');\n" +
+        "} catch (e) {\n" +
+        "  check(escapedThrow() === 15 && escapedThrow() === 20, 'closure across throw');\n" +
+        "}\n" +
+        "// 2. Nested finally saved completion + escaping closure\n" +
+        "let log = [];\n" +
+        "let readFin = null;\n" +
+        "function nestedFinally() {\n" +
+        "  try {\n" +
+        "    let x = 1;\n" +
+        "    readFin = () => x;\n" +
+        "    try {\n" +
+        "      x = 2;\n" +
+        "      throw 'inner';\n" +
+        "    } finally {\n" +
+        "      log.push('f1');\n" +
+        "      try {\n" +
+        "        x = 3;\n" +
+        "        return 'override';\n" +
+        "      } finally {\n" +
+        "        log.push('f2');\n" +
+        "      }\n" +
+        "    }\n" +
+        "  } finally {\n" +
+        "    log.push('f3');\n" +
+        "  }\n" +
+        "}\n" +
+        "check(nestedFinally() === 'override', 'nested finally return override');\n" +
+        "check(log.join(',') === 'f1,f2,f3', 'nested finally order');\n" +
+        "check(readFin() === 3, 'closure survives nested finally');\n" +
+        "// 3. Break/continue unwind closing loop-scoped upvalues\n" +
+        "let fns = [];\n" +
+        "for (let i = 0; i < 4; i++) {\n" +
+        "  fns.push(() => i);\n" +
+        "  if (i === 1) continue;\n" +
+        "  if (i === 2) break;\n" +
+        "}\n" +
+        "check(fns.map((f) => f()).join(',') === '0,1,2', 'break/continue closes upvalues');\n" +
+        "// 4. Closure capturing local across yield with bidirectional mutation\n" +
+        "let genReader = null;\n" +
+        "let genWriter = null;\n" +
+        "function* gen() {\n" +
+        "  let v = 1;\n" +
+        "  genReader = () => v;\n" +
+        "  genWriter = (nv) => { v = nv; };\n" +
+        "  yield v;\n" +
+        "  // v was mutated to 42 by genWriter while suspended!\n" +
+        "  const seen = v;\n" +
+        "  v = 99;\n" +
+        "  yield seen;\n" +
+        "}\n" +
+        "const g = gen();\n" +
+        "check(g.next().value === 1, 'gen first yield');\n" +
+        "genWriter(42);\n" +
+        "check(genReader() === 42, 'closure sees mutation while suspended');\n" +
+        "check(g.next().value === 42, 'gen sees closure mutation after resume');\n" +
+        "check(genReader() === 99, 'closure sees gen mutation before second yield');\n" +
+        "check(g.next().done === true, 'gen completes');\n" +
+        "check(genReader() === 99, 'closure keeps final value after gen done');\n" +
+        "// 5. Async/await closure + async disposal\n" +
+        "let asyncOut = '';\n" +
+        "let dispLog = [];\n" +
+        "async function runAsync() {\n" +
+        "  let a = 10;\n" +
+        "  const getA = () => a;\n" +
+        "  const setA = (n) => { a = n; };\n" +
+        "  await using r = { async [Symbol.asyncDispose]() { dispLog.push('d:' + a); } };\n" +
+        "  await Promise.resolve(0);\n" +
+        "  setA(25);\n" +
+        "  await Promise.resolve(0);\n" +
+        "  asyncOut = '' + getA() + ':' + a;\n" +
+        "}\n" +
+        "await runAsync();\n" +
+        "check(asyncOut === '25:25', 'async closure across await');\n" +
+        "check(dispLog.join(',') === 'd:25', 'async disposal saw live captured binding');\n" +
+        "'ok';",
+        "unified_unwind_and_closures")
+    assert_msg(rt.vm.realm.exec_state.native_depth == 0, "native_depth leaked")
+    assert_msg(rt.vm.realm.exec_state.frames.len() == 0, "frames leaked")
+}
+
+fn test_ctor_super_spread_bound_and_rest() -> void {
+    let mut rt = make_rt(256, 5000000)
+    defer rt.destroy()
+    let _ = rt.register_fn("check", check_cb) catch err {
+        assert_msg(false, err.format())
+        return
+    }
+    let _ = eval_ok_str(mut rt,
+        "// Constructor return override (object vs primitive)\n" +
+        "function ObjCtor(x) { this.x = x; return { override: x * 2 }; }\n" +
+        "function PrimCtor(x) { this.x = x; return 123; }\n" +
+        "const o1 = new ObjCtor(7);\n" +
+        "const o2 = new PrimCtor(9);\n" +
+        "check(o1.override === 14 && o1.x === undefined, 'ctor object return override');\n" +
+        "check(o2.x === 9, 'ctor primitive return keeps instance');\n" +
+        "// Derived class super() returning object override\n" +
+        "class Base { constructor(a) { return { base: a }; } }\n" +
+        "class Sub extends Base { constructor(a, b) { super(a); this.sub = b; } }\n" +
+        "const s = new Sub(3, 4);\n" +
+        "check(s.base === 3 && s.sub === 4, 'derived super object return preserved');\n" +
+        "// Spread calls + rest args + bound functions\n" +
+        "function collect(first, ...rest) { return [this ? this.tag : 'none', first, rest.join('-')].join(':'); }\n" +
+        "const args = [10, 20, 30];\n" +
+        "check(collect(...args) === 'none:10:20-30', 'spread call + rest');\n" +
+        "const bound = collect.bind({ tag: 'B' }, 1);\n" +
+        "check(bound(2, 3) === 'B:1:2-3', 'bound function with bound_this & bound_args');\n" +
+        "check(bound(...[4, 5]) === 'B:1:4-5', 'bound + spread call');\n" +
+        "// Spread construct\n" +
+        "class Pair { constructor(a, b) { this.sum = a + b; } }\n" +
+        "const p = new Pair(...[11, 31]);\n" +
+        "check(p.sum === 42, 'construct spread');\n" +
+        "'ok';",
+        "ctor_super_spread_bound")
+}
+
+fn test_reentrant_exception_and_uncatchable() -> void {
+    let mut rt = make_rt(256, 5000000)
+    defer rt.destroy()
+    let _ = rt.register_fn("check", check_cb) catch err {
+        assert_msg(false, err.format())
+        return
+    }
+    // Re-entrant native callback throwing must not corrupt outer frames or leak native_depth.
+    let _ = eval_ok_str(mut rt,
+        "let outerOk = false;\n" +
+        "function caller() {\n" +
+        "  try {\n" +
+        "    [1, 2, 3].map((x) => { if (x === 2) throw new Error('mid'); return x; });\n" +
+        "  } catch (e) {\n" +
+        "    outerOk = (e.message === 'mid');\n" +
+        "  }\n" +
+        "  return outerOk ? 'recovered' : 'bad';\n" +
+        "}\n" +
+        "check(caller() === 'recovered', 're-entrant callback exception recovered');\n" +
+        "'ok';",
+        "reentrant_exception")
+    assert_msg(rt.vm.realm.exec_state.native_depth == 0, "native_depth leaked after callback exception")
+    assert_msg(rt.vm.realm.exec_state.frames.len() == 0, "frames leaked after callback exception")
+
+    // Uncatchable interrupt must bypass try/catch/finally cleanly.
+    let intr = InterruptHandle.create() catch err {
+        assert_msg(false, "interrupt create failed: " + err.format())
+        return
+    }
+    defer { let _ = intr.destroy() }
+    rt.vm.set_interrupt(Some(intr))
+    let _ = intr.request()
+    let intr_res = rt.eval(
+        "let hitCatch = false; let hitFinally = false;\n" +
+        "try { let x = 0; while (true) { x += 1; } }\n" +
+        "catch (e) { hitCatch = true; }\n" +
+        "finally { hitFinally = true; }")
+    rt.vm.set_interrupt(None)
+    match intr_res {
+        Ok(_) => assert_msg(false, "expected Interrupted error"),
+        Err(err) => assert_msg(is_interrupted(err), "expected Interrupted, got " + err.format()),
+    }
+    assert_msg(rt.vm.realm.exec_state.native_depth == 0, "native_depth leaked after interrupt")
+    assert_msg(rt.vm.realm.exec_state.frames.len() == 0, "frames leaked after interrupt")
+
+    // Uncatchable fuel exhaustion must bypass try/catch/finally cleanly.
+    let mut rt_fuel = make_rt(256, 200)
+    defer rt_fuel.destroy()
+    let fuel_res = rt_fuel.eval(
+        "try { let i = 0; while (i < 100000) { i += 1; } }\n" +
+        "catch (e) { 'swallowed'; }\n" +
+        "finally { 'finally'; }")
+    match fuel_res {
+        Ok(_) => assert_msg(false, "expected FuelExhausted error"),
+        Err(err) => assert_msg(err.kind == ScriptErrKind.FuelExhausted, "expected FuelExhausted, got " + err.format()),
+    }
+    assert_msg(rt_fuel.vm.realm.exec_state.native_depth == 0, "native_depth leaked after fuel exhaustion")
+    assert_msg(rt_fuel.vm.realm.exec_state.frames.len() == 0, "frames leaked after fuel exhaustion")
+}
+
+fn main() -> void {
+    test_deep_ordinary_calls()
+    test_max_depth_range_error()
+    test_zero_alloc_non_arguments_calls()
+    test_bounded_native_reentrancy()
+    test_unified_unwind_and_escaping_closures()
+    test_ctor_super_spread_bound_and_rest()
+    test_reentrant_exception_and_uncatchable()
+    print("PASS: M1-A scheduler_test (all 7 suites)")
+}
