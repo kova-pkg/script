@@ -2088,26 +2088,44 @@ impl RegisterVm {
         let window = f_rcount + FRAME_EXTRA_SLOTS
 
         // Push initialized callee window (non-overlapping above caller window).
-        let mut i = 0
-        while i < window {
-            self.realm.exec_state.reg_stack.push(ScriptValue.undefined())
-            i += 1
+        self.realm.exec_state.reg_stack.reserve(window)
+        let mut wi: i64 = 0
+        while wi < window {
+            let _ = self.realm.exec_state.reg_stack.push_reserved(ScriptValue.undefined())
+            wi += 1
         }
         // Copy bound_args + caller args directly into parameter slots.
         let copy_n = if total_args < f_params { total_args } else { f_params }
-        let mut pi = 0
-        while pi < copy_n {
-            let av = if pi < bound_len {
-                self.realm.closures.as_slice()[cidx].bound_args.iter_get(pi)
-            } else if arg_src == ARG_SRC_REGS {
-                self.realm.exec_state.reg_stack.iter_get(arg_base + (pi - bound_len))
-            } else {
-                self.realm.objects.as_slice()[arg_arr_oid as i64].elements.iter_get(pi - bound_len)
+        if bound_len == 0 && arg_src == ARG_SRC_REGS {
+            let mut pi = 0
+            while pi < copy_n {
+                let av = self.realm.exec_state.reg_stack.iter_get(arg_base + pi)
+                let _ = self.realm.exec_state.reg_stack.set(new_base + pi, av)
+                pi += 1
             }
-            let _ = self.realm.exec_state.reg_stack.set(new_base + pi, av)
-            pi += 1
+        } else {
+            let mut pi = 0
+            while pi < copy_n {
+                let av = if pi < bound_len {
+                    self.realm.closures.as_slice()[cidx].bound_args.iter_get(pi)
+                } else if arg_src == ARG_SRC_REGS {
+                    self.realm.exec_state.reg_stack.iter_get(arg_base + (pi - bound_len))
+                } else {
+                    self.realm.objects.as_slice()[arg_arr_oid as i64].elements.iter_get(pi - bound_len)
+                }
+                let _ = self.realm.exec_state.reg_stack.set(new_base + pi, av)
+                pi += 1
+            }
         }
-        let arrow_this_uv = if is_construct { -1 } else { self.closure_derived_this_uv(cidx, mi, fi) }
+        let is_arrow = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].is_arrow
+        let arrow_this_uv = if is_construct || !is_arrow { -1 } else {
+            let expected = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].upvals.len()
+            if self.realm.closures.as_slice()[cidx].upvals.len() > expected {
+                self.realm.closures.as_slice()[cidx].upvals.iter_get(expected) as i64
+            } else {
+                -1
+            }
+        }
         let frame_this = if arrow_this_uv >= 0 {
             self.realm.upvalues.iter_get(arrow_this_uv).closed
         } else {
@@ -2370,9 +2388,7 @@ impl RegisterVm {
             let _ = self.realm.exec_state.handlers.pop()
             let _ = self.handler_errors.pop()
         }
-        while self.realm.exec_state.reg_stack.len() > frame.base_reg {
-            let _ = self.realm.exec_state.reg_stack.pop()
-        }
+        self.realm.exec_state.reg_stack.truncate(frame.base_reg)
         let _ = self.realm.exec_state.frames.pop()
         self.pop_frame_meta_and_derived()
         return frame
@@ -2426,6 +2442,9 @@ impl RegisterVm {
     }
 
     fn close_upvals_from(mut self, min_abs_reg: i64) -> void {
+        if self.realm.exec_state.open_upvals.is_empty() {
+            return
+        }
         let mut i = 0
         while i < self.realm.exec_state.open_upvals.len() {
             let uid = self.realm.exec_state.open_upvals.iter_get(i)
@@ -2715,9 +2734,7 @@ impl RegisterVm {
             let _ = self.realm.exec_state.handlers.pop()
             let _ = self.handler_errors.pop()
         }
-        while self.realm.exec_state.reg_stack.len() > frame.base_reg {
-            let _ = self.realm.exec_state.reg_stack.pop()
-        }
+        self.realm.exec_state.reg_stack.truncate(frame.base_reg)
         let _ = self.realm.exec_state.frames.pop()
         self.pop_frame_meta_and_derived()
         return frame
@@ -2952,18 +2969,44 @@ impl RegisterVm {
     // Unified iterative dispatcher. NEVER unwinds past `floor` (Guardrail P0-3).
     pub fn run_until_floor(mut self, floor: i64) -> RunExit {
         let lang = self.lang
+        let mut ticks = self.dispatch_ticks.iter_get(0)
+        let mut reload_frame = true
+        let mut top_idx: i64 = 0
+        let mut mod_idx: u32 = 0
+        let mut mi: i64 = 0
+        let mut fi: i64 = 0
+        let mut base: i64 = 0
+        let mut pc: i64 = 0
+        let mut f_rcount: i64 = 0
+        let mut ic_base: i64 = 0
+        let mut is_isolated: bool = false
+        let mut handler_base: i64 = 0
+        let mut dispose_base: i64 = 0
+        let mut code_len: i64 = 0
         while self.realm.exec_state.frames.len() > floor {
-            let top_idx = self.realm.exec_state.frames.len() - 1
-            if let Err(intr_err) = self.tick_interrupt() {
-                let popped = self.pop_and_cleanup_top_frame(true)
-                match self.deliver_throw(popped, intr_err, floor) {
-                    Ok(Some(exit)) => { return exit },
-                    Ok(None) => { continue },
-                    Err(fatal) => { return self.unwind_to_floor(floor, fatal) },
+            ticks += 1
+            if ticks >= INTERRUPT_POLL_INTERVAL {
+                ticks = 0
+                let _ = self.dispatch_ticks.set(0, 0)
+                if !reload_frame {
+                    self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = pc
                 }
+                if let Err(intr_err) = poll_interrupt(self.current_interrupt()) {
+                    let popped = self.pop_and_cleanup_top_frame(true)
+                    match self.deliver_throw(popped, intr_err, floor) {
+                        Ok(Some(exit)) => { return exit },
+                        Ok(None) => { reload_frame = true; continue },
+                        Err(fatal) => { return self.unwind_to_floor(floor, fatal) },
+                    }
+                }
+                let _ = gc_safepoint(mut self.realm)
+                reload_frame = true
             }
 
-            if self.frame_meta.as_slice()[top_idx].has_disposal {
+            if reload_frame {
+                top_idx = self.realm.exec_state.frames.len() - 1
+                if self.frame_meta.as_slice()[top_idx].has_disposal {
+                    let _ = self.dispatch_ticks.set(0, ticks)
                 let mut work = self.take_frame_disposal(top_idx)
                 let dispose_base = self.realm.exec_state.frames.as_slice()[top_idx].dispose_base
                 if self.realm.exec_state.disposals.len() > dispose_base + work.target {
@@ -3153,6 +3196,7 @@ impl RegisterVm {
             }
 
             if self.frame_meta.as_slice()[top_idx].has_pending_err {
+                let _ = self.dispatch_ticks.set(0, ticks)
                 let err = self.clear_frame_pending_err(top_idx)
                 if is_uncatchable(err) {
                     let popped = self.pop_and_cleanup_top_frame(true)
@@ -3183,17 +3227,26 @@ impl RegisterVm {
             }
 
             let ef = self.realm.exec_state.frames.iter_get(top_idx)
-            let mod_idx = ef.mod_idx
-            let mi = mod_idx as i64
-            let fi = ef.func_idx as i64
-            let base = ef.base_reg
-            let f_rcount = self.frame_meta.as_slice()[top_idx].f_rcount
-            let ic_base = self.frame_meta.as_slice()[top_idx].ic_base
-            let is_isolated = self.frame_meta.as_slice()[top_idx].is_isolated
-            let code_len = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].code.len()
-            if ef.pc >= code_len {
-                let has_d = self.realm.exec_state.disposals.len() > ef.dispose_base
-                let has_h = self.realm.exec_state.handlers.len() > ef.handler_base
+            mod_idx = ef.mod_idx
+            mi = mod_idx as i64
+            fi = ef.func_idx as i64
+            base = ef.base_reg
+            pc = ef.pc
+            handler_base = ef.handler_base
+            dispose_base = ef.dispose_base
+            f_rcount = self.frame_meta.as_slice()[top_idx].f_rcount
+            ic_base = self.frame_meta.as_slice()[top_idx].ic_base
+            is_isolated = self.frame_meta.as_slice()[top_idx].is_isolated
+            code_len = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].code.len()
+            reload_frame = false
+            }
+
+            if pc >= code_len {
+                self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = pc
+                let _ = self.dispatch_ticks.set(0, ticks)
+                reload_frame = true
+                let has_d = self.realm.exec_state.disposals.len() > dispose_base
+                let has_h = self.realm.exec_state.handlers.len() > handler_base
                 if !has_d && !has_h {
                     let is_derived = self.frame_meta.as_slice()[top_idx].is_derived_ctor
                     let this_init = self.frame_meta.as_slice()[top_idx].ctor_this_initialized
@@ -3209,12 +3262,249 @@ impl RegisterVm {
                 continue
             }
 
-            let ins = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].code.iter_get(ef.pc)
-            self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = ef.pc + 1
+            let ins = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].code.iter_get(pc)
+            pc += 1
             let op = ins.op
             let ra = base + (ins.a as i64)
             let rb = base + (ins.b as i64)
             let rc = base + (ins.c as i64)
+
+            // ----------------------------------------------------------------
+            // Hot-path dispatch (keeps frame cached, avoids struct copy/flush)
+            // ----------------------------------------------------------------
+            if op == OP_MOVE {
+                let mv = self.realm.exec_state.reg_stack.iter_get(rb)
+                let _ = self.realm.exec_state.reg_stack.set(ra, mv)
+                continue
+            }
+            if op == OP_LOAD_INT {
+                let _ = self.realm.exec_state.reg_stack.set(ra, ScriptValue.from_i64(ins.imm))
+                continue
+            }
+            if op == OP_BINARY {
+                let lhs = self.realm.exec_state.reg_stack.iter_get(rb)
+                let rhs = self.realm.exec_state.reg_stack.iter_get(rc)
+                if lhs.is_int() && rhs.is_int() {
+                    let bop = ins.imm as u16
+                    if bop == BIN_ADD {
+                        let sum = lhs.payload + rhs.payload
+                        if sum >= -2147483648 && sum <= 2147483647 {
+                            let _ = self.realm.exec_state.reg_stack.set(ra, ScriptValue.from_i64(sum))
+                            continue
+                        }
+                    } else if bop == BIN_SUB {
+                        let diff = lhs.payload - rhs.payload
+                        if diff >= -2147483648 && diff <= 2147483647 {
+                            let _ = self.realm.exec_state.reg_stack.set(ra, ScriptValue.from_i64(diff))
+                            continue
+                        }
+                    } else if bop == BIN_LT {
+                        let _ = self.realm.exec_state.reg_stack.set(ra, ScriptValue.from_bool(lhs.payload < rhs.payload))
+                        continue
+                    } else if bop == BIN_LE {
+                        let _ = self.realm.exec_state.reg_stack.set(ra, ScriptValue.from_bool(lhs.payload <= rhs.payload))
+                        continue
+                    } else if bop == BIN_GT {
+                        let _ = self.realm.exec_state.reg_stack.set(ra, ScriptValue.from_bool(lhs.payload > rhs.payload))
+                        continue
+                    } else if bop == BIN_GE {
+                        let _ = self.realm.exec_state.reg_stack.set(ra, ScriptValue.from_bool(lhs.payload >= rhs.payload))
+                        continue
+                    }
+                }
+            }
+            if op == OP_CALL || op == OP_CALL_METHOD {
+                let is_method = op == OP_CALL_METHOD
+                let callee = self.realm.exec_state.reg_stack.iter_get(if is_method { rb + 1 } else { rb })
+                if callee.is_object() {
+                    let oid = callee.obj_id()
+                    if self.realm.is_object_alive(oid) {
+                        let ek = self.realm.objects.as_slice()[oid as i64].exotic_kind
+                        if ek == EXOTIC_CLOSURE {
+                            let eidx = self.realm.objects.as_slice()[oid as i64].exotic_idx as i64
+                            let cl_mod = self.realm.closures.as_slice()[eidx].mod_idx
+                            let cl_func = self.realm.closures.as_slice()[eidx].func_idx
+                            let cmi = cl_mod as i64
+                            let cfi = cl_func as i64
+                            let is_gen = self.realm.modules.as_slice()[cmi].module.funcs.as_slice()[cfi].is_generator
+                            let is_async = self.realm.modules.as_slice()[cmi].module.funcs.as_slice()[cfi].is_async
+                            if !is_gen && !is_async {
+                                let recv = if is_method { self.realm.exec_state.reg_stack.iter_get(rb) } else { ScriptValue.undefined() }
+                                let arg_base = if is_method { rb + 2 } else { rb + 1 }
+                                let argc = ins.c as i64
+                                self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = pc
+                                let max_depth = self.realm.counters.iter_get(CNT_MAX_DEPTH)
+                                if self.realm.exec_state.frames.len() < max_depth {
+                                    let fuel = self.realm.counters.iter_get(CNT_FUEL)
+                                    if fuel >= 1 {
+                                        let has_bt = self.realm.closures.as_slice()[eidx].has_bound_this
+                                        let bound_len = self.realm.closures.as_slice()[eidx].bound_args.len()
+                                        let uses_args = self.realm.modules.as_slice()[cmi].module.funcs.as_slice()[cfi].uses_arguments
+                                        let is_arrow = self.realm.modules.as_slice()[cmi].module.funcs.as_slice()[cfi].is_arrow
+                                        if !has_bt && bound_len == 0 && !uses_args && !is_arrow {
+                                            let _ = self.realm.counters.set(CNT_FUEL, fuel - 1)
+                                            let nf_rcount = self.realm.modules.as_slice()[cmi].module.funcs.as_slice()[cfi].reg_count as i64
+                                            let nf_params = self.realm.modules.as_slice()[cmi].module.funcs.as_slice()[cfi].param_count as i64
+                                            let nf_derived = self.realm.modules.as_slice()[cmi].module.funcs.as_slice()[cfi].is_derived_ctor
+                                            let nf_ic_base = self.realm.modules.as_slice()[cmi].ic_base
+                                            let nf_isolated = self.realm.modules.as_slice()[cmi].isolated
+                                            let new_base = self.realm.exec_state.reg_stack.len()
+                                            let window = nf_rcount + FRAME_EXTRA_SLOTS
+                                            let copy_n = if argc < nf_params { argc } else { nf_params }
+                                            self.realm.exec_state.reg_stack.reserve(window)
+                                            let mut pi = 0
+                                            while pi < copy_n {
+                                                let av = self.realm.exec_state.reg_stack.iter_get(arg_base + pi)
+                                                let _ = self.realm.exec_state.reg_stack.push_reserved(av)
+                                                pi += 1
+                                            }
+                                            while pi < window {
+                                                let _ = self.realm.exec_state.reg_stack.push_reserved(ScriptValue.undefined())
+                                                pi += 1
+                                            }
+                                            let _ = self.realm.exec_state.reg_stack.set(new_base + nf_rcount + FRAME_SLOT_THIS, recv)
+                                            let _ = self.realm.exec_state.reg_stack.set(new_base + nf_rcount + FRAME_SLOT_CALLEE, callee)
+                                            let new_hb = self.realm.exec_state.handlers.len()
+                                            let new_db = self.realm.exec_state.disposals.len()
+                                            self.realm.exec_state.frames.push(ExecFrame {
+                                                mod_idx: cl_mod,
+                                                func_idx: cl_func,
+                                                base_reg: new_base,
+                                                reg_count: window,
+                                                pc: 0,
+                                                handler_base: new_hb,
+                                                dispose_base: new_db,
+                                                susp_obj: -1,
+                                                continuation: CallContinuation { kind: CONT_ORDINARY, destination: ins.a as i64, receiver: ScriptValue.undefined() },
+                                                pending: Completion.normal(),
+                                            })
+                                            self.frame_meta.push(FrameMeta {
+                                                closure_idx: eidx,
+                                                susp_idx: -1,
+                                                susp_token: 0,
+                                                f_rcount: nf_rcount,
+                                                ic_base: nf_ic_base,
+                                                is_isolated: nf_isolated,
+                                                has_disposal: false,
+                                                disposal: empty_dispose_work(),
+                                                has_pending_err: false,
+                                                pending_err: empty_script_error(),
+                                                is_derived_ctor: nf_derived,
+                                                ctor_this_initialized: !nf_derived,
+                                                derived_this_uv: -1,
+                                            })
+                                            top_idx += 1
+                                            mod_idx = cl_mod
+                                            mi = cmi
+                                            fi = cfi
+                                            base = new_base
+                                            pc = 0
+                                            handler_base = new_hb
+                                            dispose_base = new_db
+                                            f_rcount = nf_rcount
+                                            ic_base = nf_ic_base
+                                            is_isolated = nf_isolated
+                                            code_len = self.realm.modules.as_slice()[cmi].module.funcs.as_slice()[cfi].code.len()
+                                            continue
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if op == OP_RETURN {
+                if self.realm.exec_state.disposals.len() == dispose_base && self.realm.exec_state.handlers.len() == handler_base {
+                    let top_ck = self.realm.exec_state.frames.as_slice()[top_idx].continuation.kind
+                    if top_ck == CONT_ORDINARY && top_idx > floor {
+                        let rval = self.realm.exec_state.reg_stack.iter_get(ra)
+                        let dest = self.realm.exec_state.frames.as_slice()[top_idx].continuation.destination
+                        let susp_obj = self.realm.exec_state.frames.as_slice()[top_idx].susp_obj
+                        if susp_obj < 0 && self.realm.exec_state.open_upvals.is_empty() && self.frame_meta.as_slice()[top_idx].derived_this_uv < 0 {
+                            self.realm.exec_state.reg_stack.truncate(base)
+                            let _ = self.realm.exec_state.frames.pop()
+                            let _ = self.frame_meta.pop()
+                            top_idx -= 1
+                            let caller_base = self.realm.exec_state.frames.as_slice()[top_idx].base_reg
+                            if dest >= 0 {
+                                let _ = self.realm.exec_state.reg_stack.set(caller_base + dest, rval)
+                            }
+                            mod_idx = self.realm.exec_state.frames.as_slice()[top_idx].mod_idx
+                            mi = mod_idx as i64
+                            fi = self.realm.exec_state.frames.as_slice()[top_idx].func_idx as i64
+                            base = caller_base
+                            pc = self.realm.exec_state.frames.as_slice()[top_idx].pc
+                            handler_base = self.realm.exec_state.frames.as_slice()[top_idx].handler_base
+                            dispose_base = self.realm.exec_state.frames.as_slice()[top_idx].dispose_base
+                            f_rcount = self.frame_meta.as_slice()[top_idx].f_rcount
+                            ic_base = self.frame_meta.as_slice()[top_idx].ic_base
+                            is_isolated = self.frame_meta.as_slice()[top_idx].is_isolated
+                            code_len = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].code.len()
+                            if self.frame_meta.as_slice()[top_idx].has_disposal || self.frame_meta.as_slice()[top_idx].has_pending_err {
+                                reload_frame = true
+                            }
+                            continue
+                        }
+                    }
+                }
+            }
+            if op == OP_JUMP_IF_FALSE {
+                let cond = self.realm.exec_state.reg_stack.iter_get(ra)
+                if !lang.is_truthy(self.realm, cond) {
+                    pc = ins.imm
+                }
+                continue
+            }
+            if op == OP_JUMP_IF_TRUE {
+                let cond = self.realm.exec_state.reg_stack.iter_get(ra)
+                if lang.is_truthy(self.realm, cond) {
+                    pc = ins.imm
+                }
+                continue
+            }
+            if op == OP_JUMP {
+                pc = ins.imm
+                continue
+            }
+            if op == OP_LOOP_BACKEDGE {
+                let fuel = self.realm.counters.iter_get(CNT_FUEL)
+                if fuel >= 1 {
+                    let _ = self.realm.counters.set(CNT_FUEL, fuel - 1)
+                    pc = ins.imm
+                    continue
+                }
+            }
+            if op == OP_LOAD_CONST {
+                let mut cv = self.realm.modules.as_slice()[mi].module.constants.iter_get(ins.imm)
+                if is_string(cv) {
+                    cv = ScriptValue.from_atom(self.realm.remap_atom(mod_idx, cv.atom_id()))
+                }
+                let _ = self.realm.exec_state.reg_stack.set(ra, cv)
+                continue
+            }
+            if op == OP_LOAD_UNDEF {
+                let _ = self.realm.exec_state.reg_stack.set(ra, ScriptValue.undefined())
+                continue
+            }
+            if op == OP_LOAD_NULL {
+                let _ = self.realm.exec_state.reg_stack.set(ra, ScriptValue.null())
+                continue
+            }
+            if op == OP_LOAD_BOOL {
+                let _ = self.realm.exec_state.reg_stack.set(ra, ScriptValue.from_bool(ins.b != 0))
+                continue
+            }
+            if op == OP_LOAD_UNINIT {
+                let _ = self.realm.exec_state.reg_stack.set(ra, ScriptValue.uninitialized())
+                continue
+            }
+
+            // Slow path: flush cached pc & ticks and reload frame metadata next step.
+            self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = pc
+            let _ = self.dispatch_ticks.set(0, ticks)
+            reload_frame = true
+            let ef = self.realm.exec_state.frames.iter_get(top_idx)
 
             if op == OP_LOAD_UNDEF {
                 let _ = self.realm.exec_state.reg_stack.set(ra, ScriptValue.undefined())
@@ -4369,6 +4659,7 @@ impl RegisterVm {
                 self.set_frame_disposal(top_idx, dw)
             }
         }
+        let _ = self.dispatch_ticks.set(0, ticks)
         return RunExit.Completed(ScriptValue.undefined())
     }
 

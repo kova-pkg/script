@@ -1,0 +1,426 @@
+//! M1-D Final Integration & Acceptance Stress Suite:
+//! 1. 10,000-round automatic safepoint GC plateau covering objects, closures,
+//!    dynamic `TAG_HEAP_STR`, computed property keys, `Map`/`WeakMap`, `Promise`,
+//!    and `Proxy` -> flat plateau + 0-byte leak on Realm destroy.
+//! 2. Mandatory verifier gate: corrupt `ScriptModule` fails closed with 0 Realm mutation.
+//! 3. Differential source-vs-KBC1 round-trip execution parity (100% match).
+//! 4. Malformed KBC1 fail-closed corpus (0 panics, 0 Realm mutation).
+//! 5. Deep JS recursion (>= 256 frames) + native re-entry depth limit (<= 16) +
+//!    fuel exhaustion & interrupt firing under active GC.
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.process.{exit}
+import x.script.{
+    BIN_ADD, BIN_LE, BIN_SUB,
+    CallRequest, CallResult, CALL_KIND_ORDINARY,
+    CompileOrExecErr, DecodeLimits, EncodeResult, GcResult, HostCallCtx,
+    InstallResult, InterruptHandle, KbcResourceLimits, KbcSourceIdentity,
+    KbcWireConstant, KbcWireFunction, KbcWireInstr, KbcWireModule,
+    OP_BINARY, OP_GET_GLOBAL, OP_JUMP, OP_JUMP_IF_FALSE, OP_LOAD_CONST,
+    OP_LOAD_INT, OP_LOOP_BACKEDGE, OP_MOVE, OP_RETURN,
+    Realm, SandboxLimits, ScriptErrKind, ScriptError, ScriptModule, ScriptValue,
+    VerifyResult, call_value, collect_garbage, gc_safepoint, is_interrupted, kbc_encode_wire,
+    m1_decode_verify_and_install_kbc1, m1_gc_safepoint,
+    m1_verify_and_encode_kbc1, m1_verify_and_install_module,
+}
+import x.script.ts.{TsRuntime, compile_ts_module}
+
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+fn assert_true(cond: bool, msg: String) -> Result[void, String] {
+    if !cond {
+        return Err("ASSERT FAILED: " + msg)
+    }
+    return Ok(void)
+}
+
+fn clone_bytes(src: Bytes) -> Bytes {
+    return src.slice_copy(0, src.len()) catch { Bytes.new() }
+}
+
+fn patch_u8(src: Bytes, idx: i64, v: u8) -> Bytes {
+    let mut out = clone_bytes(src)
+    out.set(idx, v) catch {}
+    return out
+}
+
+fn test_10k_safepoint_gc_plateau() -> Result[void, String] {
+    let b0 = unsafe { keel_rt_audit_live_bytes() }
+    let h0 = unsafe { keel_rt_audit_live_handles() }
+
+    {
+        let limits = SandboxLimits {
+            fuel: 100000000,
+            max_call_depth: 512,
+            max_objects: 200000,
+        }
+        let mut rt = TsRuntime.with_limits(limits, 64 * 1024 * 1024) catch e {
+            return Err("create rt failed: " + e.format())
+        }
+        defer { rt.destroy() }
+
+        let setup =
+            "const persistentMap = new Map();\n" +
+            "const persistentWm = new WeakMap();\n" +
+            "const anchorKey = { id: 'anchor' };\n" +
+            "persistentWm.set(anchorKey, { ok: true });\n" +
+            "function runBatch(start, count) {\n" +
+            "  let sum = 0;\n" +
+            "  for (let i = start; i < start + count; i++) {\n" +
+            "    const dynStr = 'dyn_' + i + '_' + (i % 97);\n" +
+            "    const dynKey = 'pk_' + (i % 128);\n" +
+            "    const obj = { id: i, text: dynStr };\n" +
+            "    obj[dynKey] = i;\n" +
+            "    const closed = (function(x, s) { return function() { return x + s.length; }; })(i, dynStr);\n" +
+            "    sum += closed() & 15;\n" +
+            "    const m = new Map();\n" +
+            "    m.set(dynStr, obj);\n" +
+            "    const wm = new WeakMap();\n" +
+            "    const wk = { k: i };\n" +
+            "    wm.set(wk, { back: wk, label: dynStr });\n" +
+            "    const p = new Proxy({ v: i }, {\n" +
+            "      get(target, prop) { return prop === 'v' ? target.v : 0; }\n" +
+            "    });\n" +
+            "    sum += p.v & 3;\n" +
+            "    if ((i & 31) === 0) {\n" +
+            "      Promise.resolve(i).then((v) => v + 1);\n" +
+            "    }\n" +
+            "    if (m.get(dynStr).id === i) { sum += 1; }\n" +
+            "  }\n" +
+            "  persistentMap.set('last', start + count);\n" +
+            "  return sum;\n" +
+            "}\n" +
+            "runBatch(0, 200);\n"
+        let _ = rt.eval(setup) catch e { return Err("plateau setup failed: " + e.format()) }
+        let base_objs = rt.vm.realm.gc_live_object_slots() as i64
+        let base_strs = rt.vm.realm.gc_live_string_slots() as i64
+
+        // Batch 1: 5,000 rounds (pure automatic safepoint GC, ZERO manual collect_gc calls)
+        let _ = rt.eval("runBatch(200, 5000);") catch e {
+            return Err("plateau batch 1 failed: " + e.format())
+        }
+        let st1 = rt.vm.realm.gc_stats_snapshot()
+        let mid_objs = rt.vm.realm.gc_live_object_slots() as i64
+        let mid_strs = rt.vm.realm.gc_live_string_slots() as i64
+        let mid_bytes = st1.retained_bytes as i64
+        let auto_runs_1 = st1.collections as i64
+
+        // Batch 2: 5,000 more rounds (total 10,200 rounds)
+        let _ = rt.eval("runBatch(5200, 5000);") catch e {
+            return Err("plateau batch 2 failed: " + e.format())
+        }
+        let st2 = rt.vm.realm.gc_stats_snapshot()
+        let end_objs = rt.vm.realm.gc_live_object_slots() as i64
+        let end_strs = rt.vm.realm.gc_live_string_slots() as i64
+        let end_bytes = st2.retained_bytes as i64
+        let auto_runs_2 = st2.collections as i64
+        let col_allocs = st2.collection_alloc_count as i64
+
+        let still_ok = rt.eval_to_string("persistentWm.get(anchorKey).ok === true && persistentMap.get('last') === 10200") catch e {
+            return Err("plateau integrity check failed: " + e.format())
+        }
+        assert_true(still_ok == "true", "persistent WeakMap/Map entries must survive 10k auto-GC rounds")?
+        assert_true(auto_runs_1 > 0, "automatic GC must trigger during batch 1")?
+        assert_true(auto_runs_2 > auto_runs_1, "automatic GC must continue triggering during batch 2")?
+        assert_true(col_allocs == 0, "GC collection must perform zero internal allocations")?
+        // Verify flat plateau between batch 1 (5k) and batch 2 (10k): no monotonic climb!
+        let obj_growth = end_objs - mid_objs
+        let str_growth = end_strs - mid_strs
+        let byte_growth = end_bytes - mid_bytes
+        println(
+            "PLATEAU_10K base_objs=" + fmt_i64(base_objs) +
+            " mid_objs=" + fmt_i64(mid_objs) +
+            " end_objs=" + fmt_i64(end_objs) +
+            " mid_strs=" + fmt_i64(mid_strs) +
+            " end_strs=" + fmt_i64(end_strs) +
+            " mid_bytes=" + fmt_i64(mid_bytes) +
+            " end_bytes=" + fmt_i64(end_bytes) +
+            " auto_runs_1=" + fmt_i64(auto_runs_1) +
+            " auto_runs_2=" + fmt_i64(auto_runs_2) +
+            " col_allocs=" + fmt_i64(col_allocs)
+        )
+        assert_true(obj_growth <= 64, "live objects climbed monotonically across 5k->10k: delta=" + fmt_i64(obj_growth))?
+        assert_true(str_growth <= 64, "live heap strings climbed monotonically across 5k->10k: delta=" + fmt_i64(str_growth))?
+        assert_true(byte_growth <= 65536, "retained bytes climbed monotonically across 5k->10k: delta=" + fmt_i64(byte_growth))?
+    }
+
+    let b1 = unsafe { keel_rt_audit_live_bytes() }
+    let h1 = unsafe { keel_rt_audit_live_handles() }
+    let db = b1 - b0
+    let dh = h1 - h0
+    println("PLATEAU_AUDIT delta_bytes=" + fmt_i64(db) + " delta_handles=" + fmt_i64(dh))
+    assert_true(db == 0 && dh == 0, "expected 0-byte / 0-handle delta on Realm destroy")?
+    println("PASS test_10k_safepoint_gc_plateau")
+    return Ok(void)
+}
+
+fn check_diff_case(label: String, src: String, expected: String) -> Result[void, String] {
+    let mut rt_src = TsRuntime.create() catch e { return Err(e.format()) }
+    defer { rt_src.destroy() }
+    let src_out = rt_src.eval_to_string(src) catch e {
+        return Err(label + " source eval failed: " + e.format())
+    }
+    assert_true(src_out == expected, label + " source output mismatch: got " + src_out + " expected " + expected)?
+
+    let mut rt_kbc = TsRuntime.create() catch e { return Err(e.format()) }
+    defer { rt_kbc.destroy() }
+    let compiled = compile_ts_module(label + ".js", src) catch e {
+        return Err(label + " compile failed: " + e.format())
+    }
+    let kbc_bytes = match m1_verify_and_encode_kbc1(move compiled) {
+        Ok(b) => b,
+        Err(ve) => return Err(label + " encode failed: " + ve.code + ": " + ve.message),
+    }
+    let midx = m1_decode_verify_and_install_kbc1(mut rt_kbc.vm.realm, kbc_bytes) catch e {
+        return Err(label + " decode/verify/install failed: " + e.format())
+    }
+    let val = rt_kbc.vm.eval_module(midx) catch e {
+        return Err(label + " kbc eval failed: " + e.format())
+    }
+    let lang = rt_kbc.vm.lang
+    let kbc_out = lang.to_string_val(mut rt_kbc.vm, val) catch e {
+        return Err(label + " kbc to_string failed: " + e.format())
+    }
+    assert_true(kbc_out == src_out, label + " diff mismatch: src=" + src_out + " kbc=" + kbc_out)?
+    return Ok(void)
+}
+
+fn test_differential_source_vs_kbc1() -> Result[void, String] {
+    check_diff_case("arith", "(19 + 23) * 2 - 42", "42")?
+    check_diff_case("branch", "7 > 5 ? 7 * 6 : 1", "42")?
+    check_diff_case("nullish", "(null ?? undefined ?? 99) - 44", "55")?
+    check_diff_case("array", "[10, 20, 30, 60][1] + [100, 200][0]", "120")?
+    check_diff_case("obj_elem", "({ a: 40, b: 15 })['a'] + ({ a: 40, b: 15 })['b']", "55")?
+    check_diff_case("str_concat", "'hello' + ' ' + 'kbc1'", "hello kbc1")?
+    check_diff_case("float_div", "15 / 4", "3.75")?
+    check_diff_case("typeof_ops", "typeof 7 + ':' + (typeof true === 'boolean') + ':' + (-(-7))", "number:true:7")?
+    println("PASS test_differential_source_vs_kbc1 (8 cases)")
+    return Ok(void)
+}
+
+fn make_valid_kbc1_sample() -> Result[Bytes, String] {
+    let mut consts = Vec[KbcWireConstant].with_capacity(1)
+    consts.push(KbcWireConstant.Int(42))
+    let mut code = Vec[KbcWireInstr].with_capacity(2)
+    code.push(KbcWireInstr { op: OP_LOAD_CONST, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(KbcWireInstr { op: OP_RETURN, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+    let mut funcs = Vec[KbcWireFunction].with_capacity(1)
+    funcs.push(KbcWireFunction {
+        name: "main",
+        flags: 0,
+        param_count: 0,
+        local_count: 1,
+        max_stack: 1,
+        code: move code,
+    })
+    let wm = KbcWireModule {
+        source: KbcSourceIdentity.zero("kbc1://integration/sample.js"),
+        limits: KbcResourceLimits {
+            max_stack: 8,
+            max_locals: 8,
+            max_constants: 16,
+            max_instructions: 32,
+            max_recursion: 32,
+            max_memory_bytes: 1024 * 1024,
+        },
+        constants: move consts,
+        functions: move funcs,
+    }
+    return match kbc_encode_wire(wm) {
+        Ok(b) => Ok(b),
+        Err(e) => Err("encode valid sample failed: " + e.code + ": " + e.message),
+    }
+}
+
+fn expect_reject_no_mutation(mut realm: Realm, payload: Bytes, label: String) -> Result[void, String] {
+    let atoms_before = realm.atoms.strings.len()
+    let shapes_before = realm.shapes.shape_allocs()
+    let mods_before = realm.modules.len()
+    let ics_before = realm.ics.len()
+    match m1_decode_verify_and_install_kbc1(mut realm, payload) {
+        Ok(_) => return Err(label + ": malformed KBC1 was unexpectedly accepted"),
+        Err(err) => {
+            assert_true(err.name == "VerifyError", label + ": expected VerifyError, got " + err.name)?
+        },
+    }
+    assert_true(realm.atoms.strings.len() == atoms_before, label + ": atoms mutated on reject")?
+    assert_true(realm.shapes.shape_allocs() == shapes_before, label + ": shapes mutated on reject")?
+    assert_true(realm.modules.len() == mods_before, label + ": modules mutated on reject")?
+    assert_true(realm.ics.len() == ics_before, label + ": ics mutated on reject")?
+    return Ok(void)
+}
+
+fn test_malformed_kbc1_fail_closed() -> Result[void, String] {
+    let mut rt = TsRuntime.create() catch e { return Err(e.format()) }
+    defer { rt.destroy() }
+    let valid = make_valid_kbc1_sample()?
+    // Sanity check valid sample installs & runs to 42.
+    let midx = m1_decode_verify_and_install_kbc1(mut rt.vm.realm, clone_bytes(valid)) catch e {
+        return Err("valid sample failed: " + e.format())
+    }
+    let v = rt.vm.eval_module(midx) catch e { return Err("valid sample eval failed: " + e.format()) }
+    assert_true(v.is_int() && v.payload == 42, "valid KBC1 sample must evaluate to 42")?
+
+    // Empty & short slices
+    expect_reject_no_mutation(mut rt.vm.realm, Bytes.new(), "empty")?
+    expect_reject_no_mutation(mut rt.vm.realm, valid.slice_copy(0, 4) catch { Bytes.new() }, "short_header")?
+    expect_reject_no_mutation(mut rt.vm.realm, valid.slice_copy(0, valid.len() / 2) catch { Bytes.new() }, "truncated_half")?
+    expect_reject_no_mutation(mut rt.vm.realm, valid.slice_copy(0, valid.len() - 1) catch { Bytes.new() }, "truncated_minus_1")?
+
+    // Corrupt magic & header bytes
+    expect_reject_no_mutation(mut rt.vm.realm, patch_u8(valid, 0, 0xFF), "bad_magic_0")?
+    expect_reject_no_mutation(mut rt.vm.realm, patch_u8(valid, 4, 99), "bad_version")?
+    expect_reject_no_mutation(mut rt.vm.realm, patch_u8(valid, 6, 1), "bad_flags")?
+
+    // Trailing garbage byte
+    let mut trailing = clone_bytes(valid)
+    trailing.resize(trailing.len() + 1) catch {}
+    expect_reject_no_mutation(mut rt.vm.realm, trailing, "trailing_byte")?
+
+    // Single-byte bit-flip fuzz sweep across every offset of valid payload (skip harmless padding only if rejected)
+    let mut flipped_rejected: i64 = 0
+    let mut fi = 0
+    let vlen = valid.len()
+    while fi < vlen {
+        let orig = valid.as_slice()[fi]
+        let bad = patch_u8(valid, fi, orig ^ 0x5A)
+        let ab = rt.vm.realm.atoms.strings.len()
+        let mb = rt.vm.realm.modules.len()
+        let sb = rt.vm.realm.shapes.shape_allocs()
+        match m1_decode_verify_and_install_kbc1(mut rt.vm.realm, bad) {
+            Ok(_) => {},
+            Err(_) => {
+                flipped_rejected += 1
+                assert_true(rt.vm.realm.atoms.strings.len() == ab, "flip mutated atoms at " + fmt_i64(fi))?
+                assert_true(rt.vm.realm.modules.len() == mb, "flip mutated modules at " + fmt_i64(fi))?
+                assert_true(rt.vm.realm.shapes.shape_allocs() == sb, "flip mutated shapes at " + fmt_i64(fi))?
+            },
+        }
+        fi += 1
+    }
+    assert_true(flipped_rejected > vlen / 2, "expected majority of byte flips rejected fail-closed")?
+    println("PASS test_malformed_kbc1_fail_closed (flipped_rejected=" + fmt_i64(flipped_rejected) + "/" + fmt_i64(vlen) + ")")
+    return Ok(void)
+}
+
+fn test_corrupt_source_module_rejected() -> Result[void, String] {
+    let mut rt = TsRuntime.create() catch e { return Err(e.format()) }
+    defer { rt.destroy() }
+    let mut bad = compile_ts_module("bad.js", "1 + 2;") catch e { return Err(e.format()) }
+    // Corrupt opcode to invalid out-of-range value (> OP_MAX_DEFINED) in entry_func.
+    let entry_i = bad.entry_func as i64
+    let mut ins = bad.funcs.as_slice()[entry_i].code.iter_get(0)
+    ins.op = 250
+    let _ = bad.funcs.as_mut_slice()[entry_i].code.set(0, ins)
+    let mods_before = rt.vm.realm.modules.len()
+    let atoms_before = rt.vm.realm.atoms.strings.len()
+    match m1_verify_and_install_module(mut rt.vm.realm, move bad) {
+        Ok(_) => return Err("corrupt ScriptModule was unexpectedly installed"),
+        Err(err) => {
+            assert_true(err.name == "VerifyError", "expected VerifyError for corrupt source module, got " + err.name)?
+        },
+    }
+    assert_true(rt.vm.realm.modules.len() == mods_before, "modules mutated on corrupt source reject")?
+    assert_true(rt.vm.realm.atoms.strings.len() == atoms_before, "atoms mutated on corrupt source reject")?
+    println("PASS test_corrupt_source_module_rejected")
+    return Ok(void)
+}
+
+fn host_reenter_noop(ctx: HostCallCtx, mut realm: Realm, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let _ = ctx
+    let _ = realm.counters.len()
+    return Ok(if args.len() > 0 { args.iter_get(0) } else { ScriptValue.undefined() })
+}
+
+fn test_deep_recursion_native_reentry_fuel_interrupt_under_gc() -> Result[void, String] {
+    let limits = SandboxLimits {
+        fuel: 5000000,
+        max_call_depth: 512,
+        max_objects: 65536,
+    }
+    let mut rt = TsRuntime.with_limits(limits, 32 * 1024 * 1024) catch e { return Err(e.format()) }
+    defer { rt.destroy() }
+    let _ = rt.register_fn("noop", host_reenter_noop) catch e { return Err(e.format()) }
+
+    // 1) Deep JS recursion (>= 256 frames, here 300 frames) allocating objects & strings under active GC
+    let deep_src =
+        "function rec(n) {\n" +
+        "  const tmp = { n: n, s: 'f_' + n };\n" +
+        "  if (n <= 0) return 0;\n" +
+        "  return 1 + rec(n - 1) + (tmp.s.length & 0);\n" +
+        "}\n" +
+        "rec(300);\n"
+    let deep_out = rt.eval_to_string(deep_src) catch e { return Err("deep recursion 300 failed: " + e.format()) }
+    assert_true(deep_out == "300", "expected rec(300) === 300, got " + deep_out)?
+
+    // 2) Bounded native re-entrancy depth <= 16 (JS -> Array.map (native) -> JS -> ...)
+    let reentry_src =
+        "function dive(d) {\n" +
+        "  if (d <= 0) return 0;\n" +
+        "  return [d].map(function(x) { return 1 + dive(x - 1); })[0];\n" +
+        "}\n" +
+        "dive(32);\n"
+    match rt.eval(reentry_src) {
+        Ok(_) => return Err("expected native re-entrancy depth limit (<= 16) error"),
+        Err(err) => {
+            assert_true(err.kind == ScriptErrKind.RangeError, "expected RangeError on native re-entrancy overflow, got " + err.format())?
+        },
+    }
+    assert_true(rt.vm.realm.exec_state.native_depth == 0, "native_depth must unwind cleanly to 0")?
+    // Verify VM remains healthy after native re-entrancy rejection!
+    let ok_after = rt.eval_to_string("10 + 32") catch e { return Err("post-reentry eval failed: " + e.format()) }
+    assert_true(ok_after == "42", "VM must remain usable after native re-entrancy rejection")?
+
+    // 3) Fuel exhaustion under active GC
+    rt.vm.realm.set_fuel(2000)
+    match rt.eval("let s = 0; for (let i = 0; i < 100000; i++) { const o = { i: i }; s += o.i; } s;") {
+        Ok(_) => return Err("expected FuelExhausted error"),
+        Err(err) => {
+            assert_true(err.kind == ScriptErrKind.FuelExhausted, "expected FuelExhausted, got " + err.format())?
+        },
+    }
+    rt.vm.realm.set_fuel(5000000)
+    let _ = collect_garbage(mut rt.vm.realm)
+
+    // 4) Interrupt firing under active GC
+    let ih = InterruptHandle.create() catch e { return Err("InterruptHandle.create failed: " + e.format()) }
+    defer { let _ = ih.destroy() }
+    rt.vm.set_interrupt(Some(ih))
+    ih.request() catch e { return Err("ih.request failed: " + e.format()) }
+    match rt.eval("let x = 0; for (let i = 0; i < 5000; i++) { x += i; } x;") {
+        Ok(_) => return Err("expected Interrupted error"),
+        Err(err) => {
+            assert_true(is_interrupted(err), "expected Interrupted, got " + err.format())?
+        },
+    }
+    rt.vm.set_interrupt(None)
+    let recovered = rt.eval_to_string("let k = 21; k + k;") catch e { return Err("post-interrupt eval failed: " + e.format()) }
+    assert_true(recovered == "42", "VM must recover cleanly after interrupt")?
+    println("PASS test_deep_recursion_native_reentry_fuel_interrupt_under_gc")
+    return Ok(void)
+}
+
+fn main() -> void {
+    let b0 = unsafe { keel_rt_audit_live_bytes() }
+    let h0 = unsafe { keel_rt_audit_live_handles() }
+
+    test_corrupt_source_module_rejected() catch e { println("FAIL: " + e); exit(1) }
+    test_differential_source_vs_kbc1() catch e { println("FAIL: " + e); exit(1) }
+    test_malformed_kbc1_fail_closed() catch e { println("FAIL: " + e); exit(1) }
+    test_deep_recursion_native_reentry_fuel_interrupt_under_gc() catch e { println("FAIL: " + e); exit(1) }
+    test_10k_safepoint_gc_plateau() catch e { println("FAIL: " + e); exit(1) }
+
+    let b1 = unsafe { keel_rt_audit_live_bytes() }
+    let h1 = unsafe { keel_rt_audit_live_handles() }
+    let db = b1 - b0
+    let dh = h1 - h0
+    println("TOTAL_AUDIT delta_bytes=" + fmt_i64(db) + " delta_handles=" + fmt_i64(dh))
+    if db != 0 || dh != 0 {
+        println("FAIL: non-zero total leak delta")
+        exit(1)
+    }
+    println("M1-D integration suite PASS")
+}

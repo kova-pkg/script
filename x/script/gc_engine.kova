@@ -185,6 +185,92 @@ impl Realm {
     }
 
     @no_suspend
+    pub fn str_byte_len(self, val: ScriptValue) -> i64 {
+        if val.tag == TAG_STRING {
+            let s = self.atoms.resolve(val.atom_id())
+            return unsafe { keel_str_byte_len(s) }
+        }
+        if val.tag == TAG_HEAP_STR {
+            return self.heap_strings.byte_len(StringId.new(val.heap_str_id())) ?? 0
+        }
+        return 0
+    }
+
+    /// Copy raw UTF-8/WTF-8 bytes of a string value into a heap `Bytes` buffer
+    /// (never allocates inside `string_arena`).
+    @no_suspend
+    fn str_bytes_copy(self, val: ScriptValue) -> Bytes {
+        if val.tag == TAG_STRING {
+            let s = self.atoms.resolve(val.atom_id())
+            return Bytes.from_str(s) catch { Bytes.new() }
+        }
+        if val.tag == TAG_HEAP_STR {
+            return self.heap_strings.view_bytes(StringId.new(val.heap_str_id()), |src| Bytes.from_slice(src)) ?? Bytes.new()
+        }
+        return Bytes.new()
+    }
+
+    /// Concatenate two JS string values directly into a `TAG_HEAP_STR` without
+    /// allocating intermediate copies inside `string_arena`.
+    pub fn concat_heap_strs(mut self, a: ScriptValue, b: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        let la = self.str_byte_len(a)
+        let lb = self.str_byte_len(b)
+        let total = la.checked_add(lb) ?? {
+            return Err(make_gc_oom_error("string concatenation length overflow"))
+        }
+        if total == 0 {
+            return Ok(ScriptValue.from_atom(ATOM_EMPTY))
+        }
+        // Reserve headroom for operand copies + concatenated result before touching the arena.
+        let need_arena = total.checked_mul(2) ?? {
+            return Err(make_gc_oom_error("string concatenation length overflow"))
+        }
+        self.reserve_arena_bytes(need_arena)?
+        if let Some(reason) = self.gc_driver.should_collect() {
+            let mut empty = Vec[ScriptValue].new()
+            let _ = self.collect_gc_via_x_gc(empty, empty, false, reason)
+        }
+        let ba = self.str_bytes_copy(a)
+        let bb = self.str_bytes_copy(b)
+        let sa = ba.as_slice()
+        let sb = bb.as_slice()
+        let mut buf = Bytes.with_capacity(total)
+        buf.resize(total) catch {
+            return Err(make_gc_oom_error("failed to allocate heap string bytes"))
+        }
+        let mut dst = buf.as_mut_slice()
+        let mut i = 0
+        while i < sa.len() {
+            dst[i] = sa[i]
+            i += 1
+        }
+        let off = sa.len()
+        let mut j = 0
+        while j < sb.len() {
+            dst[off + j] = sb[j]
+            j += 1
+        }
+        match self.heap_strings.alloc_with_retry(mut self.gc_driver, move buf, false) {
+            Ok(sid) => return Ok(ScriptValue.from_heap_str(sid.raw)),
+            Err(err) => {
+                if err.kind == GcError.NeedsEmergencyGc {
+                    let AllocError { kind: _, value: back } = move err
+                    let mut empty = Vec[ScriptValue].new()
+                    let _ = self.collect_gc_via_x_gc(empty, empty, false, GcReason.Emergency)
+                    let _ = self.gc_driver.begin_emergency_retry()
+                    let retry_res = self.heap_strings.alloc_with_retry(mut self.gc_driver, move back, true)
+                    self.gc_driver.end_emergency_retry()
+                    match retry_res {
+                        Ok(sid) => return Ok(ScriptValue.from_heap_str(sid.raw)),
+                        Err(_) => return Err(make_gc_oom_error("realm heap string budget exceeded")),
+                    }
+                }
+                return Err(make_gc_oom_error("realm heap string budget exceeded"))
+            },
+        }
+    }
+
+    @no_suspend
     pub fn str_is_empty(self, val: ScriptValue) -> bool {
         if val.tag == TAG_STRING {
             return val.atom_id() == ATOM_EMPTY || self.atoms.resolve(val.atom_id()) == ""

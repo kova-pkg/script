@@ -1,0 +1,99 @@
+//! M1-D Unified Policy Gate: Mandatory `VerifiedModule` Publication & Automatic GC Safepoints.
+//!
+//! All source-compiled modules and KBC1-decoded modules flow through `kbc_verify`
+//! -> opaque `VerifiedModule` -> `install_module` before VM registration/execution.
+//! Malformed modules fail closed with zero mutation to `Realm` (atoms, shapes,
+//! inline caches, or module registry).
+
+package x.script
+
+import diagnostic
+import gc_contract
+import heap
+import m1_contract
+import m1_memory_types
+import m1_module_types
+import opcode
+import std.bytes.{Bytes}
+import std.fmt.{fmt_i64}
+
+pub const M1_VERIFY_ENABLED: bool = true
+pub const M1_AUTO_GC_ENABLED: bool = true
+
+pub fn m1_default_verify_limits() -> VerifyLimits {
+    return VerifyLimits.canonical()
+}
+
+pub fn m1_default_decode_limits() -> DecodeLimits {
+    return DecodeLimits.canonical()
+}
+
+pub fn m1_verify_err_to_script_err(err: ModuleVerifyError) -> ScriptError {
+    let mut msg = err.code + ": " + err.message
+    if err.function >= 0 {
+        msg = msg + " (fn=" + fmt_i64(err.function)
+        if err.instruction >= 0 {
+            msg = msg + ", pc=" + fmt_i64(err.instruction)
+        }
+        msg = msg + ")"
+    } else if err.byte_offset >= 0 {
+        msg = msg + " (offset=" + fmt_i64(err.byte_offset) + ")"
+    }
+    return ScriptError.runtime(ScriptErrKind.HostError, "VerifyError", msg)
+}
+
+/// Verify an in-memory `ScriptModule` through the canonical verifier and install
+/// the resulting immutable `VerifiedModule` into `realm`. Fail-closed: rejected
+/// modules never mutate `realm`.
+pub fn m1_verify_and_install_module(mut realm: Realm, move module: ScriptModule) -> Result[u32, ScriptError] {
+    if !M1_VERIFY_ENABLED {
+        return realm.register_module_owned(move module, true)
+    }
+    return match verify_script_module(move module, m1_default_verify_limits()) {
+        VerifyResult.Verified(move verified) => match install_module(mut realm, move verified) {
+            InstallResult.Installed(id) => Ok(id),
+            InstallResult.Rejected(err) => Err(err),
+        },
+        VerifyResult.Rejected(verr) => Err(m1_verify_err_to_script_err(verr)),
+    }
+}
+
+/// Decode, verify, and install a KBC1 byte payload into `realm` using canonical
+/// host-enforced decode limits. Fail-closed: malformed bytes never mutate `realm`.
+pub fn m1_decode_verify_and_install_kbc1(mut realm: Realm, bytes: Bytes) -> Result[u32, ScriptError] {
+    return m1_decode_verify_and_install_kbc1_with_limits(mut realm, bytes, m1_default_decode_limits())
+}
+
+pub fn m1_decode_verify_and_install_kbc1_with_limits(
+    mut realm: Realm,
+    bytes: Bytes,
+    limits: DecodeLimits,
+) -> Result[u32, ScriptError] {
+    return match decode_and_verify_kbc1(bytes, limits) {
+        VerifyResult.Verified(move verified) => match install_module(mut realm, move verified) {
+            InstallResult.Installed(id) => Ok(id),
+            InstallResult.Rejected(err) => Err(err),
+        },
+        VerifyResult.Rejected(verr) => Err(m1_verify_err_to_script_err(verr)),
+    }
+}
+
+/// Verify a `ScriptModule` and encode it to KBC1 v1.0 wire bytes when eligible
+/// (rejects v1.1-deferred features deterministically).
+pub fn m1_verify_and_encode_kbc1(move module: ScriptModule) -> Result[Bytes, ModuleVerifyError] {
+    return match verify_script_module(move module, m1_default_verify_limits()) {
+        VerifyResult.Verified(verified) => match encode_kbc1(verified) {
+            EncodeResult.Encoded(bytes) => Ok(bytes),
+            EncodeResult.Rejected(err) => Err(err),
+        },
+        VerifyResult.Rejected(err) => Err(err),
+    }
+}
+
+/// Trigger automatic GC collection when the `x.gc` controller requests it.
+pub fn m1_gc_safepoint(mut realm: Realm) -> GcResult {
+    if !M1_AUTO_GC_ENABLED {
+        return GcResult.NotNeeded
+    }
+    return gc_safepoint(mut realm)
+}

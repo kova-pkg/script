@@ -15,8 +15,9 @@ import semantics
 import x.script.{
     FrozenModule, HostCallback, LangSemantics, Realm, RegisterVm, SandboxLimits, ScriptError,
     ScriptModule, ScriptValue, copy_frozen_module, freeze_module,
+    m1_decode_verify_and_install_kbc1, m1_gc_safepoint, m1_verify_and_install_module,
 }
-import std.bytes.{ByteSize}
+import std.bytes.{ByteSize, Bytes}
 import std.collections.{Vec}
 import std.err.{TrapInfo, isolate}
 import std.mem.{ArenaMgr}
@@ -103,8 +104,24 @@ impl TsRuntime {
     }
 
     fn run_module(mut self, move module: ScriptModule) -> Result[ScriptValue, ScriptError] {
-        let midx = self.vm.realm.register_module_owned(move module, true)?
-        return self.vm.eval_module(midx)
+        let midx = m1_verify_and_install_module(mut self.vm.realm, move module)?
+        let res = self.vm.eval_module(midx)
+        let _ = m1_gc_safepoint(mut self.vm.realm)
+        return res
+    }
+
+    pub fn eval_kbc1(mut self, bytes: Bytes) -> Result[ScriptValue, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            let midx = m1_decode_verify_and_install_kbc1(mut self.vm.realm, bytes)?
+            let res = self.vm.eval_module(midx)
+            let _ = m1_gc_safepoint(mut self.vm.realm)
+            res
+        }
+        return match result {
+            Ok(value) => Ok(value),
+            Err(err) => Err(copy_error(err)),
+        }
     }
 
     fn compile_and_run(mut self, name: String, code: String) -> Result[ScriptValue, ScriptError] {

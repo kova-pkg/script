@@ -39,7 +39,7 @@ import x.script.{
     UN_BIT_NOT, UN_NEG, UN_NOT, UN_POS, UN_TYPEOF, UN_VOID,
     ClosureCell, IterStepResult, IteratorCell, LangSemantics, MapPair, MicrotaskJob, NativeFnCell, ProxyCell,
     Realm, RegExpCell, RegisterVm, ScriptErrKind, ScriptError, ScriptValue,
-    is_symbol_prop_key, is_uncatchable, parse_f64_str, push_utf8_codepoint, push_utf16_prefix,
+    is_symbol_prop_key, is_uncatchable, m1_verify_and_install_module, parse_f64_str, push_utf8_codepoint, push_utf16_prefix,
     symbol_to_prop_key, utf16_code_unit_at, utf16_is_well_formed, utf16_len,
     utf16_prefix_byte_len, utf16_slice, utf16_to_well_formed,
 }
@@ -52,6 +52,85 @@ import std.text.{contains, ends_with, find_byte_offset, split_vec, starts_with, 
 
 pub struct TsSemantics {
     pub dummy: u8,
+}
+
+fn bigint_parse_decimal(s: String) -> Result[i64, ScriptError] {
+    let n = unsafe { keel_str_byte_len(s) }
+    if n == 0 {
+        return Ok(0)
+    }
+    let mut i = 0
+    let mut neg = false
+    let first = unsafe { keel_str_byte_at(s, 0) }
+    if first == 45 { // '-'
+        neg = true
+        i = 1
+    } else if first == 43 { // '+'
+        i = 1
+    }
+    if i >= n {
+        return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Cannot convert " + s + " to a BigInt"))
+    }
+    let mut base: i64 = 10
+    if i + 1 < n && unsafe { keel_str_byte_at(s, i) } == 48 {
+        let p = unsafe { keel_str_byte_at(s, i + 1) }
+        if p == 120 || p == 88 { base = 16; i += 2 }
+        else if p == 111 || p == 79 { base = 8; i += 2 }
+        else if p == 98 || p == 66 { base = 2; i += 2 }
+    }
+    if i >= n {
+        return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Cannot convert " + s + " to a BigInt"))
+    }
+    // Accumulate as negative to cover i64::MIN (-9223372036854775808) without overflow.
+    let mut acc: i64 = 0
+    while i < n {
+        let ch = unsafe { keel_str_byte_at(s, i) }
+        let d: i64 = if ch >= 48 && ch <= 57 { ch - 48 }
+                     else if ch >= 97 && ch <= 102 { 10 + (ch - 97) }
+                     else if ch >= 65 && ch <= 70 { 10 + (ch - 65) }
+                     else { -1 }
+        if d < 0 || d >= base {
+            return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Cannot convert " + s + " to a BigInt"))
+        }
+        let m = acc.checked_mul(base) ?? {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "BigInt out of i64 range"))
+        }
+        let next = m.checked_sub(d) ?? {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "BigInt out of i64 range"))
+        }
+        acc = next
+        i += 1
+    }
+    if neg {
+        return Ok(acc)
+    }
+    let zero: i64 = 0
+    let pos = zero.checked_sub(acc) ?? {
+        return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "BigInt out of i64 range"))
+    }
+    return Ok(pos)
+}
+
+fn bigint_cmp_f64(b: i64, n: f64) -> i64 {
+    // Returns -1 if b < n, 0 if b == n, 1 if b > n (caller handles NaN separately).
+    if is_inf(n) {
+        return if n > 0.0 { -1 } else { 1 }
+    }
+    // Exact range of signed i64 is [-2^63, 2^63). 2^63 = 9223372036854775808.0 is exact in f64.
+    let limit = 9223372036854775808.0
+    if n >= limit {
+        return -1
+    }
+    if n < -limit {
+        return 1
+    }
+    let trunc = if n >= 0.0 { n.floor() } else { n.ceil() }
+    let ti = trunc as i64
+    if b < ti { return -1 }
+    if b > ti { return 1 }
+    if n == trunc { return 0 }
+    // b == trunc, check fractional part sign
+    return if n > trunc { -1 } else { 1 }
 }
 
 fn arg_at(args: Vec[ScriptValue], idx: i64) -> ScriptValue {
@@ -354,6 +433,20 @@ impl LangSemantics for TsSemantics {
             let rp = if rhs.is_object() { js_to_primitive(vm, rhs, false)? } else { rhs }
             if rp.is_object() || rp.is_heap_string() { vm.realm.pinned_roots.push(rp) }
             if lp.is_string() || rp.is_string() {
+                if lp.is_string() && rp.is_string() {
+                    let result_bytes = vm.realm.str_byte_len(lp).checked_add(vm.realm.str_byte_len(rp)) ?? {
+                        return Err(ScriptError.runtime(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "realm arena budget exceeded"))
+                    }
+                    vm.realm.reserve_arena_bytes(result_bytes)?
+                    vm.charge_fuel(1 + result_bytes / 4096)?
+                    return vm.realm.concat_heap_strs(lp, rp)
+                }
+                let l_est = if lp.is_string() { vm.realm.str_byte_len(lp) } else { 0 }
+                let r_est = if rp.is_string() { vm.realm.str_byte_len(rp) } else { 0 }
+                let est_bytes = l_est.checked_add(r_est) ?? {
+                    return Err(ScriptError.runtime(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "realm arena budget exceeded"))
+                }
+                vm.realm.reserve_arena_bytes(est_bytes)?
                 let ls = self.to_string_val(vm, lp)?
                 let rs = self.to_string_val(vm, rp)?
                 let result_bytes = unsafe { keel_str_byte_len(ls) + keel_str_byte_len(rs) }
@@ -393,6 +486,26 @@ impl LangSemantics for TsSemantics {
                           else { lp.payload >= rp.payload }
                 return Ok(ScriptValue.from_bool(res))
             }
+            if lp.is_bigint() && rp.is_number() {
+                let rn = rp.as_f64()
+                if is_nan(rn) { return Ok(ScriptValue.from_bool(false)) }
+                let cmp = bigint_cmp_f64(lp.payload, rn)
+                let res = if op == BIN_LT { cmp < 0 }
+                          else if op == BIN_LE { cmp <= 0 }
+                          else if op == BIN_GT { cmp > 0 }
+                          else { cmp >= 0 }
+                return Ok(ScriptValue.from_bool(res))
+            }
+            if lp.is_number() && rp.is_bigint() {
+                let ln = lp.as_f64()
+                if is_nan(ln) { return Ok(ScriptValue.from_bool(false)) }
+                let cmp = -bigint_cmp_f64(rp.payload, ln)
+                let res = if op == BIN_LT { cmp < 0 }
+                          else if op == BIN_LE { cmp <= 0 }
+                          else if op == BIN_GT { cmp > 0 }
+                          else { cmp >= 0 }
+                return Ok(ScriptValue.from_bool(res))
+            }
             let ln = js_to_number(vm, lp)?
             let rn = js_to_number(vm, rp)?
             if is_nan(ln) || is_nan(rn) {
@@ -422,8 +535,21 @@ impl LangSemantics for TsSemantics {
             if op == BIN_POW {
                 if b < 0 { return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Exponent must be positive")) }
                 let mut acc: i64 = 1
-                let mut k: i64 = 0
-                while k < b { acc *= a; k += 1 }
+                let mut base_v: i64 = a
+                let mut exp: i64 = b
+                while exp > 0 {
+                    if (exp & 1) != 0 {
+                        acc = acc.checked_mul(base_v) ?? {
+                            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "BigInt exponentiation exceeds i64 range"))
+                        }
+                    }
+                    exp = exp >> 1
+                    if exp > 0 {
+                        base_v = base_v.checked_mul(base_v) ?? {
+                            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "BigInt exponentiation exceeds i64 range"))
+                        }
+                    }
+                }
                 return Ok(ScriptValue.from_bigint(acc))
             }
             if op == BIN_BIT_AND { return Ok(ScriptValue.from_bigint(a & b)) }
@@ -473,8 +599,11 @@ impl LangSemantics for TsSemantics {
         // Primitive auto-boxing (`"abc".length`, `"abc".slice`, `(10).toString`, `true.toString`)
         if !recv.is_object() {
             if recv.is_string() && key == ATOM_LENGTH {
+                if vm.realm.str_is_ascii(recv) {
+                    return Ok(ScriptValue.from_i64(vm.realm.str_byte_len(recv)))
+                }
                 let s = vm.realm.str_val(recv)
-                let ulen = utf16_len(s, vm.realm.str_is_ascii(recv))
+                let ulen = utf16_len(s, false)
                 return Ok(ScriptValue.from_i64(ulen))
             }
             let proto_slot = if recv.is_string() { CNT_PROTO_STRING }
@@ -1070,7 +1199,7 @@ impl LangSemantics for TsSemantics {
         if is_json || ends_with(resolved, ".json") {
             let parsed_json = exec_json_parse(mut vm, src, ScriptValue.undefined())?
             let synth = compile_ts_module(resolved, "export default undefined;")?
-            let midx = vm.realm.register_module_owned(synth, true)?
+            let midx = m1_verify_and_install_module(mut vm.realm, move synth)?
             let mi = midx as i64
             let _ = vm.realm.modules.as_mut_slice()[mi].bindings.insert(ATOM_DEFAULT as i64, parsed_json)
             let exports_obj = vm.realm.modules.as_slice()[mi].exports_obj
@@ -1081,7 +1210,7 @@ impl LangSemantics for TsSemantics {
             return Ok(midx)
         }
         let compiled = compile_ts_module(resolved, src)?
-        let midx = vm.realm.register_module_owned(compiled, true)?
+        let midx = m1_verify_and_install_module(mut vm.realm, move compiled)?
         vm.realm.modules.as_mut_slice()[midx as i64].isolated = true
         return Ok(midx)
     }
@@ -1468,6 +1597,30 @@ fn loose_eq(mut vm: RegisterVm, a: ScriptValue, b: ScriptValue) -> Result[bool, 
     }
     if a.is_string() && b.is_number() {
         return Ok((js_to_number(vm, a)?) == b.as_f64())
+    }
+    if a.is_bigint() && b.is_number() {
+        let bn = b.as_f64()
+        if is_nan(bn) { return Ok(false) }
+        return Ok(bigint_cmp_f64(a.payload, bn) == 0)
+    }
+    if a.is_number() && b.is_bigint() {
+        let an = a.as_f64()
+        if is_nan(an) { return Ok(false) }
+        return Ok(bigint_cmp_f64(b.payload, an) == 0)
+    }
+    if a.is_bigint() && b.is_string() {
+        let s = trim(vm.realm.str_val(b))
+        return match bigint_parse_decimal(s) {
+            Ok(bv) => Ok(a.payload == bv),
+            Err(_) => Ok(false),
+        }
+    }
+    if a.is_string() && b.is_bigint() {
+        let s = trim(vm.realm.str_val(a))
+        return match bigint_parse_decimal(s) {
+            Ok(av) => Ok(av == b.payload),
+            Err(_) => Ok(false),
+        }
     }
     if a.is_bool() {
         return loose_eq(vm, ScriptValue.from_i64(a.payload), b)
@@ -2693,7 +2846,12 @@ fn dispatch_array_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this_v
         return Ok(this_val)
     }
     if bid == BI_ARR_FLAT {
-        let depth = if arg_at(args, 0).is_undefined() { 1 } else { (js_to_number(vm, arg_at(args, 0))?) as i64 }
+        let depth = if arg_at(args, 0).is_undefined() {
+            1
+        } else {
+            let d = js_to_number(vm, arg_at(args, 0))?
+            if is_nan(d) || d <= 0.0 { 0 } else if is_inf(d) || d > 1000000.0 { 1000000 } else { d as i64 }
+        }
         let out_id = vm.realm.alloc_array(len)?
         flatten_into(vm, out_id, oid, depth)?
         return Ok(ScriptValue.from_object(out_id))
@@ -3180,7 +3338,7 @@ fn dispatch_string_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this_
         defer { unsafe { keel_buf_free(buf) } }
         let mut i = 0
         while i < cnt { unsafe { keel_buf_push_str(buf, s) }; i += 1 }
-        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { keel_buf_as_str(buf) } + "")))
+        return vm.realm.alloc_heap_str(unsafe { keel_buf_as_str(buf) } + "")
     }
     if bid == BI_STR_PAD_START || bid == BI_STR_PAD_END {
         let target_len = (js_to_number(vm, arg_at(args, 0))?) as i64
@@ -3214,7 +3372,7 @@ fn dispatch_string_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this_
         }
         push_utf16_prefix(buf, pad_s, pad_asc, remainder_units)
         if bid == BI_STR_PAD_START { unsafe { keel_buf_push_str(buf, s) } }
-        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { keel_buf_as_str(buf) } + "")))
+        return vm.realm.alloc_heap_str(unsafe { keel_buf_as_str(buf) } + "")
     }
     if bid == BI_STR_SPLIT {
         let out_id = vm.realm.alloc_array(4)?
@@ -3347,10 +3505,18 @@ fn dispatch_scalar_and_math_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i
         if a0.is_bool() { return Ok(ScriptValue.from_bigint(a0.payload)) }
         if a0.is_string() {
             let s = trim(vm.realm.str_val(a0))
-            let v = parse_f64_str(s) as i64
+            let v = bigint_parse_decimal(s)?
             return Ok(ScriptValue.from_bigint(v))
         }
-        return Ok(ScriptValue.from_bigint(a0.as_f64() as i64))
+        let nf = a0.as_f64()
+        if is_nan(nf) || is_inf(nf) || nf.floor() != nf {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "The number cannot be converted to a BigInt because it is not an integer"))
+        }
+        let limit = 9223372036854775808.0
+        if nf >= limit || nf < -limit {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "BigInt out of i64 range"))
+        }
+        return Ok(ScriptValue.from_bigint(nf as i64))
     }
     if bid == BI_SYMBOL_CTOR {
         let desc = if a0.is_undefined() { "" } else { sem.to_string_val(vm, a0)? }
@@ -3397,7 +3563,18 @@ fn dispatch_scalar_and_math_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i
     if bid == BI_MATH_FLOOR { return Ok(ScriptValue.from_f64(n.floor())) }
     if bid == BI_MATH_CEIL { return Ok(ScriptValue.from_f64(n.ceil())) }
     if bid == BI_MATH_ROUND { return Ok(ScriptValue.from_f64(n.round())) }
-    if bid == BI_MATH_TRUNC { return Ok(ScriptValue.from_f64(if is_nan(n) || is_inf(n) { n } else { (n as i64) as f64 })) }
+    if bid == BI_MATH_TRUNC {
+        let t = if is_nan(n) || is_inf(n) || n == 0.0 {
+            n
+        } else if n > -1.0 && n < 0.0 {
+            -0.0
+        } else if n < 0.0 {
+            n.ceil()
+        } else {
+            n.floor()
+        }
+        return Ok(ScriptValue.from_f64(t))
+    }
     if bid == BI_MATH_SQRT { return Ok(ScriptValue.from_f64(n.sqrt())) }
     if bid == BI_MATH_POW { return Ok(ScriptValue.from_f64(n.pow(js_to_number(vm, arg_at(args, 1))?))) }
     if bid == BI_MATH_SIN { return Ok(ScriptValue.from_f64(n.sin())) }
