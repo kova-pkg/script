@@ -3007,7 +3007,6 @@ impl RegisterVm {
             }
 
             if reload_frame {
-                ticks = self.dispatch_ticks.iter_get(0)
                 top_idx = self.realm.exec_state.frames.len() - 1
                 if self.frame_meta.as_slice()[top_idx].has_disposal {
                     let _ = self.dispatch_ticks.set(0, ticks)
@@ -3153,8 +3152,30 @@ impl RegisterVm {
                                 }
                                 let base = self.realm.exec_state.frames.as_slice()[top_idx].base_reg
                                 let _ = self.realm.exec_state.reg_stack.set(base + (handler.catch_reg as i64), js_val)
+                                let cur_pc = self.realm.exec_state.frames.as_slice()[top_idx].pc
+                                if handler.catch_pc <= cur_pc {
+                                    if let Err(fuel_err) = self.realm.consume_fuel(1) {
+                                        let popped = self.pop_and_cleanup_top_frame(true)
+                                        match self.deliver_throw(popped, fuel_err, floor) {
+                                            Ok(Some(exit)) => { return exit },
+                                            Ok(None) => { continue },
+                                            Err(err2) => { return self.unwind_to_floor(floor, err2) },
+                                        }
+                                    }
+                                }
                                 self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = handler.catch_pc
                             } else if handler.finally_pc >= 0 {
+                                let cur_pc = self.realm.exec_state.frames.as_slice()[top_idx].pc
+                                if handler.finally_pc <= cur_pc {
+                                    if let Err(fuel_err) = self.realm.consume_fuel(1) {
+                                        let popped = self.pop_and_cleanup_top_frame(true)
+                                        match self.deliver_throw(popped, fuel_err, floor) {
+                                            Ok(Some(exit)) => { return exit },
+                                            Ok(None) => { continue },
+                                            Err(err2) => { return self.unwind_to_floor(floor, err2) },
+                                        }
+                                    }
+                                }
                                 let fpc = self.enter_finally(handler, FrameCompletion.Throw(err.clone()))
                                 self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = fpc
                             } else {

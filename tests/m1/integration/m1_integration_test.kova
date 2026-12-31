@@ -13,14 +13,15 @@ import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.process.{exit}
 import x.script.{
-    ATOM_VALUE,
+    ATOM_EMPTY, ATOM_VALUE,
     BIN_ADD, BIN_LE, BIN_SUB,
     CallRequest, CallResult, CALL_KIND_ORDINARY,
     CompileOrExecErr, DecodeLimits, EncodeResult, GcResult, HostCallCtx,
     InstallResult, InterruptHandle, KbcResourceLimits, KbcSourceIdentity,
     KbcWireConstant, KbcWireFunction, KbcWireInstr, KbcWireModule,
-    OP_BINARY, OP_GET_GLOBAL, OP_JUMP, OP_JUMP_IF_FALSE, OP_LOAD_CONST,
-    OP_LOAD_INT, OP_LOOP_BACKEDGE, OP_MOVE, OP_RETURN,
+    OP_BINARY, OP_GET_GLOBAL, OP_JUMP, OP_JUMP_IF_FALSE, OP_JUMP_IF_NULLISH,
+    OP_LOAD_CONST, OP_LOAD_INT, OP_LOAD_NULL, OP_LOOP_BACKEDGE, OP_MOVE,
+    OP_NEW_OBJ, OP_PUSH_TRY, OP_RETURN, OP_THROW,
     Realm, SandboxLimits, ScriptErrKind, ScriptError, ScriptModule, ScriptValue,
     TAG_HEAP_STR,
     VerifyResult, call_value, collect_garbage, gc_safepoint, is_interrupted, kbc_encode_wire,
@@ -551,6 +552,205 @@ fn test_r1_review_regressions() -> Result[void, String] {
     return Ok(void)
 }
 
+fn test_r2_review_regressions() -> Result[void, String] {
+    // 1) P0: Backward exception-handler target (PUSH_TRY catch_pc=0; THROW) MUST be rejected by verifier.
+    {
+        let mut rt = TsRuntime.create() catch e { return Err(e.format()) }
+        defer { rt.destroy() }
+        let mut code = Vec[KbcWireInstr].with_capacity(3)
+        code.push(KbcWireInstr { op: OP_LOAD_INT, flags: 0, a: 0, b: 0, c: 0, imm: 1 })
+        code.push(KbcWireInstr { op: OP_PUSH_TRY, flags: 0, a: 1, b: 0, c: 65535, imm: 0 })
+        code.push(KbcWireInstr { op: OP_THROW, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+        let mut funcs = Vec[KbcWireFunction].with_capacity(1)
+        funcs.push(KbcWireFunction {
+            name: "bad_try_loop",
+            flags: 0,
+            param_count: 0,
+            local_count: 2,
+            max_stack: 2,
+            code: move code,
+        })
+        let wm = KbcWireModule {
+            source: KbcSourceIdentity.zero("kbc1://integration/bad_try_loop.js"),
+            limits: KbcResourceLimits {
+                max_stack: 8, max_locals: 8, max_constants: 8,
+                max_instructions: 16, max_recursion: 16, max_memory_bytes: 1024 * 1024,
+            },
+            constants: Vec[KbcWireConstant].new(),
+            functions: move funcs,
+        }
+        let bytes = match kbc_encode_wire(wm) {
+            Ok(b) => b,
+            Err(ve) => return Err("bad_try_loop encode failed: " + ve.code + ": " + ve.message),
+        }
+        match rt.eval_kbc1(bytes) {
+            Ok(_) => return Err("backward PUSH_TRY catch target was unexpectedly accepted!"),
+            Err(err) => {
+                assert_true(err.name == "VerifyError", "expected VerifyError on backward catch target, got " + err.format())?
+            },
+        }
+    }
+
+    // 2) P1: Consecutive slow-path OP_JUMP_IF_NULLISH self-loop with pending interrupt & ample fuel MUST interrupt.
+    {
+        let mut rt = TsRuntime.with_limits(SandboxLimits { fuel: 100000, max_call_depth: 64, max_objects: 8192 }, 8 * 1024 * 1024) catch e {
+            return Err(e.format())
+        }
+        defer { rt.destroy() }
+        let ih = InterruptHandle.create() catch e { return Err(e.format()) }
+        defer { let _ = ih.destroy() }
+        rt.vm.set_interrupt(Some(ih))
+        ih.request() catch e { return Err(e.format()) }
+        let mut code = Vec[KbcWireInstr].with_capacity(3)
+        code.push(KbcWireInstr { op: OP_LOAD_NULL, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+        code.push(KbcWireInstr { op: OP_JUMP_IF_NULLISH, flags: 0, a: 0, b: 0, c: 0, imm: 1 })
+        code.push(KbcWireInstr { op: OP_RETURN, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+        let mut funcs = Vec[KbcWireFunction].with_capacity(1)
+        funcs.push(KbcWireFunction {
+            name: "slow_spin",
+            flags: 0,
+            param_count: 0,
+            local_count: 1,
+            max_stack: 1,
+            code: move code,
+        })
+        let wm = KbcWireModule {
+            source: KbcSourceIdentity.zero("kbc1://integration/slow_spin.js"),
+            limits: KbcResourceLimits {
+                max_stack: 8, max_locals: 8, max_constants: 8,
+                max_instructions: 16, max_recursion: 16, max_memory_bytes: 1024 * 1024,
+            },
+            constants: Vec[KbcWireConstant].new(),
+            functions: move funcs,
+        }
+        let bytes = match kbc_encode_wire(wm) {
+            Ok(b) => b,
+            Err(ve) => return Err("slow_spin encode failed: " + ve.code + ": " + ve.message),
+        }
+        match rt.eval_kbc1(bytes) {
+            Ok(_) => return Err("slow-path self-loop ignored pending interrupt!"),
+            Err(err) => {
+                assert_true(is_interrupted(err), "expected Interrupted on slow-path OP_JUMP_IF_NULLISH loop, got " + err.format())?
+            },
+        }
+        rt.vm.set_interrupt(None)
+    }
+
+    // 3) P1 & P1: BigInt(object) passes "number" hint to Symbol.toPrimitive; failed OrdinaryToPrimitive throws TypeError.
+    {
+        let mut rt = TsRuntime.create() catch e { return Err(e.format()) }
+        defer { rt.destroy() }
+        let src =
+            "let seenHint = '';\n" +
+            "const hinted = { [Symbol.toPrimitive](h) { seenHint = h; return 77; } };\n" +
+            "if (BigInt(hinted) !== 77n) throw new Error('hinted BigInt mismatch');\n" +
+            "if (seenHint !== 'number') throw new Error('expected number hint, got ' + seenHint);\n" +
+            "let threwType = false;\n" +
+            "try { BigInt({ valueOf() { return {}; }, toString() { return {}; } }); } catch (e) { threwType = e instanceof TypeError; }\n" +
+            "if (!threwType) throw new Error('failed OrdinaryToPrimitive must throw TypeError');\n" +
+            "'ok';"
+        let out = rt.eval_to_string(src) catch e { return Err("BigInt R2 failed: " + e.format()) }
+        assert_true(out == "ok", "BigInt R2 mismatch: " + out)?
+    }
+
+    // 4) P1: Realm.concat_heap_strs validates stale/invalid handle even when combined with empty string.
+    {
+        let mut rt = TsRuntime.create() catch e { return Err(e.format()) }
+        defer { rt.destroy() }
+        let stale = rt.vm.realm.alloc_heap_str("ephemeral_stale") catch e { return Err(e.format()) }
+        let _ = collect_garbage(mut rt.vm.realm)
+        let empty = ScriptValue.from_atom(ATOM_EMPTY)
+        match rt.vm.realm.concat_heap_strs(stale, empty) {
+            Ok(_) => return Err("concat_heap_strs accepted stale handle via empty-result shortcut!"),
+            Err(_) => {},
+        }
+    }
+
+    // 5) P1: KBC1 arms GC internally right before returning heap string AND before throwing heap string.
+    {
+        let mut rt = TsRuntime.with_limits(SandboxLimits { fuel: 200000, max_call_depth: 64, max_objects: 20000 }, 16 * 1024 * 1024) catch e {
+            return Err(e.format())
+        }
+        defer { rt.destroy() }
+
+        // Build KBC1 fixture: allocates 4200 objects in loop (arming GC), then concats two strings into TAG_HEAP_STR and returns (or throws).
+        let make_arming_kbc = |do_throw: bool| -> Result[Bytes, String] {
+            let mut consts = Vec[KbcWireConstant].with_capacity(2)
+            consts.push(KbcWireConstant.Text("kbc_arm_"))
+            consts.push(KbcWireConstant.Text(if do_throw { "thrown_ok" } else { "return_ok" }))
+            let mut code = Vec[KbcWireInstr].with_capacity(14)
+            code.push(KbcWireInstr { op: OP_LOAD_INT, flags: 0, a: 0, b: 0, c: 0, imm: 0 })     // i = 0
+            code.push(KbcWireInstr { op: OP_LOAD_INT, flags: 0, a: 1, b: 0, c: 0, imm: 4200 })  // limit
+            code.push(KbcWireInstr { op: OP_LOAD_INT, flags: 0, a: 2, b: 0, c: 0, imm: 1 })     // step
+            // pc 3: loop head
+            code.push(KbcWireInstr { op: OP_BINARY, flags: 0, a: 3, b: 0, c: 1, imm: BIN_LE as i64 })
+            code.push(KbcWireInstr { op: OP_JUMP_IF_FALSE, flags: 0, a: 3, b: 0, c: 0, imm: 8 })
+            code.push(KbcWireInstr { op: OP_NEW_OBJ, flags: 0, a: 4, b: 0, c: 0, imm: 0 })
+            code.push(KbcWireInstr { op: OP_BINARY, flags: 0, a: 0, b: 0, c: 2, imm: BIN_ADD as i64 })
+            code.push(KbcWireInstr { op: OP_LOOP_BACKEDGE, flags: 0, a: 0, b: 0, c: 0, imm: 3 })
+            // pc 8: concat fresh TAG_HEAP_STR and return/throw
+            code.push(KbcWireInstr { op: OP_LOAD_CONST, flags: 0, a: 5, b: 0, c: 0, imm: 0 })
+            code.push(KbcWireInstr { op: OP_LOAD_CONST, flags: 0, a: 6, b: 0, c: 0, imm: 1 })
+            code.push(KbcWireInstr { op: OP_BINARY, flags: 0, a: 7, b: 5, c: 6, imm: BIN_ADD as i64 })
+            if do_throw {
+                code.push(KbcWireInstr { op: OP_THROW, flags: 0, a: 7, b: 0, c: 0, imm: 0 })
+            } else {
+                code.push(KbcWireInstr { op: OP_RETURN, flags: 0, a: 7, b: 0, c: 0, imm: 0 })
+            }
+            let mut funcs = Vec[KbcWireFunction].with_capacity(1)
+            funcs.push(KbcWireFunction {
+                name: if do_throw { "kbc_throw_gc" } else { "kbc_ret_gc" },
+                flags: 0, param_count: 0, local_count: 8, max_stack: 8, code: move code,
+            })
+            let wm = KbcWireModule {
+                source: KbcSourceIdentity.zero("kbc1://integration/arm_gc.js"),
+                limits: KbcResourceLimits {
+                    max_stack: 16, max_locals: 16, max_constants: 8,
+                    max_instructions: 32, max_recursion: 16, max_memory_bytes: 1024 * 1024,
+                },
+                constants: move consts,
+                functions: move funcs,
+            }
+            return match kbc_encode_wire(wm) {
+                Ok(b) => Ok(b),
+                Err(ve) => Err("arm_gc encode failed: " + ve.code + ": " + ve.message),
+            }
+        }
+
+        let c0 = rt.vm.realm.gc_stats_snapshot().collections
+        let ret_bytes = make_arming_kbc(false)?
+        let ret_val = rt.eval_kbc1(ret_bytes) catch e { return Err("kbc_ret_gc failed: " + e.format()) }
+        let c1 = rt.vm.realm.gc_stats_snapshot().collections
+        assert_true(c1 > c0, "GC must collect during KBC1 return fixture")?
+        assert_true(rt.vm.realm.str_val(ret_val) == "kbc_arm_return_ok", "KBC1 returned heap string corrupted across GC")?
+
+        let thr_bytes = make_arming_kbc(true)?
+        match rt.eval_kbc1(thr_bytes) {
+            Ok(_) => return Err("kbc_throw_gc unexpectedly succeeded"),
+            Err(err) => {
+                let c2 = rt.vm.realm.gc_stats_snapshot().collections
+                assert_true(c2 > c1, "GC must collect during KBC1 throw fixture")?
+                assert_true(rt.vm.realm.str_val(err.thrown) == "kbc_arm_thrown_ok", "KBC1 thrown heap string corrupted across GC")?
+            },
+        }
+
+        // Source-path thrown-value survival under pending exit GC.
+        let _ = rt.register_fn("armGc", host_arm_gc) catch e { return Err(e.format()) }
+        let c3 = rt.vm.realm.gc_stats_snapshot().collections
+        match rt.eval("const msg = 'src_exit_' + 'thrown_ok'; armGc(); throw msg;") {
+            Ok(_) => return Err("source throw unexpectedly succeeded"),
+            Err(err) => {
+                let c4 = rt.vm.realm.gc_stats_snapshot().collections
+                assert_true(c4 > c3, "GC must collect during source exit safepoint on throw")?
+                assert_true(rt.vm.realm.str_val(err.thrown) == "src_exit_thrown_ok", "source thrown heap string corrupted across exit GC")?
+            },
+        }
+    }
+
+    println("PASS test_r2_review_regressions (all 5 R2 groups)")
+    return Ok(void)
+}
+
 fn main() -> void {
     let b0 = unsafe { keel_rt_audit_live_bytes() }
     let h0 = unsafe { keel_rt_audit_live_handles() }
@@ -560,6 +760,7 @@ fn main() -> void {
     test_malformed_kbc1_fail_closed() catch e { println("FAIL: " + e); exit(1) }
     test_deep_recursion_native_reentry_fuel_interrupt_under_gc() catch e { println("FAIL: " + e); exit(1) }
     test_r1_review_regressions() catch e { println("FAIL: " + e); exit(1) }
+    test_r2_review_regressions() catch e { println("FAIL: " + e); exit(1) }
     test_10k_safepoint_gc_plateau() catch e { println("FAIL: " + e); exit(1) }
 
     let b1 = unsafe { keel_rt_audit_live_bytes() }

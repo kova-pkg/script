@@ -212,7 +212,7 @@ pub fn resolve_module_specifier(referrer: String, specifier: String) -> String {
     return normalize_module_path(path_join(path_dirname(referrer), specifier))
 }
 
-fn js_to_primitive(mut vm: RegisterVm, val: ScriptValue, prefer_string: bool) -> Result[ScriptValue, ScriptError] {
+fn js_to_primitive_hint(mut vm: RegisterVm, val: ScriptValue, hint: String) -> Result[ScriptValue, ScriptError] {
     if !val.is_object() {
         return Ok(val)
     }
@@ -220,11 +220,12 @@ fn js_to_primitive(mut vm: RegisterVm, val: ScriptValue, prefer_string: bool) ->
     let exotic_prim = vm.get_prop_fast_or_slow(val, to_prim_key, -1)?
     if !exotic_prim.is_nullish() {
         let mut pargs = Vec[ScriptValue].with_capacity(1)
-        pargs.push(ScriptValue.from_atom(vm.realm.atoms.intern(if prefer_string { "string" } else { "default" })))
+        pargs.push(ScriptValue.from_atom(vm.realm.atoms.intern(hint)))
         let res = vm.call_value(exotic_prim, val, pargs)?
         if !res.is_object() { return Ok(res) }
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "[Symbol.toPrimitive] must return a primitive value"))
     }
+    let prefer_string = hint == "string"
     let first_m = if prefer_string { ATOM_TO_STRING } else { ATOM_VALUE_OF }
     let second_m = if prefer_string { ATOM_VALUE_OF } else { ATOM_TO_STRING }
     let m1 = vm.get_prop_fast_or_slow(val, first_m, -1)?
@@ -239,7 +240,11 @@ fn js_to_primitive(mut vm: RegisterVm, val: ScriptValue, prefer_string: bool) ->
         let r2 = vm.call_value(m2, val, empty)?
         if !r2.is_object() { return Ok(r2) }
     }
-    return Ok(ScriptValue.from_atom(vm.realm.atoms.intern("[object Object]")))
+    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot convert object to primitive value"))
+}
+
+fn js_to_primitive(mut vm: RegisterVm, val: ScriptValue, prefer_string: bool) -> Result[ScriptValue, ScriptError] {
+    return js_to_primitive_hint(vm, val, if prefer_string { "string" } else { "default" })
 }
 
 pub fn js_to_number(mut vm: RegisterVm, val: ScriptValue) -> Result[f64, ScriptError] {
@@ -3513,7 +3518,7 @@ fn dispatch_scalar_and_math_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i
         return Ok(ScriptValue.from_bool(sem.is_truthy(vm.realm, a0)))
     }
     if bid == BI_BIGINT_CTOR {
-        let prim = if a0.is_object() { js_to_primitive(vm, a0, false)? } else { a0 }
+        let prim = if a0.is_object() { js_to_primitive_hint(vm, a0, "number")? } else { a0 }
         let _pin_bi = vm.realm.pinned_roots.len()
         if prim.is_heap_string() { vm.realm.pinned_roots.push(prim) }
         defer {

@@ -216,6 +216,25 @@ impl Realm {
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "expected string operand in concat_heap_strs"))
     }
 
+    @no_suspend
+    fn checked_str_byte_len(self, val: ScriptValue) -> Result[i64, ScriptError] {
+        if val.tag == TAG_STRING {
+            let aid = val.atom_id() as i64
+            if aid < 0 || aid >= self.atoms.strings.len() {
+                return Err(ScriptError.runtime(ScriptErrKind.HostError, "InternalError", "invalid atom string handle during concat"))
+            }
+            let len = unsafe { keel_str_byte_len(self.atoms.strings.as_slice()[aid]) }
+            return Ok(len)
+        }
+        if val.tag == TAG_HEAP_STR {
+            return match self.heap_strings.byte_len(StringId.new(val.heap_str_id())) {
+                Some(n) => Ok(n),
+                None => Err(ScriptError.runtime(ScriptErrKind.HostError, "InternalError", "invalid heap string handle during concat")),
+            }
+        }
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "expected string operand in concat_heap_strs"))
+    }
+
     /// Concatenate two JS string values directly into a `TAG_HEAP_STR` while
     /// rooting both operands across any adaptive or emergency GC cycle.
     pub fn concat_heap_strs(mut self, a: ScriptValue, b: ScriptValue) -> Result[ScriptValue, ScriptError] {
@@ -231,8 +250,9 @@ impl Realm {
                 let _ = self.pinned_roots.pop()
             }
         }
-        let la = self.str_byte_len(a)
-        let lb = self.str_byte_len(b)
+        // Validate both operand handles strictly BEFORE any empty-result shortcut.
+        let la = self.checked_str_byte_len(a)?
+        let lb = self.checked_str_byte_len(b)?
         let total = la.checked_add(lb) ?? {
             return Err(make_gc_oom_error("string concatenation length overflow"))
         }

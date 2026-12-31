@@ -589,6 +589,9 @@ fn verify_func_cfg(
                 key.iterator_async_reg = ins.b
             }
             if (cf & CF_PUSH_TRY) != 0 && ins.c != KBC_NO_REG {
+                if (ins.c as i64) <= pc {
+                    return Err(verr("invalid_jump_target", "finally handler target must point forward", fi, pc))
+                }
                 key.pending_finally_pc = ins.c
                 let finally_id = cfg.intern_handler(key, depth)
                 key.pending_finally_pc = KBC_NO_REG
@@ -596,6 +599,9 @@ fn verify_func_cfg(
                 cfg.queue_state(code, ins.c as i64, finally_id, state.dispose_depth, pc)?
             }
             if (cf & CF_PUSH_TRY) != 0 && ins.b != KBC_NO_REG {
+                if (ins.b as i64) <= pc {
+                    return Err(verr("invalid_jump_target", "catch handler target must point forward", fi, pc))
+                }
                 let catch_handler = if key.finally_handler < 0 {
                     state.handler
                 } else {
