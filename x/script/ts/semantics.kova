@@ -1646,6 +1646,7 @@ fn dispatch_object_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this_
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Object.groupBy requires a callback function"))
         }
         let iter_v = sem.get_iterator(vm, a0, false)?
+        if iter_v.is_object() { vm.realm.pinned_roots.push(iter_v) }
         let mut idx: i64 = 0
         while true {
             let step = sem.iter_next(vm, iter_v)?
@@ -1717,6 +1718,7 @@ fn dispatch_array_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this_v
         let iter_res = sem.get_iterator(vm, src, false)
         match iter_res {
             Ok(iter_v) => {
+                if iter_v.is_object() { vm.realm.pinned_roots.push(iter_v) }
                 let mut idx: i64 = 0
                 while true {
                     let step = sem.iter_next(vm, iter_v)?
@@ -2023,6 +2025,16 @@ fn dispatch_array_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this_v
     }
 
     let snap = vm.realm.objects.as_slice()[oid as i64].elements.clone()
+    let _pin_snap = vm.realm.pinned_roots.len()
+    defer { while vm.realm.pinned_roots.len() > _pin_snap { let _ = vm.realm.pinned_roots.pop() } }
+    let mut _si = 0
+    while _si < snap.len() {
+        let _sv = snap.iter_get(_si)
+        if _sv.is_object() {
+            vm.realm.pinned_roots.push(_sv)
+        }
+        _si += 1
+    }
 
     if bid == BI_ARR_REDUCE || bid == BI_ARR_REDUCE_RIGHT {
         let is_right = bid == BI_ARR_REDUCE_RIGHT
@@ -3021,6 +3033,7 @@ fn dispatch_map_set_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Map.groupBy requires a callback function"))
         }
         let iter_v = sem.get_iterator(vm, arg_at(args, 0), false)?
+        if iter_v.is_object() { vm.realm.pinned_roots.push(iter_v) }
         let mut idx: i64 = 0
         while true {
             let step = sem.iter_next(vm, iter_v)?
@@ -3066,16 +3079,20 @@ fn dispatch_map_set_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this
         if size < 0.0 {
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Negative set-like size"))
         }
+        let _pin_sl = vm.realm.pinned_roots.len()
+        defer { while vm.realm.pinned_roots.len() > _pin_sl { let _ = vm.realm.pinned_roots.pop() } }
         let _k_tmp = vm.realm.atoms.intern("has")
         let has = vm.get_prop_fast_or_slow(a0, _k_tmp, -1)?
         if !is_callable_obj(vm.realm, has) {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Set-like has must be callable"))
         }
+        if has.is_object() { vm.realm.pinned_roots.push(has) }
         let _k_tmp = vm.realm.atoms.intern("keys")
         let keys = vm.get_prop_fast_or_slow(a0, _k_tmp, -1)?
         if !is_callable_obj(vm.realm, keys) {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Set-like keys must be callable"))
         }
+        if keys.is_object() { vm.realm.pinned_roots.push(keys) }
         return exec_set_algebra(vm, bid, map_idx, SetLike { object: a0, size: size, has: has, keys: keys })
     }
     if bid == BI_MAP_GET {
@@ -3149,6 +3166,12 @@ fn dispatch_map_set_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this
     if bid == BI_MAP_FOR_EACH || bid == BI_SET_FOR_EACH {
         let cb = a0
         let this_arg = arg_at(args, 1)
+        vm.realm.maps.as_mut_slice()[map_idx].active_iters += 1
+        defer {
+            if vm.realm.maps.as_slice()[map_idx].active_iters > 0 {
+                vm.realm.maps.as_mut_slice()[map_idx].active_iters -= 1
+            }
+        }
         let mut i = 0
         while i < vm.realm.maps.as_slice()[map_idx].entries.len() {
             let p = vm.realm.maps.as_slice()[map_idx].entries.iter_get(i)
@@ -3215,17 +3238,7 @@ fn dispatch_iterator_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, thi
                 let it_inner = vm.realm.iterators.as_slice()[o_idx].inner_iter
                 let it_target = vm.realm.iterators.as_slice()[o_idx].target
                 if !was_done {
-                    vm.realm.iterators.as_mut_slice()[o_idx].done = true
-                    if (it_kind == ITER_MAP_ENTRIES || it_kind == ITER_MAP_KEYS ||
-                        it_kind == ITER_MAP_VALUES || it_kind == ITER_SET_VALUES) && it_target.is_object() {
-                        let tid = it_target.obj_id() as i64
-                        if vm.realm.objects.as_slice()[tid].exotic_kind == EXOTIC_MAP {
-                            let midx = vm.realm.objects.as_slice()[tid].exotic_idx as i64
-                            if vm.realm.maps.as_slice()[midx].active_iters > 0 {
-                                vm.realm.maps.as_mut_slice()[midx].active_iters -= 1
-                            }
-                        }
-                    }
+                    vm.realm.finish_collection_iter(o_idx)
                     if it_kind == ITER_HELPER_FLAT_MAP || it_kind == ITER_HELPER_CONCAT {
                         close_iterator(vm, it_inner)?
                     }

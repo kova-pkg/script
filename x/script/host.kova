@@ -21,51 +21,35 @@ pub trait LangSemantics {
     @no_suspend
     pub fn typeof_str(self, realm: Realm, val: ScriptValue) -> String
     @no_suspend
-    @no_suspend
     pub fn to_string_val(self, mut vm: RegisterVm, val: ScriptValue) -> Result[String, ScriptError]
-    @no_suspend
     @no_suspend
     pub fn to_prop_key(self, mut vm: RegisterVm, val: ScriptValue) -> Result[u32, ScriptError]
     @no_suspend
-    @no_suspend
     pub fn binary_op(self, mut vm: RegisterVm, op: u16, lhs: ScriptValue, rhs: ScriptValue) -> Result[ScriptValue, ScriptError]
-    @no_suspend
     @no_suspend
     pub fn unary_op(self, mut vm: RegisterVm, op: u16, operand: ScriptValue) -> Result[ScriptValue, ScriptError]
     @no_suspend
-    @no_suspend
     pub fn get_prop_slow(self, mut vm: RegisterVm, recv: ScriptValue, key: u32) -> Result[ScriptValue, ScriptError]
-    @no_suspend
     @no_suspend
     pub fn set_prop_slow(self, mut vm: RegisterVm, recv: ScriptValue, key: u32, val: ScriptValue) -> Result[void, ScriptError]
     @no_suspend
-    @no_suspend
     pub fn get_elem(self, mut vm: RegisterVm, recv: ScriptValue, index: ScriptValue) -> Result[ScriptValue, ScriptError]
-    @no_suspend
     @no_suspend
     pub fn set_elem(self, mut vm: RegisterVm, recv: ScriptValue, index: ScriptValue, val: ScriptValue) -> Result[void, ScriptError]
     @no_suspend
-    @no_suspend
     pub fn delete_prop(self, mut vm: RegisterVm, recv: ScriptValue, key: u32) -> Result[bool, ScriptError]
-    @no_suspend
     @no_suspend
     pub fn delete_elem(self, mut vm: RegisterVm, recv: ScriptValue, index: ScriptValue) -> Result[bool, ScriptError]
     @no_suspend
-    @no_suspend
     pub fn call_builtin(self, mut vm: RegisterVm, builtin_id: i64, this_val: ScriptValue, args: Vec[ScriptValue], nf_cell: NativeFnCell) -> Result[ScriptValue, ScriptError]
-    @no_suspend
     @no_suspend
     pub fn construct_builtin(self, mut vm: RegisterVm, builtin_id: i64, args: Vec[ScriptValue], nf_cell: NativeFnCell) -> Result[ScriptValue, ScriptError]
     @no_suspend
-    @no_suspend
     pub fn get_iterator(self, mut vm: RegisterVm, iterable: ScriptValue, is_async: bool) -> Result[ScriptValue, ScriptError]
-    @no_suspend
     @no_suspend
     pub fn iter_next(self, mut vm: RegisterVm, iter_val: ScriptValue) -> Result[IterStepResult, ScriptError]
     @no_suspend
-    @no_suspend
     pub fn make_runtime_error_val(self, mut vm: RegisterVm, err: ScriptError) -> Result[ScriptValue, ScriptError]
-    @no_suspend
     @no_suspend
     pub fn resolve_import(self, mut vm: RegisterVm, referrer: String, specifier: String, is_json: bool) -> Result[u32, ScriptError]
 }

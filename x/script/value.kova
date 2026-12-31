@@ -266,6 +266,11 @@ impl ScriptValue {
         if self.tag == TAG_UNDEFINED || self.tag == TAG_NULL {
             return true
         }
+        if self.tag == TAG_EXTERNAL {
+            return self.external_realm_tag() == other.external_realm_tag() &&
+                self.external_idx() == other.external_idx() &&
+                self.aux == other.aux
+        }
         return self.payload == other.payload && self.aux == other.aux
     }
 

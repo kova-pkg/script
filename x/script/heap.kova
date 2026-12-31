@@ -1110,6 +1110,10 @@ impl Realm {
                 if self.objects.as_slice()[i].gc_mark != 0 {
                     self.objects.as_mut_slice()[i].gc_mark = 0
                 } else {
+                    if self.objects.as_slice()[i].exotic_kind == EXOTIC_ITERATOR {
+                        let it_idx = self.objects.as_slice()[i].exotic_idx as i64
+                        self.finish_collection_iter(it_idx)
+                    }
                     self.objects.as_mut_slice()[i].slots.clear()
                     self.objects.as_mut_slice()[i].accessors.clear()
                     self.objects.as_mut_slice()[i].elements.clear()
@@ -1126,6 +1130,28 @@ impl Realm {
         self.set_counter(CNT_GC_RUNS, self.counter(CNT_GC_RUNS) + 1)
         self.set_counter(CNT_GC_RECLAIMED, self.counter(CNT_GC_RECLAIMED) + reclaimed)
         return reclaimed
+    }
+
+    pub fn finish_collection_iter(mut self, it_idx: i64) -> void {
+        if it_idx < 0 || it_idx >= self.iterators.len() {
+            return
+        }
+        if self.iterators.as_slice()[it_idx].done {
+            return
+        }
+        self.iterators.as_mut_slice()[it_idx].done = true
+        let kind = self.iterators.as_slice()[it_idx].kind
+        let target = self.iterators.as_slice()[it_idx].target
+        if (kind == ITER_MAP_ENTRIES || kind == ITER_MAP_KEYS ||
+            kind == ITER_MAP_VALUES || kind == ITER_SET_VALUES) && target.is_object() {
+            let tid = target.obj_id() as i64
+            if tid >= 0 && tid < self.objects.len() && self.objects.as_slice()[tid].exotic_kind == EXOTIC_MAP {
+                let midx = self.objects.as_slice()[tid].exotic_idx as i64
+                if midx >= 0 && midx < self.maps.len() && self.maps.as_slice()[midx].active_iters > 0 {
+                    self.maps.as_mut_slice()[midx].active_iters -= 1
+                }
+            }
+        }
     }
 
     fn is_weak_key_marked(self, key: ScriptValue) -> bool {

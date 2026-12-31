@@ -2,9 +2,8 @@
 
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
-import std.mem.{FrozenIsland}
 import std.task.{monotonic_now_ns}
-import x.script.{SandboxLimits, ScriptError, ScriptModule, ScriptValue}
+import x.script.{FrozenModule, SandboxLimits, ScriptError, ScriptValue}
 import x.script.ts.{TsRuntime, compile_frozen_ts}
 
 struct BenchStat {
@@ -58,9 +57,8 @@ fn summarize(samples: Vec[i64]) -> BenchStat {
     }
 }
 
-fn measure_frozen(rt: TsRuntime, move frozen: FrozenIsland[ScriptModule], warmup: i64,
+fn measure_frozen(mut rt: TsRuntime, move frozen: FrozenModule, warmup: i64,
     iterations: i64, label: String) -> Result[BenchStat, ScriptError] {
-    defer frozen.destroy()
     let samples = Vec[i64].with_capacity(iterations)
     defer samples.destroy()
     let mut i = 0

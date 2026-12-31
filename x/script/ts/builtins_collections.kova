@@ -54,6 +54,9 @@ pub fn alloc_map_like(mut vm: RegisterVm, is_set: bool, is_weak: bool, init_arg:
         vm.realm.pinned_roots.push(map_val)
         let lang = vm.lang
         let iter_v = lang.get_iterator(mut vm, init_arg, false)?
+        if iter_v.is_object() {
+            vm.realm.pinned_roots.push(iter_v)
+        }
         while true {
             vm.realm.consume_fuel(1)?
             let step = lang.iter_next(mut vm, iter_v)?
@@ -227,6 +230,12 @@ pub fn exec_set_algebra(mut vm: RegisterVm, bid: i64, set_idx: i64, other: SetLi
         bid == BI_SET_IS_DISJOINT_FROM))
 
     if scan_receiver {
+        vm.realm.maps.as_mut_slice()[set_idx].active_iters += 1
+        defer {
+            if vm.realm.maps.as_slice()[set_idx].active_iters > 0 {
+                vm.realm.maps.as_mut_slice()[set_idx].active_iters -= 1
+            }
+        }
         let mut i = 0
         while i < vm.realm.maps.as_slice()[set_idx].entries.len() {
             vm.realm.consume_fuel(1)?
@@ -256,8 +265,13 @@ pub fn exec_set_algebra(mut vm: RegisterVm, bid: i64, set_idx: i64, other: SetLi
             }
         }
         let iter = set_like_keys(mut vm, other)?
-        vm.realm.pinned_roots.push(iter)
+        if iter.is_object() {
+            vm.realm.pinned_roots.push(iter)
+        }
         let next = vm.get_prop_fast_or_slow(iter, ATOM_NEXT, -1)?
+        if next.is_object() {
+            vm.realm.pinned_roots.push(next)
+        }
         while true {
             vm.realm.consume_fuel(1)?
             let step = step_script_iterator(mut vm, iter, next)?
@@ -284,6 +298,9 @@ pub fn exec_set_algebra(mut vm: RegisterVm, bid: i64, set_idx: i64, other: SetLi
 // ============================================================================
 
 pub fn alloc_iterator_obj(mut vm: RegisterVm, move cell: IteratorCell) -> Result[ScriptValue, ScriptError] {
+    let idx = vm.realm.iterators.len() as u32
+    let proto_id = vm.realm.counter(CNT_PROTO_ITERATOR)
+    let oid = vm.realm.alloc_object_with_proto(proto_id, EXOTIC_ITERATOR, idx)?
     if (cell.kind == ITER_MAP_ENTRIES || cell.kind == ITER_MAP_KEYS ||
         cell.kind == ITER_MAP_VALUES || cell.kind == ITER_SET_VALUES) && cell.target.is_object() {
         let tid = cell.target.obj_id() as i64
@@ -292,9 +309,6 @@ pub fn alloc_iterator_obj(mut vm: RegisterVm, move cell: IteratorCell) -> Result
             vm.realm.maps.as_mut_slice()[midx].active_iters += 1
         }
     }
-    let idx = vm.realm.iterators.len() as u32
-    let proto_id = vm.realm.counter(CNT_PROTO_ITERATOR)
-    let oid = vm.realm.alloc_object_with_proto(proto_id, EXOTIC_ITERATOR, idx)?
     vm.realm.iterators.push(move cell)
     return Ok(ScriptValue.from_object(oid))
 }
@@ -414,10 +428,7 @@ pub fn step_exotic_iterator(mut vm: RegisterVm, iter_oid: u32) -> Result[IterSte
                 return Ok(IterStepResult { value: ScriptValue.from_object(pair_id), done: false })
             }
         }
-        vm.realm.iterators.as_mut_slice()[it_idx].done = true
-        if vm.realm.maps.as_slice()[midx].active_iters > 0 {
-            vm.realm.maps.as_mut_slice()[midx].active_iters -= 1
-        }
+        vm.realm.finish_collection_iter(it_idx)
         return Ok(IterStepResult { value: ScriptValue.undefined(), done: true })
     }
 

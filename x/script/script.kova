@@ -25,7 +25,7 @@ extern "C" fn keel_island_retain_frozen(handle: *mut void) -> *mut void
 extern "C" fn keel_island_release_frozen(handle: *mut void) -> void
 extern "C" fn keel_island_destroy(handle: *mut void) -> void
 
-const KSM_MAGIC: u32 = 0x4b534d31
+const KSM_MAGIC: u32 = 0x314d534b
 const KSM_VERSION: u32 = 1
 const KSM_HEADER_BYTES: i64 = 16
 
@@ -126,6 +126,16 @@ impl SlabReader {
     fn ensure(self, need: i64) -> Result[void, ScriptError] {
         if need < 0 || self.pos < 0 || self.pos > self.total || need > self.total - self.pos {
             return Err(slab_corrupt("frozen module slab is truncated"))
+        }
+        return Ok(void)
+    }
+
+    fn ensure_count(self, count: i64, elem_min_bytes: i64) -> Result[void, ScriptError] {
+        if count < 0 || elem_min_bytes <= 0 || self.pos < 0 || self.pos > self.total {
+            return Err(slab_corrupt("invalid count in frozen module slab"))
+        }
+        if count > (self.total - self.pos) / elem_min_bytes {
+            return Err(slab_corrupt("frozen module count exceeds remaining slab bytes"))
         }
         return Ok(void)
     }
@@ -379,6 +389,7 @@ fn deserialize_module(base: i64, total: i64) -> Result[ScriptModule, ScriptError
 
     // AtomTable
     let str_len = r.read_u32()? as i64
+    r.ensure_count(str_len, 5)?
     let mut strings = Vec[String].with_capacity(str_len)
     let mut ascii_flags = Vec[u8].with_capacity(str_len)
     let mut map = HashMap[String, i64].with_capacity(str_len)
@@ -392,6 +403,7 @@ fn deserialize_module(base: i64, total: i64) -> Result[ScriptModule, ScriptError
         i += 1
     }
     let sym_len = r.read_u32()? as i64
+    r.ensure_count(sym_len, 4)?
     let mut sym_descriptions = Vec[String].with_capacity(sym_len)
     i = 0
     while i < sym_len {
@@ -399,6 +411,7 @@ fn deserialize_module(base: i64, total: i64) -> Result[ScriptModule, ScriptError
         i += 1
     }
     let g_len = r.read_u32()? as i64
+    r.ensure_count(g_len, 12)?
     let mut global_sym_map = HashMap[String, i64].with_capacity(g_len)
     i = 0
     while i < g_len {
@@ -410,6 +423,7 @@ fn deserialize_module(base: i64, total: i64) -> Result[ScriptModule, ScriptError
 
     // Constants
     let c_len = r.read_u32()? as i64
+    r.ensure_count(c_len, 16)?
     let mut constants = Vec[ScriptValue].with_capacity(c_len)
     i = 0
     while i < c_len {
@@ -419,6 +433,7 @@ fn deserialize_module(base: i64, total: i64) -> Result[ScriptModule, ScriptError
 
     // Functions
     let f_len = r.read_u32()? as i64
+    r.ensure_count(f_len, 21)?
     let mut funcs = Vec[CompiledFunc].with_capacity(f_len)
     i = 0
     while i < f_len {
@@ -428,6 +443,7 @@ fn deserialize_module(base: i64, total: i64) -> Result[ScriptModule, ScriptError
         let fflags = r.read_u8()?
         let ic_count = r.read_u32()?
         let code_len = r.read_u32()? as i64
+        r.ensure_count(code_len, 20)?
         let mut code = Vec[Instr].with_capacity(code_len)
         let mut ci = 0
         while ci < code_len {
@@ -435,6 +451,7 @@ fn deserialize_module(base: i64, total: i64) -> Result[ScriptModule, ScriptError
             ci += 1
         }
         let uv_len = r.read_u32()? as i64
+        r.ensure_count(uv_len, 3)?
         let mut upvals = Vec[UpvalDesc].with_capacity(uv_len)
         let mut ui = 0
         while ui < uv_len {
@@ -461,6 +478,7 @@ fn deserialize_module(base: i64, total: i64) -> Result[ScriptModule, ScriptError
 
     // Imports
     let imp_len = r.read_u32()? as i64
+    r.ensure_count(imp_len, 14)?
     let mut imports = Vec[ImportBinding].with_capacity(imp_len)
     i = 0
     while i < imp_len {
@@ -476,6 +494,7 @@ fn deserialize_module(base: i64, total: i64) -> Result[ScriptModule, ScriptError
 
     // Exports
     let exp_len = r.read_u32()? as i64
+    r.ensure_count(exp_len, 8)?
     let mut exports = Vec[ExportBinding].with_capacity(exp_len)
     i = 0
     while i < exp_len {
@@ -488,6 +507,7 @@ fn deserialize_module(base: i64, total: i64) -> Result[ScriptModule, ScriptError
 
     // LineMap
     let lm_len = r.read_u32()? as i64
+    r.ensure_count(lm_len, 8)?
     let mut line_starts = Vec[i64].with_capacity(lm_len)
     i = 0
     while i < lm_len {
