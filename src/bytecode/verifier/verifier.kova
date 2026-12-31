@@ -2044,6 +2044,7 @@ impl Cfg {
 
     fn queue_state(
         mut self,
+        code: []CheckInstruction,
         target: i64,
         handler: i64,
         dispose_depth: i64,
@@ -2056,12 +2057,32 @@ impl Cfg {
                 CfgState { handler: handler, dispose_depth: dispose_depth },
             )
             self.queue.push(CfgWork.Visit(target))
-        } else if previous.handler != handler || previous.dispose_depth != dispose_depth {
+        } else if previous.handler != handler {
             return Err(self.error(
                 VerifyErrorKind.StackMismatch,
                 "join at instruction " + fmt_i64(target) + " has an inconsistent control stack",
                 source,
             ))
+        } else if previous.dispose_depth != dispose_depth {
+            if code[target].opcode == OP_RUN_DISPOSE {
+                let run_target = code[target].imm
+                let dbase = self.dispose_base(handler)
+                if run_target < dbase || run_target > dispose_depth || run_target > previous.dispose_depth {
+                    return Err(self.error(
+                        VerifyErrorKind.InvalidStackDepth,
+                        "dispose join target is outside incoming dispose stack",
+                        source,
+                    ))
+                }
+                let normalized = if dispose_depth < previous.dispose_depth { dispose_depth } else { previous.dispose_depth }
+                let _ = self.states.set(target, CfgState { handler: handler, dispose_depth: normalized })
+            } else {
+                return Err(self.error(
+                    VerifyErrorKind.StackMismatch,
+                    "join at instruction " + fmt_i64(target) + " has an inconsistent control stack",
+                    source,
+                ))
+            }
         }
         return Ok(void)
     }
@@ -2091,9 +2112,10 @@ impl Cfg {
         return id
     }
 
-    fn enter_finally(mut self, id: i64, origin: i64, source: i64) -> Result[void, VerifyError] {
+    fn enter_finally(mut self, code: []CheckInstruction, id: i64, origin: i64, source: i64) -> Result[void, VerifyError] {
         let mut handler = self.handlers.as_slice()[id]
         self.queue_state(
+            code,
             handler.key.pending_finally_pc as i64,
             id,
             handler.key.dispose_base,
@@ -2178,7 +2200,7 @@ impl Cfg {
                 ))
             }
             if handler.finally_handler >= 0 {
-                self.enter_finally(handler.finally_handler, origin, source)?
+                self.enter_finally(code, handler.finally_handler, origin, source)?
                 return Ok(crossed)
             }
             id = handler.parent
@@ -2192,7 +2214,7 @@ impl Cfg {
                     source,
                 ))
             }
-            self.queue_state(target_pc, id, target_dispose, source)?
+            self.queue_state(code, target_pc, id, target_dispose, source)?
         }
         return Ok(crossed)
     }
@@ -2201,6 +2223,7 @@ impl Cfg {
 fn check_cfg(
     code: []CheckInstruction,
     is_generator: bool,
+    allow_implicit_eof_return: bool,
     function_index: i64,
     limits: VerifierLimits,
 ) -> Result[void, VerifyError] {
@@ -2230,7 +2253,7 @@ fn check_cfg(
         completions: completions,
         seen_completions: seen_completions,
     }
-    cfg.queue_state(0, -1, 0, -1)?
+    cfg.queue_state(code, 0, -1, 0, -1)?
 
 
     let mut cursor = 0
@@ -2281,7 +2304,7 @@ fn check_cfg(
                     pc,
                 ))
             }
-            cfg.queue_state(instruction.imm, state.handler, state.dispose_depth, pc)?
+            cfg.queue_state(code, instruction.imm, state.handler, state.dispose_depth, pc)?
 
             if opcode == OP_JUMP || opcode == OP_LOOP_BACKEDGE { continue }
         }
@@ -2322,7 +2345,7 @@ fn check_cfg(
                 key.finally_handler = finally_handler
                 // A throw through the finally has no local continuation at
                 // END_FINALLY. An outer handler has its own exceptional edge.
-                cfg.queue_state(instruction.c as i64, finally_handler, state.dispose_depth, pc)?
+                cfg.queue_state(code, instruction.c as i64, finally_handler, state.dispose_depth, pc)?
 
             }
             if opcode == OP_PUSH_TRY && instruction.b != NO_REGISTER {
@@ -2333,7 +2356,7 @@ fn check_cfg(
                 }
                 key.catch_pc = instruction.b
                 key.catch_reg = instruction.a
-                cfg.queue_state(instruction.b as i64, catch_handler, state.dispose_depth, pc)?
+                cfg.queue_state(code, instruction.b as i64, catch_handler, state.dispose_depth, pc)?
 
             }
             next_handler = cfg.intern_handler(key, depth)
@@ -2381,13 +2404,19 @@ fn check_cfg(
             next_dispose = instruction.imm
         }
         if pc + 1 >= code_len {
+            if allow_implicit_eof_return {
+                let eof_state = CfgState { handler: next_handler, dispose_depth: next_dispose }
+                let spent = cfg.unwind(code, eof_state, -1, pc, unwind_budget)?
+                unwind_budget -= spent
+                continue
+            }
             return Err(cfg.error(
                 VerifyErrorKind.InvalidFallthrough,
                 "reachable instruction falls off the end of the function",
                 pc,
             ))
         }
-        cfg.queue_state(pc + 1, next_handler, next_dispose, pc)?
+        cfg.queue_state(code, pc + 1, next_handler, next_dispose, pc)?
 
     }
     return Ok(void)
@@ -2575,6 +2604,7 @@ fn check_module(
         check_cfg(
             module.functions.as_slice()[function_index].code.as_slice(),
             module.functions.as_slice()[function_index].is_generator,
+            module.has_script_metadata && function_index == module.instantiate,
             function_index,
             limits,
         )?

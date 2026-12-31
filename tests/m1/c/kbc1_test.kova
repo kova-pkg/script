@@ -37,6 +37,8 @@ import x.script.{
     OP_GET_PROP_IC,
     OP_IMPORT_GET,
     OP_JUMP,
+    OP_JUMP_IF_FALSE,
+    OP_JUMP_UNWIND,
     OP_LOAD_CONST,
     OP_LOAD_INT,
     OP_LOOP_BACKEDGE,
@@ -46,9 +48,11 @@ import x.script.{
     OP_PUSH_DISPOSE,
     OP_PUSH_TRY,
     OP_RETURN,
+    OP_THROW,
     OP_AWAIT,
     OP_YIELD,
     OP_MAX_DEFINED,
+    BIN_LE,
     Realm,
     SandboxLimits,
     ScriptModule,
@@ -59,9 +63,12 @@ import x.script.{
     encode_kbc1,
     install_module,
     kbc_bits_to_f64,
+    kbc_decode_and_verify_with_meta,
+    kbc_encode_verified_with_meta,
     kbc_encode_wire,
     kbc_f64_to_canonical_bits,
     kbc_sha256_hex_slice,
+    kbc_verify_bytes_with_source,
     verify_script_module,
 }
 import x.script.ts.{TsRuntime, compile_ts_module}
@@ -215,12 +222,14 @@ fn test_float_bit_preservation() -> void {
     assert_true(kbc_f64_to_canonical_bits(kbc_bits_to_f64(neg_inf_bits)) == neg_inf_bits, "-Inf bit preservation")
     assert_true(kbc_f64_to_canonical_bits(kbc_bits_to_f64(0x7ff8000000000042)) == canon_nan_bits, "NaN canonicalization")
 
-    // Round-trip float constants through KBC1 wire and execute.
-    let mut consts = Vec[KbcWireConstant].with_capacity(5)
+    // Round-trip float constants including -0.0 and finite non-zero mantissa 0x3ff0000000000001.
+    let finite_ulp_bits: u64 = 0x3ff0000000000001
+    let mut consts = Vec[KbcWireConstant].with_capacity(6)
     consts.push(KbcWireConstant.FloatBits(neg_zero_bits))
     consts.push(KbcWireConstant.FloatBits(pos_inf_bits))
     consts.push(KbcWireConstant.FloatBits(neg_inf_bits))
     consts.push(KbcWireConstant.FloatBits(canon_nan_bits))
+    consts.push(KbcWireConstant.FloatBits(finite_ulp_bits))
     consts.push(KbcWireConstant.Text("ok"))
     let mut code = Vec[KbcWireInstr].with_capacity(2)
     code.push(KbcWireInstr { op: OP_LOAD_CONST, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
@@ -230,11 +239,20 @@ fn test_float_bit_preservation() -> void {
     let mut rt = TsRuntime.create() catch e { fail("TsRuntime.create: " + e.format()); return }
     let v = eval_wire_bytes(mut rt, wire, "float -0.0")
     assert_true(v.is_float() && builtin.bitcast[u64](v.payload) == neg_zero_bits, "-0.0 executed with sign bit intact")
+
+    let mut consts2 = Vec[KbcWireConstant].with_capacity(1)
+    consts2.push(KbcWireConstant.FloatBits(finite_ulp_bits))
+    let mut code2 = Vec[KbcWireInstr].with_capacity(2)
+    code2.push(KbcWireInstr { op: OP_LOAD_CONST, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+    code2.push(KbcWireInstr { op: OP_RETURN, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+    let wire2 = make_single_fn_wire(move consts2, move code2, 4, 4)
+    let v2 = eval_wire_bytes(mut rt, wire2, "float 0x3ff0000000000001")
+    assert_true(v2.is_float() && builtin.bitcast[u64](v2.payload) == finite_ulp_bits, "finite 0x3ff0000000000001 round-trips bit-identically")
     rt.destroy()
-    println("  [ok] IEEE-754 float bit preservation (-0.0, +0.0, +/-Inf, NaN)")
+    println("  [ok] IEEE-754 float bit preservation (-0.0, +0.0, +/-Inf, NaN, 0x3ff0000000000001)")
 }
 
-fn check_differential_case(label: String, js_source: String) -> void {
+fn check_differential_case(label: String, js_source: String, expected: String) -> void {
     let mut rt_src = TsRuntime.create() catch e { fail(label + " rt_src: " + e.format()); return }
     let src_str = rt_src.eval_to_string(js_source) catch e {
         fail(label + " direct source eval failed: " + e.format())
@@ -287,22 +305,147 @@ fn check_differential_case(label: String, js_source: String) -> void {
     }
     rt_kbc.destroy()
 
-    if src_str != kbc_str {
-        fail(label + " differential mismatch: source='" + src_str + "' vs kbc1='" + kbc_str + "'")
-    }
+    assert_true(src_str != "undefined", label + " must not evaluate to undefined")
+    assert_true(src_str == expected, label + " source='" + src_str + "', expected='" + expected + "'")
+    assert_true(kbc_str == expected, label + " kbc1='" + kbc_str + "', expected='" + expected + "'")
     println("  [ok] diff parity: " + label + " => " + kbc_str)
 }
 
 fn test_differential_roundtrip() -> void {
-    // Block-scoped pure KBC1 v1.0 programs (no globals/closures/atoms/ICs).
-    check_differential_case("arithmetic_locals", "{ let a = 19; let b = 23; a + b; }")
-    check_differential_case("control_flow", "{ let x = 7; let r = 0; if (x > 5) { r = x * 6; } else { r = 1; } r; }")
-    check_differential_case("while_loop", "{ let s = 0; let i = 1; while (i <= 10) { s = s + i; i = i + 1; } s; }")
-    check_differential_case("array_elem_ops", "{ let a = [10, 20, 30]; a[1] = 25; a[0] + a[1] + a[2]; }")
-    check_differential_case("object_define_elem", "{ let o = { k: 40 }; o['k'] = 42; o['k']; }")
-    check_differential_case("try_catch_finally", "{ let x = 1; try { x = 10; throw 5; } catch (e) { x = x + e; } finally { x = x + 27; } x; }")
-    check_differential_case("float_math", "{ let a = 1.5; let b = 2.5; a * b; }")
-    check_differential_case("string_concat", "{ let a = 'ko'; let b = 'va'; a + b; }")
+    // Root-level pure KBC1 v1.0 programs producing concrete, non-undefined values.
+    check_differential_case("arithmetic", "(19 + 23) * 2 - 42", "42")
+    check_differential_case("ternary_branch", "7 > 5 ? 7 * 6 : 1", "42")
+    check_differential_case("nullish_coalesce", "(null ?? 99) - 44", "55")
+    check_differential_case("array_elem_ops", "[10, 20, 30][1] + [100, 200][0]", "120")
+    check_differential_case("object_elem_ops", "({ a: 40, b: 15 })['a'] + ({ a: 40, b: 15 })['b']", "55")
+    check_differential_case("float_math", "1.5 * 2.5", "3.75")
+    check_differential_case("string_concat", "'hello' + ' ' + 'world'", "hello world")
+    check_differential_case("unary_typeof", "typeof 123 + ':' + (!false) + ':' + (-(-7))", "number:true:7")
+
+    // Wire-level loop (sum 1..10 = 55) & try/catch/finally (= 42) execution parity.
+    let mut lcode = Vec[KbcWireInstr].with_capacity(8)
+    lcode.push(KbcWireInstr { op: OP_LOAD_INT, flags: 0, a: 0, b: 0, c: 0, imm: 0 })  // sum = 0
+    lcode.push(KbcWireInstr { op: OP_LOAD_INT, flags: 0, a: 1, b: 0, c: 0, imm: 1 })  // i = 1
+    lcode.push(KbcWireInstr { op: OP_LOAD_INT, flags: 0, a: 2, b: 0, c: 0, imm: 10 }) // limit = 10
+    lcode.push(KbcWireInstr { op: OP_BINARY, flags: 0, a: 3, b: 1, c: 2, imm: BIN_LE as i64 })
+    lcode.push(KbcWireInstr { op: OP_JUMP_IF_FALSE, flags: 0, a: 3, b: 0, c: 0, imm: 8 })
+    lcode.push(KbcWireInstr { op: OP_BINARY, flags: 0, a: 0, b: 0, c: 1, imm: BIN_ADD as i64 })
+    lcode.push(KbcWireInstr { op: OP_LOAD_INT, flags: 0, a: 4, b: 0, c: 0, imm: 1 })
+    lcode.push(KbcWireInstr { op: OP_BINARY, flags: 0, a: 1, b: 1, c: 4, imm: BIN_ADD as i64 })
+    // Patch target for exit: add JUMP_IF_FALSE target = 9, LOOP_BACKEDGE at 8 -> 3, RETURN at 9.
+    let _ = lcode.set(4, KbcWireInstr { op: OP_JUMP_IF_FALSE, flags: 0, a: 3, b: 0, c: 0, imm: 9 })
+    lcode.push(KbcWireInstr { op: OP_LOOP_BACKEDGE, flags: 0, a: 0, b: 0, c: 0, imm: 3 })
+    lcode.push(KbcWireInstr { op: OP_RETURN, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+    let loop_wire = make_single_fn_wire(Vec[KbcWireConstant].new(), move lcode, 8, 4)
+
+    let mut tcode = Vec[KbcWireInstr].with_capacity(11)
+    tcode.push(KbcWireInstr { op: OP_LOAD_INT, flags: 0, a: 0, b: 0, c: 0, imm: 10 })
+    tcode.push(KbcWireInstr { op: OP_PUSH_TRY, flags: 0, a: 1, b: 4, c: 7, imm: 0 })
+    tcode.push(KbcWireInstr { op: OP_LOAD_INT, flags: 0, a: 2, b: 0, c: 0, imm: 5 })
+    tcode.push(KbcWireInstr { op: OP_THROW, flags: 0, a: 2, b: 0, c: 0, imm: 0 })
+    // catch (pc=4): x = x + e; jump_unwind -> 9
+    tcode.push(KbcWireInstr { op: OP_BINARY, flags: 0, a: 0, b: 0, c: 1, imm: BIN_ADD as i64 })
+    tcode.push(KbcWireInstr { op: OP_JUMP_UNWIND, flags: 0, a: 0, b: 0, c: 65535, imm: 9 })
+    tcode.push(KbcWireInstr { op: OP_RETURN, flags: 0, a: 0, b: 0, c: 0, imm: 0 }) // unreachable pad
+    // finally (pc=7): x = x + 27; end_finally
+    tcode.push(KbcWireInstr { op: OP_LOAD_INT, flags: 0, a: 3, b: 0, c: 0, imm: 27 })
+    tcode.push(KbcWireInstr { op: OP_BINARY, flags: 0, a: 0, b: 0, c: 3, imm: BIN_ADD as i64 })
+    tcode.push(KbcWireInstr { op: OP_END_FINALLY, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+    // wait: jump_unwind target should be pc=10!
+    let _ = tcode.set(5, KbcWireInstr { op: OP_JUMP_UNWIND, flags: 0, a: 0, b: 0, c: 65535, imm: 10 })
+    tcode.push(KbcWireInstr { op: OP_RETURN, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+    let try_wire = make_single_fn_wire(Vec[KbcWireConstant].new(), move tcode, 8, 4)
+
+    let mut rt = TsRuntime.create() catch e { fail("rt loop/try: " + e.format()); return }
+    let lv = eval_wire_bytes(mut rt, loop_wire, "wire while loop")
+    assert_true(lv.is_int() && lv.payload == 55, "wire while loop expected 55, got " + fmt_i64(lv.payload))
+    let tv = eval_wire_bytes(mut rt, try_wire, "wire try/catch/finally")
+    assert_true(tv.is_int() && tv.payload == 42, "wire try/catch/finally expected 42, got " + fmt_i64(tv.payload))
+    rt.destroy()
+    println("  [ok] wire while loop (=> 55) & try/catch/finally (=> 42)")
+}
+
+fn test_r1_regressions_and_metadata_preservation() -> void {
+    // [P0 #1] Non-empty compiler-generated instantiate_func (no trailing OP_RETURN) must verify!
+    let init_src = "function add1(x) { return x + 1; } var hoisted = 10; add1(hoisted);"
+    let compiled_init = compile_ts_module("kbc1://init.js", init_src) catch e {
+        fail("init_src compile failed: " + e.format())
+        return
+    }
+    match verify_script_module(move compiled_init, VerifyLimits.canonical()) {
+        VerifyResult.Verified(_) => {},
+        VerifyResult.Rejected(err) => fail("P0#1 non-empty instantiate_func rejected: " + err.code + ": " + err.message),
+    }
+
+    // [P1 #2] `for (using ... of ...)` with conditional `continue` must verify!
+    let using_src = "function test() { const items = [null, null]; for (using r of items) { if (r === null) continue; } return 7; } test();"
+    let compiled_using = compile_ts_module("kbc1://using.js", using_src) catch e {
+        fail("using_src compile failed: " + e.format())
+        return
+    }
+    match verify_script_module(move compiled_using, VerifyLimits.canonical()) {
+        VerifyResult.Verified(_) => {},
+        VerifyResult.Rejected(err) => fail("P1#2 for(using..of) continue rejected: " + err.code + ": " + err.message),
+    }
+
+    // [P1 #3 & #4] Lossless decode -> re-encode preserves source identity, limits, and (local_count, max_stack)!
+    let src_bytes = Bytes.from_str("hello-kbc1-source") catch { fail("src_bytes"); Bytes.new() }
+    let src_id = KbcSourceIdentity.from_bytes("kbc1://preserved/mod.js", src_bytes.as_slice()) catch e {
+        fail("KbcSourceIdentity.from_bytes: " + e.code)
+        return
+    }
+    let orig_limits = KbcResourceLimits {
+        max_stack: 5,
+        max_locals: 7,
+        max_constants: 8,
+        max_instructions: 32,
+        max_recursion: 16,
+        max_memory_bytes: 1024 * 1024,
+    }
+    let mut consts = Vec[KbcWireConstant].with_capacity(1)
+    consts.push(KbcWireConstant.Int(123))
+    let mut code = Vec[KbcWireInstr].with_capacity(2)
+    code.push(KbcWireInstr { op: OP_LOAD_CONST, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(KbcWireInstr { op: OP_RETURN, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+    let mut funcs = Vec[KbcWireFunction].with_capacity(1)
+    funcs.push(KbcWireFunction { name: "entry", flags: 0, param_count: 0, local_count: 7, max_stack: 5, code: move code })
+    let orig_bytes = kbc_encode_wire(KbcWireModule {
+        source: src_id,
+        limits: orig_limits,
+        constants: move consts,
+        functions: move funcs,
+    }) catch e { fail("orig_bytes encode: " + e.code); Bytes.new() }
+
+    let tight_1mb = DecodeLimits {
+        max_file_bytes: 1024 * 1024,
+        max_constants: 16,
+        max_functions: 8,
+        max_instructions: 64,
+        max_string_bytes: 4096,
+        max_memory_bytes: 1024 * 1024,
+    }
+    let artifact = kbc_decode_and_verify_with_meta(orig_bytes, tight_1mb) catch e {
+        fail("decode_and_verify_with_meta: " + e.code + ": " + e.message)
+        return
+    }
+    let reencoded = match kbc_encode_verified_with_meta(artifact.verified, artifact.meta) {
+        EncodeResult.Encoded(b) => b,
+        EncodeResult.Rejected(e) => {
+            fail("encode_verified_with_meta: " + e.code + ": " + e.message)
+            return
+        },
+    }
+    assert_true(reencoded.eq(orig_bytes.as_slice()), "lossless re-encode must be byte-identical to original")
+    match kbc_verify_bytes_with_source(reencoded, src_bytes.as_slice(), tight_1mb) {
+        VerifyResult.Verified(_) => {},
+        VerifyResult.Rejected(e) => fail("verify_bytes_with_source failed: " + e.code + ": " + e.message),
+    }
+    let wrong_src = Bytes.from_str("wrong-kbc1-source") catch { fail("wrong_src"); Bytes.new() }
+    match kbc_verify_bytes_with_source(reencoded, wrong_src.as_slice(), tight_1mb) {
+        VerifyResult.Verified(_) => fail("verify_bytes_with_source MUST reject mismatched source"),
+        VerifyResult.Rejected(_) => {},
+    }
+    println("  [ok] R1 regressions (P0#1 init EOF, P1#2 using-continue, P1#3/#4 lossless meta + 1MiB source check)")
 }
 
 fn test_multifunction_wire_and_encode_rejections() -> void {
@@ -412,10 +555,13 @@ fn test_malformed_corpus_and_realm_immutability() -> void {
     expect_kbc_rejected(short_hdr, canon, "truncated", "truncated header")
     let short_pay = good.slice_copy(0, good.len() - 4) catch { fail("slice"); Bytes.new() }
     expect_kbc_rejected(short_pay, canon, "truncated", "truncated payload")
-    // 11. Non-canonical quiet NaN (0x7ff8000000000001)
+    // 11. Explicit non-canonical quiet NaN (0x7ff8000000000001)
     let sec2_off = read_u32_le(good, 32 + 2 * 24 + 4) as i64
-    expect_kbc_rejected(patch_u8(good, sec2_off + 5, 0x01), canon, "invalid_constant", "non-canonical quiet NaN")
-    // 12. Signaling NaN (0x7ff0000000000001)
+    let mut qnan = patch_u8(good, sec2_off + 5, 0x01)
+    qnan = patch_u8(qnan, sec2_off + 11, 0xf8)
+    qnan = patch_u8(qnan, sec2_off + 12, 0x7f)
+    expect_kbc_rejected(qnan, canon, "invalid_constant", "non-canonical quiet NaN")
+    // 12. Explicit signaling NaN (0x7ff0000000000001)
     let mut snan = patch_u8(good, sec2_off + 5, 0x01)
     snan = patch_u8(snan, sec2_off + 11, 0xf0)
     snan = patch_u8(snan, sec2_off + 12, 0x7f)
@@ -486,6 +632,7 @@ fn main() -> void {
     test_sha256_vector()
     test_float_bit_preservation()
     test_differential_roundtrip()
+    test_r1_regressions_and_metadata_preservation()
     test_multifunction_wire_and_encode_rejections()
     test_malformed_corpus_and_realm_immutability()
     println("PASS: Script-M1-C KBC1 suite complete")
