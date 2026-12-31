@@ -7,6 +7,7 @@ import diagnostic
 import interrupt
 import heap
 import host
+import m1_contract
 import opcode
 import shape
 import value
@@ -38,7 +39,7 @@ struct AsyncIteratorSource {
     is_async: bool,
 }
 
-struct ExecFrame {
+struct LegacyExecFrame {
     mod_idx: u32,
     func_idx: u32,
     base_reg: i64,
@@ -1243,7 +1244,7 @@ impl RegisterVm {
         return self.check_iterator_close(ret, false)
     }
 
-    fn close_iterator_on_unwind(mut self, frame: ExecFrame, handler: TryEntry, completion: FrameCompletion) -> Result[Option[ScriptValue], ScriptError] {
+    fn close_iterator_on_unwind(mut self, frame: LegacyExecFrame, handler: TryEntry, completion: FrameCompletion) -> Result[Option[ScriptValue], ScriptError] {
         let mut preserve_throw = false
         match completion {
             FrameCompletion.Return(value) => { self.realm.pinned_roots.push(value) },
@@ -1262,7 +1263,7 @@ impl RegisterVm {
         return Ok(None)
     }
 
-    fn suspend_iterator_close(mut self, frame: ExecFrame, depth: i64, completion: FrameCompletion, awaited: ScriptValue) -> StepSignal {
+    fn suspend_iterator_close(mut self, frame: LegacyExecFrame, depth: i64, completion: FrameCompletion, awaited: ScriptValue) -> StepSignal {
         let dlen = self.realm.active_frames.as_slice()[frame.root_idx].dispose_stack.len()
         let work = DisposeWork {
             target: dlen, after: DisposeAfter.CloseIterator(completion),
@@ -1279,7 +1280,7 @@ impl RegisterVm {
         return handler.finally_pc
     }
 
-    fn suspend_frame(mut self, frame: ExecFrame, depth: i64, status: u8, value: ScriptValue, disposal: Option[DisposeWork]) -> StepSignal {
+    fn suspend_frame(mut self, frame: LegacyExecFrame, depth: i64, status: u8, value: ScriptValue, disposal: Option[DisposeWork]) -> StepSignal {
         let sidx = self.realm.objects.as_slice()[frame.susp_obj].exotic_idx as i64
         let this_val = self.realm.active_frames.as_slice()[frame.root_idx].this_val
         self.realm.suspended.as_mut_slice()[sidx].status = status
@@ -1433,7 +1434,7 @@ impl RegisterVm {
         })
         defer { let _ = self.realm.active_frames.pop() }
 
-        let mut frame = ExecFrame {
+        let mut frame = LegacyExecFrame {
             mod_idx: mod_idx, func_idx: func_idx, base_reg: base,
             reg_count: reg_count, pc: start_pc, susp_obj: susp_obj, root_idx: root_idx,
         }
@@ -1633,7 +1634,7 @@ impl RegisterVm {
                 let _ = self.reg_stack.set(ra, ScriptValue.uninitialized())
             } else if op == OP_LOAD_CONST {
                 let mut cv = self.realm.modules.as_slice()[mi].module.constants.iter_get(ins.imm)
-                if cv.is_string() {
+                if is_string(cv) {
                     cv = ScriptValue.from_atom(self.realm.remap_atom(mod_idx, cv.atom_id()))
                 }
                 let _ = self.reg_stack.set(ra, cv)
@@ -1977,8 +1978,8 @@ impl RegisterVm {
                     let mut ei = 0
                     while ei < elen {
                         let k = self.realm.objects.as_slice()[eoid].elements.iter_get(ei)
-                        if k.is_string() {
-                            excl.push(k.atom_id())
+                        if let Some(ka) = lookup_property_atom(self.realm, k) {
+                            excl.push(ka)
                         } else if k.is_symbol() {
                             excl.push(symbol_to_prop_key(k.aux))
                         }

@@ -5,11 +5,11 @@ package fuel.frame_test
 import std.collections.{Vec}
 
 import x.script.diagnostic.{ScriptErrKind, ScriptError}
-import x.script.fuel.frame.{ExecFrame, FrameStack, check_call_depth}
+import x.script.fuel.frame.{ExecFrame as FuelExecFrame, FrameStack, check_call_depth}
 import x.script.heap.{DisposeEntry, TryEntry}
 import x.script.value.{ScriptValue}
 
-fn make_frame(marker: u32, pc: i64) -> ExecFrame {
+fn make_frame(marker: u32, pc: i64) -> FuelExecFrame {
     let mut upvals = Vec[u32].with_capacity(1)
     upvals.push(marker)
     let mut try_stack = Vec[TryEntry].with_capacity(1)
@@ -29,7 +29,7 @@ fn make_frame(marker: u32, pc: i64) -> ExecFrame {
         is_async: false,
         await_result: false,
     })
-    return ExecFrame {
+    return FuelExecFrame {
         mod_idx: marker,
         func_idx: marker + 1,
         base_reg: (marker as i64) * 10,
@@ -43,7 +43,7 @@ fn make_frame(marker: u32, pc: i64) -> ExecFrame {
     }
 }
 
-fn discard_frame(move frame: ExecFrame) -> void {
+fn discard_frame(move frame: FuelExecFrame) -> void {
     let _upvals = move frame.upvals
     let _try_stack = move frame.try_stack
     let _dispose_stack = move frame.dispose_stack
@@ -70,7 +70,7 @@ fn expect_depth_error(result: Result[void, ScriptError], label: String) -> void 
     }
 }
 
-fn pop_ok(mut stack: FrameStack, label: String) -> ExecFrame {
+fn pop_ok(mut stack: FrameStack, label: String) -> FuelExecFrame {
     return match stack.pop() {
         Ok(frame) => frame,
         Err(error) => {

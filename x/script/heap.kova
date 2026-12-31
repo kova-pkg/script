@@ -4,6 +4,7 @@ package x.script
 
 import atom
 import diagnostic
+import m1_execution_types
 import opcode
 import shape
 import value
@@ -473,6 +474,7 @@ pub struct Realm {
     external_handles: Vec[Handle[ExternalResourceTag]],
     pub pinned_roots: Vec[ScriptValue],
     pub active_frames: Vec[ActiveFrameRoots],
+    pub exec_state: ExecutionState,
     pub arena: Option[ArenaMgr],
 }
 
@@ -524,6 +526,7 @@ impl Realm {
             external_handles: Vec[Handle[ExternalResourceTag]].with_capacity(8),
             pinned_roots: Vec[ScriptValue].with_capacity(16),
             active_frames: Vec[ActiveFrameRoots].with_capacity(16),
+            exec_state: ExecutionState.create(),
             arena: None,
         }
     }
@@ -1093,6 +1096,18 @@ impl Realm {
         while i < pr_len {
             let rv = self.pinned_roots.iter_get(i)
             self.push_mark_val(mut work, rv)
+            i += 1
+        }
+        i = 0
+        let nr_len = self.exec_state.native_roots.len()
+        while i < nr_len {
+            self.push_mark_val(mut work, self.exec_state.native_roots.iter_get(i))
+            i += 1
+        }
+        i = 0
+        let es_rlen = self.exec_state.reg_stack.len()
+        while i < es_rlen {
+            self.push_mark_val(mut work, self.exec_state.reg_stack.iter_get(i))
             i += 1
         }
         i = 0

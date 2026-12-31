@@ -1,0 +1,184 @@
+//! M1-A execution contract types: iterative scheduler, register windows, unwinding, and native re-entrancy.
+//!
+//! Frozen at M1-0 before concurrent M1-A / M1-B / M1-C worktrees branch.
+
+package x.script
+
+import diagnostic
+import value
+import std.collections.{Vec}
+
+pub const NATIVE_REENTRY_LIMIT: i64 = 16
+
+// Explicit completion kinds for unified unwinding and suspension.
+pub const COMP_NORMAL: u32 = 0
+pub const COMP_RETURN: u32 = 1
+pub const COMP_THROW: u32 = 2
+pub const COMP_BREAK: u32 = 3
+pub const COMP_CONTINUE: u32 = 4
+pub const COMP_YIELD: u32 = 5
+pub const COMP_AWAIT: u32 = 6
+
+// Continuation kinds for call/construct/resume completion delivery.
+pub const CONT_NONE: u32 = 0
+pub const CONT_ORDINARY: u32 = 1
+pub const CONT_CONSTRUCT_BASE: u32 = 2
+pub const CONT_CONSTRUCT_DERIVED: u32 = 3
+pub const CONT_GENERATOR_RESUME: u32 = 4
+pub const CONT_ASYNC_BODY: u32 = 5
+pub const CONT_NATIVE_RETURN: u32 = 6
+
+// Call request invocation kinds.
+pub const CALL_KIND_ORDINARY: u32 = 0
+pub const CALL_KIND_METHOD: u32 = 1
+pub const CALL_KIND_CONSTRUCT: u32 = 2
+pub const CALL_KIND_SUPER: u32 = 3
+pub const CALL_KIND_SPREAD: u32 = 4
+
+// Resume request kinds for suspended generators/async frames.
+pub const RESUME_NEXT: u32 = 0
+pub const RESUME_RETURN: u32 = 1
+pub const RESUME_THROW: u32 = 2
+pub const RESUME_AWAIT_FULFILL: u32 = 3
+pub const RESUME_AWAIT_REJECT: u32 = 4
+
+@derive(BitwiseCopy)
+pub struct Completion {
+    pub kind: u32,
+    pub value: ScriptValue,
+    pub target_pc: i64,
+}
+
+impl Completion {
+    pub fn normal() -> Completion {
+        return Completion {
+            kind: COMP_NORMAL,
+            value: ScriptValue.undefined(),
+            target_pc: -1,
+        }
+    }
+
+    pub fn with_kind(kind: u32, val: ScriptValue, target_pc: i64) -> Completion {
+        return Completion {
+            kind: kind,
+            value: val,
+            target_pc: target_pc,
+        }
+    }
+}
+
+@derive(BitwiseCopy)
+pub struct CallContinuation {
+    pub kind: u32,
+    pub destination: i64,
+    pub receiver: ScriptValue,
+}
+
+impl CallContinuation {
+    pub fn none() -> CallContinuation {
+        return CallContinuation {
+            kind: CONT_NONE,
+            destination: -1,
+            receiver: ScriptValue.undefined(),
+        }
+    }
+}
+
+// Per-handler unwind record retaining saved completions across nested `finally` blocks.
+@derive(BitwiseCopy)
+pub struct HandlerFrame {
+    pub catch_pc: i64,
+    pub finally_pc: i64,
+    pub catch_reg: u16,
+    pub iterator_reg: u16,
+    pub iterator_is_async: bool,
+    pub dispose_base: i64,
+    pub has_saved_completion: bool,
+    pub saved_completion: Completion,
+}
+
+// Frame entry owned by Realm.exec_state for iterative dispatch.
+@derive(BitwiseCopy)
+pub struct ExecFrame {
+    pub mod_idx: u32,
+    pub func_idx: u32,
+    pub base_reg: i64,
+    pub reg_count: i64,
+    pub pc: i64,
+    pub handler_base: i64,
+    pub dispose_base: i64,
+    pub susp_obj: i64,
+    pub continuation: CallContinuation,
+    pub pending: Completion,
+}
+
+// All GC-visible execution state owned directly by Realm.
+pub struct ExecutionState {
+    pub reg_stack: Vec[ScriptValue],
+    pub frames: Vec[ExecFrame],
+    pub handlers: Vec[HandlerFrame],
+    pub disposals: Vec[DisposeEntry],
+    pub open_upvals: Vec[u32],
+    pub native_roots: Vec[ScriptValue],
+    pub native_depth: i64,
+}
+
+impl ExecutionState {
+    pub fn create() -> ExecutionState {
+        return ExecutionState {
+            reg_stack: Vec[ScriptValue].with_capacity(0),
+            frames: Vec[ExecFrame].with_capacity(0),
+            handlers: Vec[HandlerFrame].with_capacity(0),
+            disposals: Vec[DisposeEntry].with_capacity(0),
+            open_upvals: Vec[u32].with_capacity(0),
+            native_roots: Vec[ScriptValue].with_capacity(0),
+            native_depth: 0,
+        }
+    }
+}
+
+// Indexed call descriptor carrying no temporary argument Vec.
+@derive(BitwiseCopy)
+pub struct CallRequest {
+    pub callee: ScriptValue,
+    pub receiver: ScriptValue,
+    pub kind: u32,
+    pub destination: i64,
+    pub arg_base: i64,
+    pub arg_count: i64,
+}
+
+@derive(BitwiseCopy)
+pub struct ResumeRequest {
+    pub susp_obj: i64,
+    pub kind: u32,
+    pub value: ScriptValue,
+    pub destination: i64,
+    pub module_idx: u32,
+}
+
+pub enum PushResult {
+    Pushed,
+    NativeCompleted(ScriptValue),
+    Suspended(ScriptValue),
+    Failed(ScriptError),
+}
+
+pub enum RunExit {
+    Completed(ScriptValue),
+    Suspended(ScriptValue),
+    Failed(ScriptError),
+}
+
+pub enum ExecStep {
+    Continue,
+    Popped(Completion),
+    Suspended(ScriptValue),
+    Failed(ScriptError),
+}
+
+pub enum CallResult {
+    Returned(ScriptValue),
+    Thrown(ScriptError),
+    DepthExceeded(ScriptError),
+}

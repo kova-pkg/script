@@ -1,0 +1,174 @@
+//! M1-C KBC1 wire codec, verification, and verified-module publication contract types.
+//!
+//! Frozen at M1-0 before concurrent M1-A / M1-B / M1-C worktrees branch.
+
+package x.script
+
+import diagnostic
+import opcode
+import std.bytes.{Bytes}
+
+// KBC1 feature flags distinguishing v1.0 supported subset from v1.1 deferred features.
+pub const KBC_FEAT_CORE: u32 = 1
+pub const KBC_FEAT_STRINGS: u32 = 2
+pub const KBC_FEAT_OBJECTS: u32 = 4
+pub const KBC_FEAT_SYNC_TRY: u32 = 8
+pub const KBC_FEAT_CLOSURES: u32 = 16
+pub const KBC_FEAT_GENERATORS: u32 = 32
+pub const KBC_FEAT_ASYNC: u32 = 64
+pub const KBC_FEAT_DISPOSAL: u32 = 128
+pub const KBC_FEAT_ESM: u32 = 256
+pub const KBC_FEAT_V1_0_ALLOWLIST: u32 = 15
+
+@derive(BitwiseCopy)
+pub struct KbcFeatureFlags {
+    pub bits: u32,
+}
+
+impl KbcFeatureFlags {
+    pub fn empty() -> KbcFeatureFlags {
+        return KbcFeatureFlags { bits: 0 }
+    }
+
+    pub fn has(self, mask: u32) -> bool {
+        return (self.bits & mask) == mask
+    }
+
+    pub fn is_v1_0_supported(self) -> bool {
+        return (self.bits & ~KBC_FEAT_V1_0_ALLOWLIST) == 0
+    }
+}
+
+@derive(BitwiseCopy)
+pub struct DecodeLimits {
+    pub max_file_bytes: i64,
+    pub max_constants: i64,
+    pub max_functions: i64,
+    pub max_instructions: i64,
+    pub max_string_bytes: i64,
+    pub max_memory_bytes: i64,
+}
+
+impl DecodeLimits {
+    pub fn canonical() -> DecodeLimits {
+        return DecodeLimits {
+            max_file_bytes: 64 * 1024 * 1024,
+            max_constants: 1000000,
+            max_functions: 65535,
+            max_instructions: 8000000,
+            max_string_bytes: 4 * 1024 * 1024,
+            max_memory_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+@derive(BitwiseCopy)
+pub struct VerifyLimits {
+    pub max_file_bytes: i64,
+    pub max_sections: i64,
+    pub max_constants: i64,
+    pub max_functions: i64,
+    pub max_instructions: i64,
+    pub max_function_instructions: i64,
+    pub max_stack: i64,
+    pub max_locals: i64,
+    pub max_registers: i64,
+    pub max_upvalues: i64,
+    pub max_exception_handlers: i64,
+    pub max_atoms: i64,
+    pub max_imports: i64,
+    pub max_exports: i64,
+    pub max_ic_slots: i64,
+    pub max_recursion: i64,
+    pub max_closure_depth: i64,
+}
+
+impl VerifyLimits {
+    pub fn canonical() -> VerifyLimits {
+        return VerifyLimits {
+            max_file_bytes: 64 * 1024 * 1024,
+            max_sections: 5,
+            max_constants: 1000000,
+            max_functions: 65535,
+            max_instructions: 8000000,
+            max_function_instructions: 1000000,
+            max_stack: 1000000,
+            max_locals: 1000000,
+            max_registers: 65536,
+            max_upvalues: 65536,
+            max_exception_handlers: 8000000,
+            max_atoms: 1000000,
+            max_imports: 1000000,
+            max_exports: 1000000,
+            max_ic_slots: 65535,
+            max_recursion: 1000000,
+            max_closure_depth: 65535,
+        }
+    }
+}
+
+pub struct ModuleVerifyError {
+    pub code: String,
+    pub message: String,
+    pub function: i64,
+    pub instruction: i64,
+    pub byte_offset: i64,
+}
+
+impl ModuleVerifyError {
+    pub fn make(code: String, message: String) -> ModuleVerifyError {
+        return ModuleVerifyError {
+            code: code,
+            message: message,
+            function: -1,
+            instruction: -1,
+            byte_offset: -1,
+        }
+    }
+}
+
+// Opaque, immutable-after-verification module wrapper. Only x.script verifier
+// entrypoints construct VerifiedModule values before install_module publication.
+pub struct VerifiedModule {
+    module: ScriptModule,
+    features: KbcFeatureFlags,
+    instruction_count: i64,
+    max_frame_slots: i64,
+}
+
+impl VerifiedModule {
+    pub fn features(self) -> KbcFeatureFlags {
+        return self.features
+    }
+
+    pub fn instruction_count(self) -> i64 {
+        return self.instruction_count
+    }
+
+    pub fn max_frame_slots(self) -> i64 {
+        return self.max_frame_slots
+    }
+
+    pub fn is_module(self) -> bool {
+        return self.module.is_module
+    }
+
+    pub fn name(self) -> String {
+        return "" + self.module.name
+    }
+}
+
+pub enum VerifyResult {
+    Verified(VerifiedModule),
+    Rejected(ModuleVerifyError),
+}
+
+pub enum EncodeResult {
+    Encoded(Bytes),
+    Rejected(ModuleVerifyError),
+}
+
+pub enum InstallResult {
+    Installed(u32),
+    Rejected(ScriptError),
+}

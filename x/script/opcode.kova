@@ -157,9 +157,270 @@ pub struct CompiledFunc {
     pub is_generator: bool,
     pub is_constructor: bool,
     pub is_derived_ctor: bool,
+    pub uses_arguments: bool,
     pub ic_count: u32,
     pub code: Vec[Instr],
     pub upvals: Vec[UpvalDesc],
+}
+
+// ============================================================================
+// Canonical opcode metadata authority (sole source of truth for VM, verifier,
+// and KBC1 codec). Reserved gap opcode 66 is intentionally absent.
+// ============================================================================
+
+pub const OP_MAX_DEFINED: u8 = 75
+
+// Operand role encodings.
+pub const OPROLE_NONE: u8 = 0
+pub const OPROLE_REG: u8 = 1
+pub const OPROLE_REG_OR_NONE: u8 = 2
+pub const OPROLE_CONST: u8 = 3
+pub const OPROLE_ATOM: u8 = 4
+pub const OPROLE_FUNC: u8 = 5
+pub const OPROLE_UPVAL: u8 = 6
+pub const OPROLE_INT: u8 = 7
+pub const OPROLE_IC: u8 = 8
+pub const OPROLE_SUBOP: u8 = 9
+pub const OPROLE_JUMP: u8 = 10
+pub const OPROLE_COUNT: u8 = 11
+pub const OPROLE_FLAGS: u8 = 12
+
+// Register read/write bitmask bits for canonical operand descriptors.
+pub const REG_READ_A: u8 = 1
+pub const REG_READ_B: u8 = 2
+pub const REG_READ_C: u8 = 4
+pub const REG_READ_CALL_RANGE: u8 = 8
+
+// Control-flow and handler/scope effect flags.
+pub const CF_FALLTHROUGH: u32 = 1
+pub const CF_BRANCH: u32 = 2
+pub const CF_JUMP: u32 = 4
+pub const CF_RETURN: u32 = 8
+pub const CF_THROW: u32 = 16
+pub const CF_CALL: u32 = 32
+pub const CF_SUSPEND: u32 = 64
+pub const CF_PUSH_TRY: u32 = 128
+pub const CF_POP_TRY: u32 = 256
+pub const CF_END_FINALLY: u32 = 512
+pub const CF_PUSH_DISPOSE: u32 = 1024
+pub const CF_RUN_DISPOSE: u32 = 2048
+pub const CF_PUSH_ITER_CLOSE: u32 = 4096
+pub const CF_LOOP_BACKEDGE: u32 = 8192
+pub const CF_CLOSE_UPVALS: u32 = 16384
+
+pub struct OpcodeDesc {
+    pub op: u8,
+    pub name: String,
+    pub role_a: u8,
+    pub role_b: u8,
+    pub role_c: u8,
+    pub role_imm: u8,
+    pub reg_writes_a: bool,
+    pub reg_reads_mask: u8,
+    pub cf_flags: u32,
+    pub kbc_v1_0: bool,
+}
+
+fn make_op_desc(
+    op: u8,
+    name: String,
+    role_a: u8,
+    role_b: u8,
+    role_c: u8,
+    role_imm: u8,
+    reg_writes_a: bool,
+    reg_reads_mask: u8,
+    cf_flags: u32,
+    kbc_v1_0: bool,
+) -> Option[OpcodeDesc] {
+    return Some(OpcodeDesc {
+        op: op,
+        name: name,
+        role_a: role_a,
+        role_b: role_b,
+        role_c: role_c,
+        role_imm: role_imm,
+        reg_writes_a: reg_writes_a,
+        reg_reads_mask: reg_reads_mask,
+        cf_flags: cf_flags,
+        kbc_v1_0: kbc_v1_0,
+    })
+}
+
+pub fn opcode_desc(op: u8) -> Option[OpcodeDesc] {
+    if op == OP_NOP {
+        return make_op_desc(op, "NOP", OPROLE_NONE, OPROLE_NONE, OPROLE_NONE, OPROLE_NONE, false, 0, CF_FALLTHROUGH, true)
+    } else if op == OP_LOAD_UNDEF {
+        return make_op_desc(op, "LOAD_UNDEF", OPROLE_REG, OPROLE_NONE, OPROLE_NONE, OPROLE_NONE, true, 0, CF_FALLTHROUGH, true)
+    } else if op == OP_LOAD_NULL {
+        return make_op_desc(op, "LOAD_NULL", OPROLE_REG, OPROLE_NONE, OPROLE_NONE, OPROLE_NONE, true, 0, CF_FALLTHROUGH, true)
+    } else if op == OP_LOAD_BOOL {
+        return make_op_desc(op, "LOAD_BOOL", OPROLE_REG, OPROLE_NONE, OPROLE_NONE, OPROLE_INT, true, 0, CF_FALLTHROUGH, true)
+    } else if op == OP_LOAD_INT {
+        return make_op_desc(op, "LOAD_INT", OPROLE_REG, OPROLE_NONE, OPROLE_NONE, OPROLE_INT, true, 0, CF_FALLTHROUGH, true)
+    } else if op == OP_LOAD_CONST {
+        return make_op_desc(op, "LOAD_CONST", OPROLE_REG, OPROLE_NONE, OPROLE_NONE, OPROLE_CONST, true, 0, CF_FALLTHROUGH, true)
+    } else if op == OP_LOAD_UNINIT {
+        return make_op_desc(op, "LOAD_UNINIT", OPROLE_REG, OPROLE_NONE, OPROLE_NONE, OPROLE_NONE, true, 0, CF_FALLTHROUGH, true)
+    } else if op == OP_MOVE {
+        return make_op_desc(op, "MOVE", OPROLE_REG, OPROLE_REG, OPROLE_NONE, OPROLE_NONE, true, REG_READ_B, CF_FALLTHROUGH, true)
+    } else if op == OP_JUMP {
+        return make_op_desc(op, "JUMP", OPROLE_NONE, OPROLE_NONE, OPROLE_NONE, OPROLE_JUMP, false, 0, CF_JUMP, true)
+    } else if op == OP_JUMP_IF_TRUE {
+        return make_op_desc(op, "JUMP_IF_TRUE", OPROLE_REG, OPROLE_NONE, OPROLE_NONE, OPROLE_JUMP, false, REG_READ_A, CF_FALLTHROUGH | CF_BRANCH, true)
+    } else if op == OP_JUMP_IF_FALSE {
+        return make_op_desc(op, "JUMP_IF_FALSE", OPROLE_REG, OPROLE_NONE, OPROLE_NONE, OPROLE_JUMP, false, REG_READ_A, CF_FALLTHROUGH | CF_BRANCH, true)
+    } else if op == OP_JUMP_IF_NULLISH {
+        return make_op_desc(op, "JUMP_IF_NULLISH", OPROLE_REG, OPROLE_NONE, OPROLE_NONE, OPROLE_JUMP, false, REG_READ_A, CF_FALLTHROUGH | CF_BRANCH, true)
+    } else if op == OP_JUMP_IF_NOT_UNDEF {
+        return make_op_desc(op, "JUMP_IF_NOT_UNDEF", OPROLE_REG, OPROLE_NONE, OPROLE_NONE, OPROLE_JUMP, false, REG_READ_A, CF_FALLTHROUGH | CF_BRANCH, true)
+    } else if op == OP_LOOP_BACKEDGE {
+        return make_op_desc(op, "LOOP_BACKEDGE", OPROLE_NONE, OPROLE_NONE, OPROLE_NONE, OPROLE_JUMP, false, 0, CF_JUMP | CF_LOOP_BACKEDGE, true)
+    } else if op == OP_CHECK_TDZ {
+        return make_op_desc(op, "CHECK_TDZ", OPROLE_REG, OPROLE_NONE, OPROLE_NONE, OPROLE_NONE, false, REG_READ_A, CF_FALLTHROUGH | CF_THROW, true)
+    } else if op == OP_GET_GLOBAL {
+        return make_op_desc(op, "GET_GLOBAL", OPROLE_REG, OPROLE_NONE, OPROLE_NONE, OPROLE_ATOM, true, 0, CF_FALLTHROUGH | CF_THROW, false)
+    } else if op == OP_SET_GLOBAL {
+        return make_op_desc(op, "SET_GLOBAL", OPROLE_REG, OPROLE_NONE, OPROLE_NONE, OPROLE_ATOM, false, REG_READ_A, CF_FALLTHROUGH | CF_THROW, false)
+    } else if op == OP_DEF_GLOBAL {
+        return make_op_desc(op, "DEF_GLOBAL", OPROLE_REG, OPROLE_FLAGS, OPROLE_NONE, OPROLE_ATOM, false, REG_READ_A, CF_FALLTHROUGH | CF_THROW, false)
+    } else if op == OP_GET_UPVAL {
+        return make_op_desc(op, "GET_UPVAL", OPROLE_REG, OPROLE_UPVAL, OPROLE_NONE, OPROLE_NONE, true, 0, CF_FALLTHROUGH, false)
+    } else if op == OP_SET_UPVAL {
+        return make_op_desc(op, "SET_UPVAL", OPROLE_REG, OPROLE_UPVAL, OPROLE_NONE, OPROLE_NONE, false, REG_READ_A, CF_FALLTHROUGH, false)
+    } else if op == OP_CLOSE_UPVALS {
+        return make_op_desc(op, "CLOSE_UPVALS", OPROLE_REG, OPROLE_NONE, OPROLE_NONE, OPROLE_NONE, false, 0, CF_FALLTHROUGH | CF_CLOSE_UPVALS, false)
+    } else if op == OP_NEW_OBJ {
+        return make_op_desc(op, "NEW_OBJ", OPROLE_REG, OPROLE_NONE, OPROLE_NONE, OPROLE_NONE, true, 0, CF_FALLTHROUGH, true)
+    } else if op == OP_NEW_ARR {
+        return make_op_desc(op, "NEW_ARR", OPROLE_REG, OPROLE_COUNT, OPROLE_NONE, OPROLE_NONE, true, 0, CF_FALLTHROUGH, true)
+    } else if op == OP_ARR_PUSH {
+        return make_op_desc(op, "ARR_PUSH", OPROLE_REG, OPROLE_REG, OPROLE_NONE, OPROLE_NONE, false, REG_READ_A | REG_READ_B, CF_FALLTHROUGH, true)
+    } else if op == OP_ARR_SPREAD {
+        return make_op_desc(op, "ARR_SPREAD", OPROLE_REG, OPROLE_REG, OPROLE_NONE, OPROLE_NONE, false, REG_READ_A | REG_READ_B, CF_FALLTHROUGH | CF_THROW, true)
+    } else if op == OP_OBJ_SPREAD {
+        return make_op_desc(op, "OBJ_SPREAD", OPROLE_REG, OPROLE_REG, OPROLE_NONE, OPROLE_NONE, false, REG_READ_A | REG_READ_B, CF_FALLTHROUGH | CF_THROW, true)
+    } else if op == OP_COPY_DATA_PROPS {
+        return make_op_desc(op, "COPY_DATA_PROPS", OPROLE_REG, OPROLE_REG, OPROLE_REG_OR_NONE, OPROLE_NONE, false, REG_READ_A | REG_READ_B | REG_READ_C, CF_FALLTHROUGH | CF_THROW, true)
+    } else if op == OP_GET_PROP_IC {
+        return make_op_desc(op, "GET_PROP_IC", OPROLE_REG, OPROLE_REG, OPROLE_IC, OPROLE_ATOM, true, REG_READ_B, CF_FALLTHROUGH | CF_THROW, false)
+    } else if op == OP_SET_PROP_IC {
+        return make_op_desc(op, "SET_PROP_IC", OPROLE_REG, OPROLE_REG, OPROLE_IC, OPROLE_ATOM, false, REG_READ_A | REG_READ_B, CF_FALLTHROUGH | CF_THROW, false)
+    } else if op == OP_DEFINE_PROP {
+        return make_op_desc(op, "DEFINE_PROP", OPROLE_REG, OPROLE_REG, OPROLE_FLAGS, OPROLE_ATOM, false, REG_READ_A | REG_READ_B, CF_FALLTHROUGH | CF_THROW, false)
+    } else if op == OP_DEFINE_ACCESSOR {
+        return make_op_desc(op, "DEFINE_ACCESSOR", OPROLE_REG, OPROLE_REG, OPROLE_REG, OPROLE_ATOM, false, REG_READ_A | REG_READ_B | REG_READ_C, CF_FALLTHROUGH | CF_THROW, false)
+    } else if op == OP_GET_ELEM {
+        return make_op_desc(op, "GET_ELEM", OPROLE_REG, OPROLE_REG, OPROLE_REG, OPROLE_NONE, true, REG_READ_B | REG_READ_C, CF_FALLTHROUGH | CF_THROW, true)
+    } else if op == OP_SET_ELEM {
+        return make_op_desc(op, "SET_ELEM", OPROLE_REG, OPROLE_REG, OPROLE_REG, OPROLE_NONE, false, REG_READ_A | REG_READ_B | REG_READ_C, CF_FALLTHROUGH | CF_THROW, true)
+    } else if op == OP_DELETE_PROP {
+        return make_op_desc(op, "DELETE_PROP", OPROLE_REG, OPROLE_REG, OPROLE_NONE, OPROLE_ATOM, true, REG_READ_B, CF_FALLTHROUGH | CF_THROW, false)
+    } else if op == OP_DELETE_ELEM {
+        return make_op_desc(op, "DELETE_ELEM", OPROLE_REG, OPROLE_REG, OPROLE_REG, OPROLE_NONE, true, REG_READ_B | REG_READ_C, CF_FALLTHROUGH | CF_THROW, true)
+    } else if op == OP_DEF_PRIVATE {
+        return make_op_desc(op, "DEF_PRIVATE", OPROLE_REG, OPROLE_REG, OPROLE_FLAGS, OPROLE_ATOM, false, REG_READ_A | REG_READ_B, CF_FALLTHROUGH | CF_THROW, false)
+    } else if op == OP_GET_PRIVATE {
+        return make_op_desc(op, "GET_PRIVATE", OPROLE_REG, OPROLE_REG, OPROLE_NONE, OPROLE_ATOM, true, REG_READ_B, CF_FALLTHROUGH | CF_THROW, false)
+    } else if op == OP_SET_PRIVATE {
+        return make_op_desc(op, "SET_PRIVATE", OPROLE_REG, OPROLE_REG, OPROLE_NONE, OPROLE_ATOM, false, REG_READ_A | REG_READ_B, CF_FALLTHROUGH | CF_THROW, false)
+    } else if op == OP_HAS_PRIVATE {
+        return make_op_desc(op, "HAS_PRIVATE", OPROLE_REG, OPROLE_REG, OPROLE_NONE, OPROLE_ATOM, true, REG_READ_B, CF_FALLTHROUGH | CF_THROW, false)
+    } else if op == OP_CLOSURE {
+        return make_op_desc(op, "CLOSURE", OPROLE_REG, OPROLE_NONE, OPROLE_NONE, OPROLE_FUNC, true, 0, CF_FALLTHROUGH, false)
+    } else if op == OP_CLASS_EXTENDS {
+        return make_op_desc(op, "CLASS_EXTENDS", OPROLE_REG, OPROLE_REG, OPROLE_NONE, OPROLE_NONE, false, REG_READ_A | REG_READ_B, CF_FALLTHROUGH | CF_THROW, true)
+    } else if op == OP_SET_HOME_OBJ {
+        return make_op_desc(op, "SET_HOME_OBJ", OPROLE_REG, OPROLE_REG, OPROLE_NONE, OPROLE_NONE, false, REG_READ_A | REG_READ_B, CF_FALLTHROUGH, true)
+    } else if op == OP_GET_THIS {
+        return make_op_desc(op, "GET_THIS", OPROLE_REG, OPROLE_NONE, OPROLE_NONE, OPROLE_NONE, true, 0, CF_FALLTHROUGH, true)
+    } else if op == OP_SET_THIS {
+        return make_op_desc(op, "SET_THIS", OPROLE_REG, OPROLE_NONE, OPROLE_NONE, OPROLE_NONE, false, REG_READ_A, CF_FALLTHROUGH, true)
+    } else if op == OP_CALL {
+        return make_op_desc(op, "CALL", OPROLE_REG, OPROLE_REG, OPROLE_COUNT, OPROLE_NONE, true, REG_READ_CALL_RANGE, CF_FALLTHROUGH | CF_CALL | CF_THROW, true)
+    } else if op == OP_CALL_METHOD {
+        return make_op_desc(op, "CALL_METHOD", OPROLE_REG, OPROLE_REG, OPROLE_COUNT, OPROLE_NONE, true, REG_READ_CALL_RANGE, CF_FALLTHROUGH | CF_CALL | CF_THROW, true)
+    } else if op == OP_CALL_SPREAD {
+        return make_op_desc(op, "CALL_SPREAD", OPROLE_REG, OPROLE_REG, OPROLE_REG, OPROLE_REG_OR_NONE, true, REG_READ_B | REG_READ_C, CF_FALLTHROUGH | CF_CALL | CF_THROW, true)
+    } else if op == OP_CONSTRUCT {
+        return make_op_desc(op, "CONSTRUCT", OPROLE_REG, OPROLE_REG, OPROLE_COUNT, OPROLE_NONE, true, REG_READ_CALL_RANGE, CF_FALLTHROUGH | CF_CALL | CF_THROW, true)
+    } else if op == OP_CONSTRUCT_SPREAD {
+        return make_op_desc(op, "CONSTRUCT_SPREAD", OPROLE_REG, OPROLE_REG, OPROLE_REG, OPROLE_NONE, true, REG_READ_B | REG_READ_C, CF_FALLTHROUGH | CF_CALL | CF_THROW, true)
+    } else if op == OP_SUPER_CALL {
+        return make_op_desc(op, "SUPER_CALL", OPROLE_REG, OPROLE_REG, OPROLE_COUNT, OPROLE_NONE, true, REG_READ_CALL_RANGE, CF_FALLTHROUGH | CF_CALL | CF_THROW, true)
+    } else if op == OP_SUPER_CALL_SPREAD {
+        return make_op_desc(op, "SUPER_CALL_SPREAD", OPROLE_REG, OPROLE_REG, OPROLE_REG, OPROLE_NONE, true, REG_READ_B | REG_READ_C, CF_FALLTHROUGH | CF_CALL | CF_THROW, true)
+    } else if op == OP_GET_SUPER_PROP {
+        return make_op_desc(op, "GET_SUPER_PROP", OPROLE_REG, OPROLE_REG, OPROLE_REG, OPROLE_ATOM, true, REG_READ_B | REG_READ_C, CF_FALLTHROUGH | CF_THROW, false)
+    } else if op == OP_RETURN {
+        return make_op_desc(op, "RETURN", OPROLE_REG, OPROLE_NONE, OPROLE_NONE, OPROLE_NONE, false, REG_READ_A, CF_RETURN, true)
+    } else if op == OP_THROW {
+        return make_op_desc(op, "THROW", OPROLE_REG, OPROLE_NONE, OPROLE_NONE, OPROLE_NONE, false, REG_READ_A, CF_THROW, true)
+    } else if op == OP_PUSH_TRY {
+        return make_op_desc(op, "PUSH_TRY", OPROLE_REG, OPROLE_REG_OR_NONE, OPROLE_INT, OPROLE_JUMP, false, 0, CF_FALLTHROUGH | CF_PUSH_TRY, true)
+    } else if op == OP_POP_TRY {
+        return make_op_desc(op, "POP_TRY", OPROLE_NONE, OPROLE_NONE, OPROLE_NONE, OPROLE_NONE, false, 0, CF_FALLTHROUGH | CF_POP_TRY, true)
+    } else if op == OP_PUSH_DISPOSE {
+        return make_op_desc(op, "PUSH_DISPOSE", OPROLE_REG, OPROLE_FLAGS, OPROLE_NONE, OPROLE_NONE, false, REG_READ_A, CF_FALLTHROUGH | CF_PUSH_DISPOSE, false)
+    } else if op == OP_RUN_DISPOSE {
+        return make_op_desc(op, "RUN_DISPOSE", OPROLE_NONE, OPROLE_NONE, OPROLE_NONE, OPROLE_COUNT, false, 0, CF_FALLTHROUGH | CF_RUN_DISPOSE | CF_THROW, false)
+    } else if op == OP_GET_ITER {
+        return make_op_desc(op, "GET_ITER", OPROLE_REG, OPROLE_REG, OPROLE_NONE, OPROLE_NONE, true, REG_READ_B, CF_FALLTHROUGH | CF_THROW, true)
+    } else if op == OP_ITER_NEXT {
+        return make_op_desc(op, "ITER_NEXT", OPROLE_REG, OPROLE_REG, OPROLE_REG, OPROLE_NONE, true, REG_READ_B | REG_READ_C, CF_FALLTHROUGH | CF_THROW, true)
+    } else if op == OP_ITER_CLOSE {
+        return make_op_desc(op, "ITER_CLOSE", OPROLE_REG, OPROLE_NONE, OPROLE_NONE, OPROLE_NONE, false, REG_READ_A, CF_FALLTHROUGH | CF_THROW, true)
+    } else if op == OP_YIELD {
+        return make_op_desc(op, "YIELD", OPROLE_REG, OPROLE_REG, OPROLE_NONE, OPROLE_NONE, true, REG_READ_B, CF_FALLTHROUGH | CF_SUSPEND, false)
+    } else if op == OP_AWAIT {
+        return make_op_desc(op, "AWAIT", OPROLE_REG, OPROLE_REG, OPROLE_NONE, OPROLE_NONE, true, REG_READ_B, CF_FALLTHROUGH | CF_SUSPEND | CF_THROW, false)
+    } else if op == OP_NEW_REGEXP {
+        return make_op_desc(op, "NEW_REGEXP", OPROLE_REG, OPROLE_REG, OPROLE_REG, OPROLE_NONE, true, REG_READ_B | REG_READ_C, CF_FALLTHROUGH | CF_THROW, true)
+    } else if op == OP_BINARY {
+        return make_op_desc(op, "BINARY", OPROLE_REG, OPROLE_REG, OPROLE_SUBOP, OPROLE_REG, true, REG_READ_B, CF_FALLTHROUGH | CF_THROW, true)
+    } else if op == OP_UNARY {
+        return make_op_desc(op, "UNARY", OPROLE_REG, OPROLE_REG, OPROLE_SUBOP, OPROLE_NONE, true, REG_READ_B, CF_FALLTHROUGH | CF_THROW, true)
+    } else if op == OP_IMPORT_GET {
+        return make_op_desc(op, "IMPORT_GET", OPROLE_REG, OPROLE_NONE, OPROLE_NONE, OPROLE_ATOM, true, 0, CF_FALLTHROUGH | CF_THROW, false)
+    } else if op == OP_REST_ARGS {
+        return make_op_desc(op, "REST_ARGS", OPROLE_REG, OPROLE_COUNT, OPROLE_NONE, OPROLE_NONE, true, 0, CF_FALLTHROUGH, true)
+    } else if op == OP_ARR_SLICE_REST {
+        return make_op_desc(op, "ARR_SLICE_REST", OPROLE_REG, OPROLE_REG, OPROLE_COUNT, OPROLE_NONE, true, REG_READ_B, CF_FALLTHROUGH, true)
+    } else if op == OP_TYPEOF_GLOBAL {
+        return make_op_desc(op, "TYPEOF_GLOBAL", OPROLE_REG, OPROLE_NONE, OPROLE_NONE, OPROLE_ATOM, true, 0, CF_FALLTHROUGH, false)
+    } else if op == OP_JUMP_UNWIND {
+        return make_op_desc(op, "JUMP_UNWIND", OPROLE_REG_OR_NONE, OPROLE_COUNT, OPROLE_COUNT, OPROLE_JUMP, false, 0, CF_JUMP, true)
+    } else if op == OP_END_FINALLY {
+        return make_op_desc(op, "END_FINALLY", OPROLE_NONE, OPROLE_NONE, OPROLE_NONE, OPROLE_NONE, false, 0, CF_FALLTHROUGH | CF_END_FINALLY | CF_THROW, true)
+    } else if op == OP_PUSH_ITER_CLOSE {
+        return make_op_desc(op, "PUSH_ITER_CLOSE", OPROLE_REG, OPROLE_FLAGS, OPROLE_NONE, OPROLE_NONE, false, REG_READ_A, CF_FALLTHROUGH | CF_PUSH_ITER_CLOSE, false)
+    } else if op == OP_GET_ASYNC_ITER {
+        return make_op_desc(op, "GET_ASYNC_ITER", OPROLE_REG, OPROLE_REG, OPROLE_NONE, OPROLE_NONE, true, REG_READ_B, CF_FALLTHROUGH | CF_THROW, false)
+    } else if op == OP_ITER_UNPACK {
+        return make_op_desc(op, "ITER_UNPACK", OPROLE_REG, OPROLE_REG, OPROLE_REG, OPROLE_NONE, true, REG_READ_B | REG_READ_C, CF_FALLTHROUGH | CF_THROW, true)
+    }
+    return None
+}
+
+pub fn is_valid_opcode(op: u8) -> bool {
+    return match opcode_desc(op) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+pub fn is_kbc_v1_0_opcode(op: u8) -> bool {
+    return match opcode_desc(op) {
+        Some(desc) => desc.kbc_v1_0,
+        None => false,
+    }
+}
+
+pub fn opcode_name(op: u8) -> String {
+    return match opcode_desc(op) {
+        Some(desc) => desc.name,
+        None => "UNKNOWN",
+    }
 }
 
 @derive(BitwiseCopy)
@@ -222,6 +483,7 @@ impl ScriptModule {
                 is_generator: src_funcs[i].is_generator,
                 is_constructor: src_funcs[i].is_constructor,
                 is_derived_ctor: src_funcs[i].is_derived_ctor,
+                uses_arguments: src_funcs[i].uses_arguments,
                 ic_count: src_funcs[i].ic_count,
                 code: src_funcs[i].code.clone(),
                 upvals: src_funcs[i].upvals.clone(),

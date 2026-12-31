@@ -1,0 +1,226 @@
+//! Shared M1-0 integration seams: root scopes, centralized string helpers, and
+//! fail-closed scheduler / memory / KBC1 adapter entrypoints.
+//!
+//! All concurrent M1-A / M1-B / M1-C worktrees compile against these signatures.
+
+package x.script
+
+import atom
+import diagnostic
+import heap
+import m1_execution_types
+import m1_memory_types
+import m1_module_types
+import opcode
+import value
+import vm
+import std.bytes.{Bytes}
+
+// ============================================================================
+// Native root-scope API (shared between M1-A and M1-B)
+// ============================================================================
+
+@no_suspend
+pub fn root_scope_begin(realm: Realm) -> i64 {
+    return realm.pinned_roots.len()
+}
+
+@no_suspend
+pub fn push_native_root(mut realm: Realm, val: ScriptValue) -> void {
+    realm.pinned_roots.push(val)
+}
+
+@no_suspend
+pub fn root_scope_end(mut realm: Realm, base: i64) -> void {
+    while realm.pinned_roots.len() > base {
+        let _ = realm.pinned_roots.pop()
+    }
+}
+
+// ============================================================================
+// Centralized string helpers (M1-0 adapts onto TAG_STRING + AtomTable so M1-B
+// can swap in TAG_HEAP_STR without touching M1-A or M1-C files)
+// ============================================================================
+
+@no_suspend
+pub fn is_string(val: ScriptValue) -> bool {
+    return val.tag == TAG_STRING
+}
+
+@no_suspend
+pub fn string_to_utf8(realm: Realm, val: ScriptValue) -> String {
+    if val.tag == TAG_STRING {
+        return realm.atoms.resolve(val.atom_id())
+    }
+    return ""
+}
+
+@no_suspend
+pub fn string_is_empty(realm: Realm, val: ScriptValue) -> bool {
+    if val.tag == TAG_STRING {
+        return val.atom_id() == ATOM_EMPTY || realm.atoms.resolve(val.atom_id()) == ""
+    }
+    return true
+}
+
+@no_suspend
+pub fn string_equal(realm: Realm, a: ScriptValue, b: ScriptValue) -> bool {
+    if !is_string(a) || !is_string(b) {
+        return false
+    }
+    if a.tag == TAG_STRING && b.tag == TAG_STRING {
+        return a.atom_id() == b.atom_id()
+    }
+    return string_to_utf8(realm, a) == string_to_utf8(realm, b)
+}
+
+@no_suspend
+pub fn string_hash(realm: Realm, val: ScriptValue) -> u32 {
+    if !is_string(val) {
+        return 0
+    }
+    let s = string_to_utf8(realm, val)
+    let n = unsafe { keel_str_byte_len(s) }
+    // FNV-1a 32-bit hash over UTF-8/WTF-8 bytes (storage-independent across atom & heap strings).
+    let mut h: u32 = 2166136261
+    let mut i = 0
+    while i < n {
+        let b = unsafe { keel_str_byte_at(s, i) } as u32
+        h = (h ^ b) * 16777619
+        i += 1
+    }
+    return h
+}
+
+@no_suspend
+pub fn lookup_property_atom(realm: Realm, val: ScriptValue) -> Option[u32] {
+    if val.tag == TAG_STRING {
+        return Some(val.atom_id())
+    }
+    return if realm.atoms.strings.len() < 0 { Some(0) } else { None }
+}
+
+@no_suspend
+pub fn retain_property_atom(mut realm: Realm, val: ScriptValue) -> AtomResult {
+    if val.tag == TAG_STRING {
+        return AtomResult.Found(val.atom_id())
+    }
+    let s = string_to_utf8(realm, val)
+    return AtomResult.Retained(realm.atoms.intern(s))
+}
+
+// ============================================================================
+// Memory / safepoint adapter entrypoints (implemented by M1-B)
+// ============================================================================
+
+pub fn reserve_memory(mut realm: Realm, bytes: i64) -> AllocationResult {
+    return match realm.reserve_arena_bytes(bytes) {
+        Ok(_) => AllocationResult.Reserved(bytes),
+        Err(err) => AllocationResult.MemoryLimitExceeded(err),
+    }
+}
+
+pub fn gc_safepoint(mut realm: Realm) -> GcResult {
+    if realm.counter(CNT_LIVE_OBJECTS) < 0 {
+        return GcResult.Collected(GcStats.empty())
+    }
+    return GcResult.NotNeeded
+}
+
+pub fn collect_garbage(mut realm: Realm) -> GcStats {
+    if realm.counter(CNT_LIVE_OBJECTS) < 0 {
+        return GcStats.empty()
+    }
+    return GcStats.empty()
+}
+
+// ============================================================================
+// Scheduler adapter entrypoints (implemented by M1-A)
+// ============================================================================
+
+fn m1a_not_implemented() -> ScriptError {
+    return ScriptError.runtime(ScriptErrKind.HostError, "NotImplementedError", "M1-A iterative scheduler seam not yet installed")
+}
+
+pub fn push_call(mut vm: RegisterVm, call: CallRequest) -> PushResult {
+    let _ = call
+    if vm.realm.counter(CNT_MAX_DEPTH) < 0 {
+        return PushResult.Failed(m1a_not_implemented())
+    }
+    return PushResult.Failed(m1a_not_implemented())
+}
+
+pub fn run_until(mut vm: RegisterVm, floor: i64) -> RunExit {
+    let _ = floor
+    if vm.realm.counter(CNT_MAX_DEPTH) < 0 {
+        return RunExit.Failed(m1a_not_implemented())
+    }
+    return RunExit.Failed(m1a_not_implemented())
+}
+
+pub fn complete_frame(mut vm: RegisterVm, result: Completion) -> ExecStep {
+    let _ = result
+    if vm.realm.counter(CNT_MAX_DEPTH) < 0 {
+        return ExecStep.Failed(m1a_not_implemented())
+    }
+    return ExecStep.Failed(m1a_not_implemented())
+}
+
+pub fn resume_suspended(mut vm: RegisterVm, request: ResumeRequest) -> PushResult {
+    let _ = request
+    if vm.realm.counter(CNT_MAX_DEPTH) < 0 {
+        return PushResult.Failed(m1a_not_implemented())
+    }
+    return PushResult.Failed(m1a_not_implemented())
+}
+
+pub fn call_value(mut vm: RegisterVm, call: CallRequest) -> CallResult {
+    let _ = call
+    if vm.realm.counter(CNT_MAX_DEPTH) < 0 {
+        return CallResult.Thrown(m1a_not_implemented())
+    }
+    return CallResult.Thrown(m1a_not_implemented())
+}
+
+// ============================================================================
+// KBC1 verification & module publication seams (implemented by M1-C)
+// Fail-closed until M1-C wires the bounded decoder and verifier.
+// ============================================================================
+
+pub fn encode_kbc1(module: VerifiedModule) -> EncodeResult {
+    if module.instruction_count() < 0 {
+        return EncodeResult.Rejected(ModuleVerifyError.make("invalid_module", "negative instruction count"))
+    }
+    return EncodeResult.Rejected(ModuleVerifyError.make(
+        "not_implemented_m1c",
+        "KBC1 encoder seam is fail-closed until M1-C integration",
+    ))
+}
+
+pub fn decode_and_verify_kbc1(bytes: Bytes, limits: DecodeLimits) -> VerifyResult {
+    let _ = limits
+    if bytes.len() < 0 {
+        return VerifyResult.Rejected(ModuleVerifyError.make("invalid_input", "negative byte length"))
+    }
+    return VerifyResult.Rejected(ModuleVerifyError.make(
+        "not_implemented_m1c",
+        "KBC1 decoder/verifier seam is fail-closed until M1-C integration",
+    ))
+}
+
+pub fn verify_script_module(move module: ScriptModule, limits: VerifyLimits) -> VerifyResult {
+    let _ = module
+    let _ = limits
+    return VerifyResult.Rejected(ModuleVerifyError.make(
+        "not_implemented_m1c",
+        "script module verifier seam is fail-closed until M1-C integration",
+    ))
+}
+
+pub fn install_module(mut realm: Realm, move module: VerifiedModule) -> InstallResult {
+    let VerifiedModule { module: inner, features: _f, instruction_count: _ic, max_frame_slots: _mf } = move module
+    return match realm.register_module_owned(move inner, true) {
+        Ok(id) => InstallResult.Installed(id),
+        Err(err) => InstallResult.Rejected(err),
+    }
+}

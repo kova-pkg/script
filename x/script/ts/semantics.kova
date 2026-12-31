@@ -33,7 +33,8 @@ import x.script.{
     SYM_ASYNC_DISPOSE, SYM_ASYNC_ITERATOR, SYM_DISPOSE, SYM_HAS_INSTANCE, SYM_ITERATOR,
     SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG,
     TAG_BIGINT, TAG_BOOL, TAG_EXTERNAL, TAG_FLOAT, TAG_INT, TAG_NULL, TAG_OBJECT,
-    TAG_STRING, TAG_SYMBOL, TAG_UNDEFINED,
+    TAG_SYMBOL, TAG_UNDEFINED,
+    is_string, string_equal, string_is_empty, string_to_utf8,
     TYPED_FLOAT16, TYPED_UINT8,
     UN_BIT_NOT, UN_NEG, UN_NOT, UN_POS, UN_TYPEOF, UN_VOID,
     ClosureCell, IterStepResult, IteratorCell, LangSemantics, MapPair, MicrotaskJob, NativeFnCell, ProxyCell,
@@ -199,8 +200,8 @@ impl LangSemantics for TsSemantics {
             let d = val.as_f64()
             return d != 0.0 && !is_nan(d)
         }
-        if val.tag == TAG_STRING {
-            return val.atom_id() != ATOM_EMPTY && realm.atoms.resolve(val.atom_id()) != ""
+        if is_string(val) {
+            return !string_is_empty(realm, val)
         }
         return true
     }
@@ -211,7 +212,7 @@ impl LangSemantics for TsSemantics {
         if val.tag == TAG_NULL { return "object" }
         if val.tag == TAG_BOOL { return "boolean" }
         if val.tag == TAG_INT || val.tag == TAG_FLOAT { return "number" }
-        if val.tag == TAG_STRING { return "string" }
+        if is_string(val) { return "string" }
         if val.tag == TAG_SYMBOL { return "symbol" }
         if val.tag == TAG_BIGINT { return "bigint" }
         if is_callable_obj(realm, val) { return "function" }
@@ -220,8 +221,8 @@ impl LangSemantics for TsSemantics {
 
     @no_suspend
     pub fn to_string_val(self, mut vm: RegisterVm, val: ScriptValue) -> Result[String, ScriptError] {
-        if val.tag == TAG_STRING {
-            return Ok(vm.realm.atoms.resolve(val.atom_id()))
+        if is_string(val) {
+            return Ok(string_to_utf8(vm.realm, val))
         }
         if val.tag == TAG_UNDEFINED { return Ok("undefined") }
         if val.tag == TAG_NULL { return Ok("null") }
@@ -1266,6 +1267,9 @@ fn compare_strings_lex(a: String, b: String) -> i64 {
 }
 
 fn loose_eq(mut vm: RegisterVm, a: ScriptValue, b: ScriptValue) -> Result[bool, ScriptError] {
+    if is_string(a) && is_string(b) {
+        return Ok(string_equal(vm.realm, a, b))
+    }
     if a.tag == b.tag || (a.is_number() && b.is_number()) {
         return Ok(a.strict_eq(b))
     }

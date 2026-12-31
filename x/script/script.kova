@@ -10,6 +10,10 @@ import shape
 import opcode
 import heap
 import host
+import m1_execution_types
+import m1_memory_types
+import m1_module_types
+import m1_contract
 import vm
 
 import std.collections.{HashMap, Vec}
@@ -295,6 +299,7 @@ fn serialize_module(module: ScriptModule) -> Result[Vec[u8], ScriptError] {
         if f_slice[i].is_generator { fflags |= 4 }
         if f_slice[i].is_constructor { fflags |= 8 }
         if f_slice[i].is_derived_ctor { fflags |= 16 }
+        if f_slice[i].uses_arguments { fflags |= 32 }
         w.write_u8(fflags)
         w.write_u32(f_slice[i].ic_count)
 
@@ -469,6 +474,7 @@ fn deserialize_module(base: i64, total: i64) -> Result[ScriptModule, ScriptError
             is_generator: (fflags & 4) != 0,
             is_constructor: (fflags & 8) != 0,
             is_derived_ctor: (fflags & 16) != 0,
+            uses_arguments: (fflags & 32) != 0,
             ic_count: ic_count,
             code: move code,
             upvals: move upvals,
