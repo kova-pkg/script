@@ -1,4 +1,7 @@
-//! M1-A deterministic call-heavy microbenchmark for M1-D 2x verification.
+//! M1-A deterministic call-heavy microbenchmark for M0-vs-M1 2x verification.
+//! Primary workload keeps call depth <= 12 (compatible with M0's 16-frame ceiling)
+//! so identical JS workloads can be compared directly across M0 and M1.
+//! Secondary M1-only section exercises depth-128 iterative recursion.
 
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
@@ -25,6 +28,25 @@ fn sort_samples(mut samples: Vec[i64]) -> void {
     }
 }
 
+fn measure_median(mut rt: TsRuntime, expr: String, expected: String, label: String) -> i64 {
+    let mut samples = Vec[i64].with_capacity(5)
+    let mut iter = 0
+    while iter < 5 {
+        rt.vm.realm.set_fuel(200000000)
+        let started = monotonic_now_ns()
+        let out = rt.eval_to_string(expr) catch err {
+            assert_msg(false, label + " iteration failed: " + err.format())
+            return 0
+        }
+        let elapsed = monotonic_now_ns() - started
+        assert_msg(out == expected, label + " checksum mismatch: " + out)
+        samples.push(sample_us(elapsed))
+        iter += 1
+    }
+    sort_samples(mut samples)
+    return samples.iter_get(samples.len() / 2)
+}
+
 fn main() -> void {
     let limits = SandboxLimits {
         fuel: 200000000,
@@ -40,35 +62,32 @@ fn main() -> void {
     let setup =
         "function leaf(a, b) { return a + b; }\n" +
         "function step(x) { return leaf(x, 1) + leaf(x, 2); }\n" +
-        "function deep(n) { if (n <= 0) return 0; return 1 + deep(n - 1); }\n" +
-        "function runAll() {\n" +
+        "function deep12(n) { if (n <= 0) return 0; return 1 + deep12(n - 1); }\n" +
+        "globalThis.runM0Safe = function runM0Safe() {\n" +
         "  let acc = 0;\n" +
         "  for (let i = 0; i < 4000; i++) { acc += step(i); }\n" +
-        "  for (let r = 0; r < 20; r++) { acc += deep(128); }\n" +
+        "  for (let r = 0; r < 200; r++) { acc += deep12(12); }\n" +
         "  return acc;\n" +
-        "}\n" +
-        "runAll();"
-    let expected = rt.eval_to_string(setup) catch err {
+        "};\n" +
+        "function deep128(n) { if (n <= 0) return 0; return 1 + deep128(n - 1); }\n" +
+        "globalThis.runDeep128 = function runDeep128() {\n" +
+        "  let acc = 0;\n" +
+        "  for (let r = 0; r < 20; r++) { acc += deep128(128); }\n" +
+        "  return acc;\n" +
+        "};\n" +
+        "globalThis.runM0Safe();"
+    let expected_m0 = rt.eval_to_string(setup) catch err {
         assert_msg(false, "setup failed: " + err.format())
         return
     }
-    assert_msg(expected == "16010560", "unexpected checksum: " + expected)
+    assert_msg(expected_m0 == "16010400", "unexpected m0-safe checksum: " + expected_m0)
 
-    let mut samples = Vec[i64].with_capacity(5)
-    let mut iter = 0
-    while iter < 5 {
-        rt.vm.realm.set_fuel(200000000)
-        let started = monotonic_now_ns()
-        let out = rt.eval_to_string("runAll();") catch err {
-            assert_msg(false, "bench iteration failed: " + err.format())
-            return
-        }
-        let elapsed = monotonic_now_ns() - started
-        assert_msg(out == expected, "checksum mismatch: " + out)
-        samples.push(sample_us(elapsed))
-        iter += 1
-    }
-    sort_samples(mut samples)
-    let median_us = samples.iter_get(samples.len() / 2)
-    print("{\"bench\":\"m1_a_call_heavy\",\"iterations\":5,\"checksum\":\"" + expected + "\",\"median_us\":" + fmt_i64(median_us) + "}")
+    let m0_median_us = measure_median(mut rt, "globalThis.runM0Safe();", expected_m0, "m0_compat")
+    let deep_median_us = measure_median(mut rt, "globalThis.runDeep128();", "2560", "m1_deep128")
+    print(
+        "{\"bench\":\"m1_a_call_heavy\",\"iterations\":5" +
+        ",\"m0_compat_max_depth\":12,\"m0_compat_checksum\":\"" + expected_m0 +
+        "\",\"m0_compat_median_us\":" + fmt_i64(m0_median_us) +
+        ",\"deep128_checksum\":\"2560\",\"deep128_median_us\":" + fmt_i64(deep_median_us) + "}"
+    )
 }

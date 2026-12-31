@@ -54,6 +54,7 @@ struct AsyncIteratorSource {
 struct FrameMeta {
     closure_idx: i64,
     susp_idx: i64,
+    susp_token: u64,
     f_rcount: i64,
     ic_base: i64,
     is_isolated: bool,
@@ -84,12 +85,22 @@ impl HandlerErrMeta {
 
 // Tracks open upvalues detached from a suspended generator/async frame so
 // shared-binding identity is preserved across `yield` / `await` / async disposal
-// without ever leaving an open upvalue pointing into a truncated register window.
+// without ever leaving an open upvalue pointing into a truncated register window
+// or reconnecting a recycled suspension ID to a dead generator's closures.
 @derive(BitwiseCopy)
 struct SuspendedUpval {
     susp_obj: u32,
+    susp_idx: u32,
+    token: u64,
     rel_reg: i64,
     upval_id: u32,
+}
+
+@derive(BitwiseCopy)
+struct SuspTokenEntry {
+    susp_obj: u32,
+    susp_idx: u32,
+    token: u64,
 }
 
 fn empty_script_error() -> ScriptError {
@@ -199,6 +210,10 @@ pub struct RegisterVm {
     frame_meta: Vec[FrameMeta],
     handler_errors: Vec[HandlerErrMeta],
     suspended_open_upvals: Vec[SuspendedUpval],
+    susp_next_token: Vec[i64],
+    susp_tokens: Vec[SuspTokenEntry],
+    stat_temp_arg_vec_allocs: Vec[i64],
+    stat_arguments_array_allocs: Vec[i64],
 }
 
 impl RegisterVm {
@@ -207,6 +222,12 @@ impl RegisterVm {
         intr.push(None)
         let mut dt = Vec[i64].with_capacity(1)
         dt.push(0)
+        let mut snt = Vec[i64].with_capacity(1)
+        snt.push(1)
+        let mut stat_vec = Vec[i64].with_capacity(1)
+        stat_vec.push(0)
+        let mut stat_args = Vec[i64].with_capacity(1)
+        stat_args.push(0)
         return RegisterVm {
             realm: move realm,
             lang: lang,
@@ -215,7 +236,107 @@ impl RegisterVm {
             frame_meta: Vec[FrameMeta].with_capacity(16),
             handler_errors: Vec[HandlerErrMeta].with_capacity(8),
             suspended_open_upvals: Vec[SuspendedUpval].with_capacity(0),
+            susp_next_token: snt,
+            susp_tokens: Vec[SuspTokenEntry].with_capacity(0),
+            stat_temp_arg_vec_allocs: stat_vec,
+            stat_arguments_array_allocs: stat_args,
         }
+    }
+
+    pub fn temp_arg_vec_allocs(self) -> i64 {
+        return self.stat_temp_arg_vec_allocs.iter_get(0)
+    }
+
+    pub fn arguments_array_allocs(self) -> i64 {
+        return self.stat_arguments_array_allocs.iter_get(0)
+    }
+
+    pub fn reset_call_alloc_stats(mut self) -> void {
+        let _ = self.stat_temp_arg_vec_allocs.set(0, 0)
+        let _ = self.stat_arguments_array_allocs.set(0, 0)
+    }
+
+    @no_suspend
+    fn record_temp_arg_vec_alloc(mut self) -> void {
+        let cur = self.stat_temp_arg_vec_allocs.iter_get(0)
+        let _ = self.stat_temp_arg_vec_allocs.set(0, cur + 1)
+    }
+
+    @no_suspend
+    fn record_arguments_array_alloc(mut self) -> void {
+        let cur = self.stat_arguments_array_allocs.iter_get(0)
+        let _ = self.stat_arguments_array_allocs.set(0, cur + 1)
+    }
+
+    fn alloc_susp_token(mut self) -> u64 {
+        let cur = self.susp_next_token.iter_get(0)
+        let _ = self.susp_next_token.set(0, cur + 1)
+        return cur as u64
+    }
+
+    fn register_susp_token(mut self, susp_obj_id: u32, sidx: u32) -> u64 {
+        let token = self.alloc_susp_token()
+        self.clear_suspended_upvals(susp_obj_id, sidx)
+        self.susp_tokens.push(SuspTokenEntry {
+            susp_obj: susp_obj_id,
+            susp_idx: sidx,
+            token: token,
+        })
+        return token
+    }
+
+    fn lookup_susp_token(self, susp_obj_id: u32, sidx: u32) -> u64 {
+        let mut i = 0
+        while i < self.susp_tokens.len() {
+            let entry = self.susp_tokens.iter_get(i)
+            if entry.susp_obj == susp_obj_id && entry.susp_idx == sidx {
+                return entry.token
+            }
+            i += 1
+        }
+        return 0
+    }
+
+    fn validate_suspended_handle(self, susp_obj: i64) -> Result[i64, ScriptError] {
+        if susp_obj < 0 {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid suspended frame handle"))
+        }
+        let susp_obj_id = susp_obj as u32
+        if !self.realm.is_object_alive(susp_obj_id) {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "dead suspended frame handle"))
+        }
+        let ek = self.realm.objects.as_slice()[susp_obj_id as i64].exotic_kind
+        if ek != EXOTIC_SUSPENDED {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "object is not a suspended frame"))
+        }
+        let sidx = self.realm.objects.as_slice()[susp_obj_id as i64].exotic_idx as i64
+        if sidx < 0 || sidx >= self.realm.suspended.len() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid suspended cell index"))
+        }
+        let status = self.realm.suspended.as_slice()[sidx].status
+        if status == SUSP_RUNNING {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Generator is already running"))
+        }
+        if status == SUSP_DONE {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Generator is already completed"))
+        }
+        return Ok(sidx)
+    }
+
+    fn check_derived_return(self, is_derived: bool, this_init: bool, val: ScriptValue) -> Result[void, ScriptError] {
+        if !is_derived {
+            return Ok(void)
+        }
+        if val.is_object() {
+            return Ok(void)
+        }
+        if !val.is_undefined() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Derived constructors may only return object or undefined"))
+        }
+        if !this_init {
+            return Err(ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor"))
+        }
+        return Ok(void)
     }
 
     pub fn set_interrupt(mut self, handle: Option[InterruptHandle]) -> void {
@@ -699,6 +820,10 @@ impl RegisterVm {
     // ========================================================================
 
     pub fn push_call_request(mut self, call: CallRequest) -> PushResult {
+        return self.push_call_request_inner(call, true)
+    }
+
+    fn push_call_request_inner(mut self, call: CallRequest, charge_native: bool) -> PushResult {
         if !call.callee.is_object() {
             return PushResult.Failed(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "value is not a function"))
         }
@@ -710,24 +835,26 @@ impl RegisterVm {
         let exotic_idx = self.realm.objects.as_slice()[oid as i64].exotic_idx as i64
         if call.kind == CALL_KIND_CONSTRUCT {
             let mut args = Vec[ScriptValue].with_capacity(call.arg_count)
+            self.record_temp_arg_vec_alloc()
             let mut ai = 0
             while ai < call.arg_count {
                 args.push(self.realm.exec_state.reg_stack.iter_get(call.arg_base + ai))
                 ai += 1
             }
-            return match self.construct_value(call.callee, args, call.callee) {
+            return match self.construct_value_guarded(call.callee, args, call.callee, charge_native) {
                 Ok(v) => PushResult.NativeCompleted(v),
                 Err(e) => PushResult.Failed(e),
             }
         }
         if call.kind == CALL_KIND_SUPER {
             let mut args = Vec[ScriptValue].with_capacity(call.arg_count)
+            self.record_temp_arg_vec_alloc()
             let mut ai = 0
             while ai < call.arg_count {
                 args.push(self.realm.exec_state.reg_stack.iter_get(call.arg_base + ai))
                 ai += 1
             }
-            return match self.exec_super_call(call.callee, call.receiver, args) {
+            return match self.exec_super_call_guarded(call.callee, call.receiver, args, charge_native) {
                 Ok(v) => PushResult.NativeCompleted(v),
                 Err(e) => PushResult.Failed(e),
             }
@@ -748,10 +875,11 @@ impl RegisterVm {
                 }
             }
             let mut args = Vec[ScriptValue].new()
+            self.record_temp_arg_vec_alloc()
             if arr_v.is_object() {
                 args.extend(self.realm.objects.as_slice()[arr_v.obj_id() as i64].elements)
             }
-            return match self.call_value(call.callee, call.receiver, args) {
+            return match self.call_value_guarded(call.callee, call.receiver, args, charge_native) {
                 Ok(v) => PushResult.NativeCompleted(v),
                 Err(e) => PushResult.Failed(e),
             }
@@ -780,32 +908,26 @@ impl RegisterVm {
             return self.start_async_call_push(call.callee, exotic_idx, call.receiver, ARG_SRC_REGS, call.arg_base, call.arg_count, 0, call.destination)
         }
         let mut args = Vec[ScriptValue].with_capacity(call.arg_count)
+        self.record_temp_arg_vec_alloc()
         let mut ai = 0
         while ai < call.arg_count {
             args.push(self.realm.exec_state.reg_stack.iter_get(call.arg_base + ai))
             ai += 1
         }
-        return match self.call_value(call.callee, call.receiver, args) {
+        if exotic_kind == EXOTIC_NATIVE_FN {
+            let nf = self.realm.native_fns.iter_get(exotic_idx)
+            return match self.invoke_native_fn_guarded(call.callee, nf, call.receiver, args, charge_native) {
+                Ok(v) => PushResult.NativeCompleted(v),
+                Err(e) => PushResult.Failed(e),
+            }
+        }
+        return match self.call_value_guarded(call.callee, call.receiver, args, charge_native) {
             Ok(v) => PushResult.NativeCompleted(v),
             Err(e) => PushResult.Failed(e),
         }
     }
 
     pub fn call_value_request(mut self, call: CallRequest) -> CallResult {
-        if call.kind == CALL_KIND_CONSTRUCT || call.kind == CALL_KIND_SUPER {
-            return match self.push_call_request(call) {
-                PushResult.NativeCompleted(v) => CallResult.Returned(v),
-                PushResult.Suspended(v) => CallResult.Returned(v),
-                PushResult.Failed(err) => {
-                    if err.kind == ScriptErrKind.RangeError {
-                        CallResult.DepthExceeded(err)
-                    } else {
-                        CallResult.Thrown(err)
-                    }
-                },
-                PushResult.Pushed => CallResult.Thrown(ScriptError.runtime(ScriptErrKind.HostError, "InternalError", "Unexpected pushed frame for construct/super")),
-            }
-        }
         let prev_nd = self.realm.exec_state.native_depth
         if prev_nd >= NATIVE_REENTRY_LIMIT {
             return CallResult.DepthExceeded(max_native_reentry_err())
@@ -823,7 +945,7 @@ impl RegisterVm {
         let mut req = call
         // For native bridge calls, completion returns to the caller rather than writing a frame slot.
         req.destination = -1
-        match self.push_call_request(req) {
+        match self.push_call_request_inner(req, false) {
             PushResult.NativeCompleted(v) => { return CallResult.Returned(v) },
             PushResult.Suspended(v) => { return CallResult.Returned(v) },
             PushResult.Failed(err) => {
@@ -857,13 +979,10 @@ impl RegisterVm {
     }
 
     pub fn resume_suspended_request(mut self, request: ResumeRequest) -> PushResult {
-        if request.susp_obj < 0 {
-            return PushResult.Failed(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid suspended frame handle"))
+        if let Err(err) = self.validate_suspended_handle(request.susp_obj) {
+            return PushResult.Failed(err)
         }
         let susp_obj_id = request.susp_obj as u32
-        if !self.realm.is_object_alive(susp_obj_id) {
-            return PushResult.Failed(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "dead suspended frame handle"))
-        }
         let mode: u8 = if request.kind == RESUME_RETURN {
             1
         } else if request.kind == RESUME_THROW || request.kind == RESUME_AWAIT_REJECT {
@@ -886,26 +1005,47 @@ impl RegisterVm {
             return ExecStep.Failed(ScriptError.runtime(ScriptErrKind.HostError, "InternalError", "No active frame to complete"))
         }
         let top_idx = flen - 1
+        let ef = self.realm.exec_state.frames.iter_get(top_idx)
         if result.kind == COMP_NORMAL {
             return ExecStep.Continue
         }
         if result.kind == COMP_YIELD || result.kind == COMP_AWAIT {
             let status = if result.kind == COMP_YIELD { SUSP_YIELD } else { SUSP_AWAIT }
-            let susp_obj = self.realm.exec_state.frames.as_slice()[top_idx].susp_obj
-            if susp_obj < 0 {
+            if ef.susp_obj < 0 {
                 return ExecStep.Failed(ScriptError.runtime(ScriptErrKind.HostError, "InternalError", "Cannot suspend non-resumable frame"))
             }
             let _ = self.suspend_top_frame(status, result.value, None)
             return ExecStep.Suspended(result.value)
         }
+        let has_d = self.realm.exec_state.disposals.len() > ef.dispose_base
+        let has_h = self.realm.exec_state.handlers.len() > ef.handler_base
         if result.kind == COMP_RETURN {
-            let _ = self.pop_and_cleanup_top_frame(true)
-            return ExecStep.Popped(result)
+            if !has_d && !has_h {
+                let is_derived = self.frame_meta.as_slice()[top_idx].is_derived_ctor
+                let this_init = self.frame_meta.as_slice()[top_idx].ctor_this_initialized
+                if let Err(err) = self.check_derived_return(is_derived, this_init, result.value) {
+                    let _ = self.pop_and_cleanup_top_frame(true)
+                    return ExecStep.Failed(err)
+                }
+                let _ = self.pop_and_cleanup_top_frame(true)
+                return ExecStep.Popped(result)
+            }
+            let dw = self.dispose_before_completion(top_idx, FrameCompletion.Return(result.value))
+            self.set_frame_disposal(top_idx, dw)
+            return ExecStep.Continue
         }
         if result.kind == COMP_THROW {
             let err = self.error_from_js_val(result.value)
-            let _ = self.pop_and_cleanup_top_frame(true)
-            return if is_uncatchable(err) { ExecStep.Failed(err) } else { ExecStep.Popped(result) }
+            if is_uncatchable(err) {
+                let _ = self.pop_and_cleanup_top_frame(true)
+                return ExecStep.Failed(err)
+            }
+            if !has_d && !has_h {
+                let _ = self.pop_and_cleanup_top_frame(true)
+                return ExecStep.Popped(result)
+            }
+            self.set_frame_pending_err(top_idx, err)
+            return ExecStep.Continue
         }
         // COMP_BREAK / COMP_CONTINUE -> schedule unwind inside current frame.
         let fc = completion_to_frame_completion(result, HandlerErrMeta { has_err: false, err: empty_script_error() })
@@ -914,20 +1054,62 @@ impl RegisterVm {
         return ExecStep.Continue
     }
 
+    // Unified single-charge native invocation helper for host callbacks and builtins.
+    fn invoke_native_fn_guarded(mut self, callee: ScriptValue, nf: NativeFnCell, recv: ScriptValue, args: Vec[ScriptValue], charge_native: bool) -> Result[ScriptValue, ScriptError] {
+        let prev_nd = self.realm.exec_state.native_depth
+        if charge_native {
+            if prev_nd >= NATIVE_REENTRY_LIMIT {
+                return Err(max_native_reentry_err())
+            }
+            self.realm.exec_state.native_depth = prev_nd + 1
+        }
+        let eff_this = if nf.has_bound_recv { nf.bound_recv } else { recv }
+        let saved_nr = self.pin_reg_stack()
+        self.push_native_root(callee)
+        self.push_native_root(eff_this)
+        let mut ai = 0
+        while ai < args.len() {
+            self.push_native_root(args.iter_get(ai))
+            ai += 1
+        }
+        defer {
+            if charge_native {
+                self.realm.exec_state.native_depth = prev_nd
+            }
+            self.unpin_reg_stack(saved_nr)
+        }
+        if nf.host_idx >= 0 {
+            let ctx = HostCallCtx { this_val: eff_this }
+            let cb = self.realm.host_fns.as_slice()[nf.host_idx].callback
+            return cb(ctx, mut self.realm, args)
+        }
+        let lang = self.lang
+        return lang.call_builtin(mut self, nf.builtin_id, eff_this, args, nf)
+    }
+
     @no_suspend
     pub fn call_value(mut self, callee: ScriptValue, this_val: ScriptValue, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+        return self.call_value_guarded(callee, this_val, args, true)
+    }
+
+    @no_suspend
+    fn call_value_guarded(mut self, callee: ScriptValue, this_val: ScriptValue, args: Vec[ScriptValue], charge_native: bool) -> Result[ScriptValue, ScriptError] {
         let prev_nd = self.realm.exec_state.native_depth
-        if prev_nd >= NATIVE_REENTRY_LIMIT {
-            return Err(max_native_reentry_err())
+        if charge_native {
+            if prev_nd >= NATIVE_REENTRY_LIMIT {
+                return Err(max_native_reentry_err())
+            }
+            self.realm.exec_state.native_depth = prev_nd + 1
         }
         let base = self.realm.pinned_roots.len()
         self.realm.pinned_roots.push(callee)
         self.realm.pinned_roots.push(this_val)
         self.realm.pinned_roots.extend(args)
         let saved_nr = self.pin_reg_stack()
-        self.realm.exec_state.native_depth = prev_nd + 1
         defer {
-            self.realm.exec_state.native_depth = prev_nd
+            if charge_native {
+                self.realm.exec_state.native_depth = prev_nd
+            }
             self.unpin_reg_stack(saved_nr)
             while self.realm.pinned_roots.len() > base { let _ = self.realm.pinned_roots.pop() }
         }
@@ -958,20 +1140,13 @@ impl RegisterVm {
                 targs.push(px.target)
                 targs.push(this_val)
                 targs.push(ScriptValue.from_object(arr_id))
-                return self.call_value(trap, px.handler, targs)
+                return self.call_value_guarded(trap, px.handler, targs, true)
             }
-            return self.call_value(px.target, this_val, args)
+            return self.call_value_guarded(px.target, this_val, args, true)
         }
         if exotic_kind == EXOTIC_NATIVE_FN {
             let nf = self.realm.native_fns.iter_get(exotic_idx)
-            let eff_this = if nf.has_bound_recv { nf.bound_recv } else { this_val }
-            if nf.host_idx >= 0 {
-                let ctx = HostCallCtx { this_val: eff_this }
-                let cb = self.realm.host_fns.as_slice()[nf.host_idx].callback
-                return cb(ctx, mut self.realm, args)
-            }
-            let lang = self.lang
-            return lang.call_builtin(mut self, nf.builtin_id, eff_this, args, nf)
+            return self.invoke_native_fn_guarded(callee, nf, this_val, args, false)
         }
         if exotic_kind != EXOTIC_CLOSURE {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "object is not callable"))
@@ -1016,18 +1191,26 @@ impl RegisterVm {
     }
 
     pub fn construct_value(mut self, ctor: ScriptValue, args: Vec[ScriptValue], new_target: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        return self.construct_value_guarded(ctor, args, new_target, true)
+    }
+
+    fn construct_value_guarded(mut self, ctor: ScriptValue, args: Vec[ScriptValue], new_target: ScriptValue, charge_native: bool) -> Result[ScriptValue, ScriptError] {
         let prev_nd = self.realm.exec_state.native_depth
-        if prev_nd >= NATIVE_REENTRY_LIMIT {
-            return Err(max_native_reentry_err())
+        if charge_native {
+            if prev_nd >= NATIVE_REENTRY_LIMIT {
+                return Err(max_native_reentry_err())
+            }
+            self.realm.exec_state.native_depth = prev_nd + 1
         }
         let base = self.realm.pinned_roots.len()
         self.realm.pinned_roots.push(ctor)
         self.realm.pinned_roots.push(new_target)
         self.realm.pinned_roots.extend(args)
         let saved_nr = self.pin_reg_stack()
-        self.realm.exec_state.native_depth = prev_nd + 1
         defer {
-            self.realm.exec_state.native_depth = prev_nd
+            if charge_native {
+                self.realm.exec_state.native_depth = prev_nd
+            }
             self.unpin_reg_stack(saved_nr)
             while self.realm.pinned_roots.len() > base { let _ = self.realm.pinned_roots.pop() }
         }
@@ -1054,13 +1237,13 @@ impl RegisterVm {
                 targs.push(px.target)
                 targs.push(ScriptValue.from_object(arr_id))
                 targs.push(new_target)
-                let out = self.call_value(trap, px.handler, targs)?
+                let out = self.call_value_guarded(trap, px.handler, targs, true)?
                 if !out.is_object() {
                     return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "'construct' on proxy: trap returned non-object"))
                 }
                 return Ok(out)
             }
-            return self.construct_value(px.target, args, new_target)
+            return self.construct_value_guarded(px.target, args, new_target, true)
         }
         if exotic_kind == EXOTIC_NATIVE_FN {
             let nf = self.realm.native_fns.iter_get(exotic_idx)
@@ -1254,6 +1437,7 @@ impl RegisterVm {
             i += 1
         }
         if uses_args && args.len() > 0 {
+            self.record_arguments_array_alloc()
             let arr_id = self.realm.alloc_array(args.len())?
             self.realm.objects.as_mut_slice()[arr_id as i64].elements.extend(args)
             let _ = regs.set(reg_count, ScriptValue.from_object(arr_id))
@@ -1273,6 +1457,7 @@ impl RegisterVm {
             async_promise_obj: if is_async { -2 } else { -1 },
         })
         let susp_obj = self.realm.alloc_object_with_proto(-1, EXOTIC_SUSPENDED, sidx)?
+        let _ = self.register_susp_token(susp_obj, sidx)
         let it_idx = self.realm.iterators.len() as u32
         self.realm.iterators.push(IteratorCell {
             kind: ITER_GENERATOR,
@@ -1314,6 +1499,7 @@ impl RegisterVm {
             i += 1
         }
         if uses_args && args.len() > 0 {
+            self.record_arguments_array_alloc()
             let arr_id = self.realm.alloc_array(args.len())?
             self.realm.objects.as_mut_slice()[arr_id as i64].elements.extend(args)
             let _ = regs.set(reg_count, ScriptValue.from_object(arr_id))
@@ -1333,6 +1519,7 @@ impl RegisterVm {
             async_promise_obj: promise_id as i64,
         })
         let susp_obj = self.realm.alloc_object_with_proto(-1, EXOTIC_SUSPENDED, sidx)?
+        let _ = self.register_susp_token(susp_obj, sidx)
         self.resume_async_frame(susp_obj, ScriptValue.undefined(), false)?
         return Ok(ScriptValue.from_object(promise_id))
     }
@@ -1368,6 +1555,7 @@ impl RegisterVm {
             i += 1
         }
         if uses_args && args.len() > 0 {
+            self.record_arguments_array_alloc()
             let arr_id = self.realm.alloc_array(args.len()) catch err { return PushResult.Failed(err) }
             self.realm.objects.as_mut_slice()[arr_id as i64].elements.extend(args)
             let _ = regs.set(reg_count, ScriptValue.from_object(arr_id))
@@ -1388,6 +1576,7 @@ impl RegisterVm {
             async_promise_obj: promise_id as i64,
         })
         let susp_obj = self.realm.alloc_object_with_proto(-1, EXOTIC_SUSPENDED, sidx) catch err { return PushResult.Failed(err) }
+        let _ = self.register_susp_token(susp_obj, sidx)
         let cont = CallContinuation { kind: CONT_ASYNC_BODY, destination: dest, receiver: promise_val }
         match self.push_suspended_frame(susp_obj, ScriptValue.undefined(), 0, cont) {
             PushResult.Pushed => { return PushResult.Pushed },
@@ -1519,6 +1708,10 @@ impl RegisterVm {
     }
 
     fn push_suspended_frame(mut self, susp_obj_id: u32, sent: ScriptValue, mode: u8, cont: CallContinuation) -> PushResult {
+        let sidx = match self.validate_suspended_handle(susp_obj_id as i64) {
+            Ok(idx) => idx,
+            Err(err) => { return PushResult.Failed(err) },
+        }
         let max_depth = self.realm.counter(CNT_MAX_DEPTH)
         if self.realm.exec_state.frames.len() >= max_depth {
             return PushResult.Failed(max_call_depth_err())
@@ -1526,12 +1719,15 @@ impl RegisterVm {
         if let Err(fuel_err) = self.realm.consume_fuel(1) {
             return PushResult.Failed(fuel_err)
         }
-        let sidx = self.realm.objects.as_slice()[susp_obj_id as i64].exotic_idx as i64
         let prev_status = self.realm.suspended.as_slice()[sidx].status
-        if prev_status == SUSP_RUNNING {
-            return PushResult.Failed(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Generator is already running"))
-        }
         let was_suspended = prev_status == SUSP_YIELD || prev_status == SUSP_AWAIT
+        let susp_token: u64 = if was_suspended {
+            let existing = self.lookup_susp_token(susp_obj_id, sidx as u32)
+            if existing != 0 { existing } else { self.register_susp_token(susp_obj_id, sidx as u32) }
+        } else {
+            // Fresh SUSP_START: purge any stale detached upvalues for recycled IDs!
+            self.register_susp_token(susp_obj_id, sidx as u32)
+        }
         self.realm.suspended.as_mut_slice()[sidx].status = SUSP_RUNNING
 
         let mod_idx = self.realm.suspended.as_slice()[sidx].mod_idx
@@ -1565,27 +1761,29 @@ impl RegisterVm {
             i += 1
         }
 
-        // Re-open any captured upvalues that were detached when this frame last suspended,
-        // pulling any mutations made by escaping closures while suspended back into the window.
-        let mut ui = 0
-        while ui < self.suspended_open_upvals.len() {
-            let su = self.suspended_open_upvals.iter_get(ui)
-            if su.susp_obj == susp_obj_id {
-                let uid = su.upval_id
-                if (uid as i64) >= 0 && (uid as i64) < self.realm.upvalues.len() {
-                    let mut uv = self.realm.upvalues.iter_get(uid as i64)
-                    if !uv.is_open && su.rel_reg >= 0 && su.rel_reg < f_rcount {
-                        let abs_reg = base + su.rel_reg
-                        let _ = self.realm.exec_state.reg_stack.set(abs_reg, uv.closed)
-                        uv.is_open = true
-                        uv.abs_reg = abs_reg
-                        let _ = self.realm.upvalues.set(uid as i64, uv)
-                        self.realm.exec_state.open_upvals.push(uid)
+        // Re-open any captured upvalues that were detached when THIS exact
+        // suspended frame instance last yielded/awaited (keyed by obj + idx + epoch token).
+        if was_suspended {
+            let mut ui = 0
+            while ui < self.suspended_open_upvals.len() {
+                let su = self.suspended_open_upvals.iter_get(ui)
+                if su.susp_obj == susp_obj_id && su.susp_idx == (sidx as u32) && su.token == susp_token {
+                    let uid = su.upval_id
+                    if (uid as i64) >= 0 && (uid as i64) < self.realm.upvalues.len() {
+                        let mut uv = self.realm.upvalues.iter_get(uid as i64)
+                        if !uv.is_open && su.rel_reg >= 0 && su.rel_reg < f_rcount {
+                            let abs_reg = base + su.rel_reg
+                            let _ = self.realm.exec_state.reg_stack.set(abs_reg, uv.closed)
+                            uv.is_open = true
+                            uv.abs_reg = abs_reg
+                            let _ = self.realm.upvalues.set(uid as i64, uv)
+                            self.realm.exec_state.open_upvals.push(uid)
+                        }
                     }
+                    let _ = self.suspended_open_upvals.swap_remove(ui)
+                } else {
+                    ui += 1
                 }
-                let _ = self.suspended_open_upvals.swap_remove(ui)
-            } else {
-                ui += 1
             }
         }
 
@@ -1632,6 +1830,7 @@ impl RegisterVm {
         self.frame_meta.push(FrameMeta {
             closure_idx: -1,
             susp_idx: sidx,
+            susp_token: susp_token,
             f_rcount: f_rcount,
             ic_base: ic_base,
             is_isolated: is_isolated,
@@ -1694,6 +1893,7 @@ impl RegisterVm {
         self.frame_meta.push(FrameMeta {
             closure_idx: -1,
             susp_idx: -1,
+            susp_token: 0,
             f_rcount: f_rcount,
             ic_base: ic_base,
             is_isolated: is_isolated,
@@ -1769,6 +1969,7 @@ impl RegisterVm {
 
         // Lazily materialize full-args array ONLY when `func.uses_arguments` is true.
         if uses_args && total_args > 0 {
+            self.record_arguments_array_alloc()
             let saved_nr = self.pin_reg_stack()
             self.push_native_root(callee)
             self.push_native_root(eff_this)
@@ -1816,6 +2017,7 @@ impl RegisterVm {
         self.frame_meta.push(FrameMeta {
             closure_idx: cidx,
             susp_idx: -1,
+            susp_token: 0,
             f_rcount: f_rcount,
             ic_base: ic_base,
             is_isolated: is_isolated,
@@ -1877,6 +2079,7 @@ impl RegisterVm {
         let _ = self.realm.exec_state.reg_stack.set(new_base + f_rcount + FRAME_SLOT_CALLEE, callee)
 
         if uses_args && total_args > 0 {
+            self.record_arguments_array_alloc()
             let arr_id = match self.realm.alloc_array(total_args) {
                 Ok(id) => id,
                 Err(err) => {
@@ -1910,6 +2113,7 @@ impl RegisterVm {
         self.frame_meta.push(FrameMeta {
             closure_idx: cidx,
             susp_idx: -1,
+            susp_token: 0,
             f_rcount: f_rcount,
             ic_base: ic_base,
             is_isolated: is_isolated,
@@ -1923,8 +2127,9 @@ impl RegisterVm {
         return PushResult.Pushed
     }
 
-    fn copy_merged_args_from_window(self, cidx: i64, arg_src: u32, arg_base: i64, arg_count: i64, arg_arr_oid: u32) -> Vec[ScriptValue] {
+    fn copy_merged_args_from_window(mut self, cidx: i64, arg_src: u32, arg_base: i64, arg_count: i64, arg_arr_oid: u32) -> Vec[ScriptValue] {
         let bound_len = self.realm.closures.as_slice()[cidx].bound_args.len()
+        self.record_temp_arg_vec_alloc()
         let mut out = Vec[ScriptValue].with_capacity(bound_len + arg_count)
         let mut i = 0
         while i < bound_len {
@@ -1994,7 +2199,7 @@ impl RegisterVm {
             let sidx = self.realm.objects.as_slice()[frame.susp_obj].exotic_idx as i64
             self.realm.suspended.as_mut_slice()[sidx].status = SUSP_DONE
             self.realm.suspended.as_mut_slice()[sidx].dispose_work = None
-            self.clear_suspended_upvals(frame.susp_obj as u32)
+            self.clear_suspended_upvals(frame.susp_obj as u32, sidx as u32)
         }
         while self.realm.exec_state.disposals.len() > frame.dispose_base {
             let _ = self.realm.exec_state.disposals.pop()
@@ -2011,13 +2216,30 @@ impl RegisterVm {
         return frame
     }
 
-    fn clear_suspended_upvals(mut self, susp_obj_id: u32) -> void {
+    fn unwind_to_floor(mut self, floor: i64, err: ScriptError) -> RunExit {
+        while self.realm.exec_state.frames.len() > floor {
+            let _ = self.pop_and_cleanup_top_frame(true)
+        }
+        return RunExit.Failed(err)
+    }
+
+    fn clear_suspended_upvals(mut self, susp_obj_id: u32, susp_idx: u32) -> void {
         let mut i = 0
         while i < self.suspended_open_upvals.len() {
-            if self.suspended_open_upvals.iter_get(i).susp_obj == susp_obj_id {
+            let su = self.suspended_open_upvals.iter_get(i)
+            if su.susp_obj == susp_obj_id || su.susp_idx == susp_idx {
                 let _ = self.suspended_open_upvals.swap_remove(i)
             } else {
                 i += 1
+            }
+        }
+        let mut ti = 0
+        while ti < self.susp_tokens.len() {
+            let st = self.susp_tokens.iter_get(ti)
+            if st.susp_obj == susp_obj_id || st.susp_idx == susp_idx {
+                let _ = self.susp_tokens.swap_remove(ti)
+            } else {
+                ti += 1
             }
         }
     }
@@ -2059,9 +2281,9 @@ impl RegisterVm {
     }
 
     // Closes open upvalues belonging to a suspended frame window and records
-    // their `(susp_obj, rel_reg, upval_id)` mapping so they re-open cleanly
-    // on resume with any mutations made while suspended preserved.
-    fn close_and_detach_suspended_upvals(mut self, susp_obj_id: u32, base: i64, f_rcount: i64) -> void {
+    // their `(susp_obj, susp_idx, token, rel_reg, upval_id)` mapping so they
+    // re-open cleanly on resume without ever colliding with recycled IDs.
+    fn close_and_detach_suspended_upvals(mut self, susp_obj_id: u32, susp_idx: u32, token: u64, base: i64, f_rcount: i64) -> void {
         let mut i = 0
         while i < self.realm.exec_state.open_upvals.len() {
             let uid = self.realm.exec_state.open_upvals.iter_get(i)
@@ -2074,6 +2296,8 @@ impl RegisterVm {
                 if rel < f_rcount {
                     self.suspended_open_upvals.push(SuspendedUpval {
                         susp_obj: susp_obj_id,
+                        susp_idx: susp_idx,
+                        token: token,
                         rel_reg: rel,
                         upval_id: uid,
                     })
@@ -2269,7 +2493,7 @@ impl RegisterVm {
         self.realm.exec_state.handlers.push(HandlerFrame {
             catch_pc: -1,
             finally_pc: -1,
-            catch_reg: 0,
+            catch_reg: NO_REG_U16,
             iterator_reg: NO_REG_U16,
             iterator_is_async: false,
             dispose_base: handler.dispose_base,
@@ -2285,6 +2509,7 @@ impl RegisterVm {
         let top_idx = self.realm.exec_state.frames.len() - 1
         let frame = self.realm.exec_state.frames.iter_get(top_idx)
         let f_rcount = self.frame_meta.as_slice()[top_idx].f_rcount
+        let susp_token = self.frame_meta.as_slice()[top_idx].susp_token
         let sidx = self.realm.objects.as_slice()[frame.susp_obj].exotic_idx as i64
         let this_val = self.get_frame_this(top_idx)
 
@@ -2320,7 +2545,7 @@ impl RegisterVm {
         self.realm.suspended.as_mut_slice()[sidx].dispose_work = disposal
 
         // Detach and close open upvalues strictly BEFORE truncating `reg_stack` (Guardrail P0-2).
-        self.close_and_detach_suspended_upvals(frame.susp_obj as u32, frame.base_reg, f_rcount)
+        self.close_and_detach_suspended_upvals(frame.susp_obj as u32, sidx as u32, susp_token, frame.base_reg, f_rcount)
         while self.realm.exec_state.disposals.len() > frame.dispose_base {
             let _ = self.realm.exec_state.disposals.pop()
         }
@@ -2444,8 +2669,9 @@ impl RegisterVm {
     }
 
     // Delivers a completed return value from a popped frame to its caller (if above `floor`),
-    // or returns `Some(val)` when `frames.len() == floor`.
-    fn deliver_return(mut self, popped: ExecFrame, val: ScriptValue, floor: i64) -> Result[Option[ScriptValue], ScriptError] {
+    // enforcing derived-constructor return/initialization rules and returning
+    // `Some(RunExit)` when the enclosing dispatcher must exit at `floor`.
+    fn deliver_return(mut self, popped: ExecFrame, is_derived: bool, this_init: bool, val: ScriptValue, floor: i64) -> Result[Option[RunExit], ScriptError] {
         let ck = popped.continuation.kind
         if ck == CONT_ASYNC_BODY {
             let promise_val = popped.continuation.receiver
@@ -2456,7 +2682,7 @@ impl RegisterVm {
             defer { self.unpin_reg_stack(saved_nr) }
             self.resolve_promise(promise_id, val)?
             if self.realm.exec_state.frames.len() == floor {
-                return Ok(Some(promise_val))
+                return Ok(Some(RunExit.Completed(promise_val)))
             }
             if popped.continuation.destination >= 0 {
                 let cidx = self.realm.exec_state.frames.len() - 1
@@ -2466,12 +2692,15 @@ impl RegisterVm {
             return Ok(None)
         }
         let result = if ck == CONT_CONSTRUCT_BASE || ck == CONT_CONSTRUCT_DERIVED {
+            if let Err(ctor_err) = self.check_derived_return(is_derived, this_init, val) {
+                return self.deliver_throw(popped, ctor_err, floor)
+            }
             if val.is_object() { val } else { popped.continuation.receiver }
         } else {
             val
         }
         if self.realm.exec_state.frames.len() == floor {
-            return Ok(Some(result))
+            return Ok(Some(RunExit.Completed(result)))
         }
         let cidx = self.realm.exec_state.frames.len() - 1
         let cbase = self.realm.exec_state.frames.as_slice()[cidx].base_reg
@@ -2556,7 +2785,7 @@ impl RegisterVm {
                 match self.deliver_throw(popped, intr_err, floor) {
                     Ok(Some(exit)) => { return exit },
                     Ok(None) => { continue },
-                    Err(fatal) => { return RunExit.Failed(fatal) },
+                    Err(fatal) => { return self.unwind_to_floor(floor, fatal) },
                 }
             }
 
@@ -2572,7 +2801,7 @@ impl RegisterVm {
                                 match self.finish_suspend(popped, awaited, floor) {
                                     Ok(Some(exit)) => { return exit },
                                     Ok(None) => { continue },
-                                    Err(fatal) => { return RunExit.Failed(fatal) },
+                                    Err(fatal) => { return self.unwind_to_floor(floor, fatal) },
                                 }
                             }
                         },
@@ -2581,7 +2810,7 @@ impl RegisterVm {
                             match self.deliver_throw(popped, fatal, floor) {
                                 Ok(Some(exit)) => { return exit },
                                 Ok(None) => { continue },
-                                Err(err2) => { return RunExit.Failed(err2) },
+                                Err(err2) => { return self.unwind_to_floor(floor, err2) },
                             }
                         },
                     }
@@ -2601,7 +2830,7 @@ impl RegisterVm {
                             let tlen = self.realm.exec_state.handlers.len() - handler_base
                             if tlen > try_depth {
                                 let hf = self.realm.exec_state.handlers.pop() ?? HandlerFrame {
-                                    catch_pc: -1, finally_pc: -1, catch_reg: 0, iterator_reg: NO_REG_U16,
+                                    catch_pc: -1, finally_pc: -1, catch_reg: NO_REG_U16, iterator_reg: NO_REG_U16,
                                     iterator_is_async: false, dispose_base: 0, has_saved_completion: false,
                                     saved_completion: Completion.normal(),
                                 }
@@ -2614,12 +2843,15 @@ impl RegisterVm {
                                             match self.finish_suspend(popped, awaited, floor) {
                                                 Ok(Some(exit)) => { return exit },
                                                 Ok(None) => { continue },
-                                                Err(fatal) => { return RunExit.Failed(fatal) },
+                                                Err(fatal) => { return self.unwind_to_floor(floor, fatal) },
                                             }
                                         },
                                         Ok(None) => {},
                                         Err(err) => { self.set_frame_pending_err(top_idx, err); continue },
                                     }
+                                } else if handler.catch_reg != NO_REG_U16 {
+                                    let base = self.realm.exec_state.frames.as_slice()[top_idx].base_reg
+                                    self.close_upvals_from(base + (handler.catch_reg as i64) + 1)
                                 }
                                 if handler.finally_pc >= 0 {
                                     let fpc = self.enter_finally(handler, completion)
@@ -2636,11 +2868,13 @@ impl RegisterVm {
                                 }
                                 self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = jump.pc
                             } else if let FrameCompletion.Return(value) = completion {
+                                let is_derived = self.frame_meta.as_slice()[top_idx].is_derived_ctor
+                                let this_init = self.frame_meta.as_slice()[top_idx].ctor_this_initialized
                                 let popped = self.pop_and_cleanup_top_frame(true)
-                                match self.deliver_return(popped, value, floor) {
-                                    Ok(Some(done)) => { return RunExit.Completed(done) },
+                                match self.deliver_return(popped, is_derived, this_init, value, floor) {
+                                    Ok(Some(exit)) => { return exit },
                                     Ok(None) => { continue },
-                                    Err(fatal) => { return RunExit.Failed(fatal) },
+                                    Err(fatal) => { return self.unwind_to_floor(floor, fatal) },
                                 }
                             }
                         }
@@ -2655,12 +2889,17 @@ impl RegisterVm {
                                         match self.finish_suspend(popped, awaited, floor) {
                                             Ok(Some(exit)) => { return exit },
                                             Ok(None) => { continue },
-                                            Err(fatal) => { return RunExit.Failed(fatal) },
+                                            Err(fatal) => { return self.unwind_to_floor(floor, fatal) },
                                         }
                                     },
                                     Ok(None) => {},
                                     Err(close_err) => { self.set_frame_pending_err(top_idx, close_err); continue },
                                 }
+                            } else if handler.catch_reg != NO_REG_U16 {
+                                // Close lexical upvalues declared inside the exiting try block
+                                // (registers strictly above catch_reg) while preserving outer locals.
+                                let base = self.realm.exec_state.frames.as_slice()[top_idx].base_reg
+                                self.close_upvals_from(base + (handler.catch_reg as i64) + 1)
                             }
                             if handler.catch_pc >= 0 {
                                 let saved_nr = self.pin_reg_stack()
@@ -2674,7 +2913,7 @@ impl RegisterVm {
                                         match self.deliver_throw(popped, fatal, floor) {
                                             Ok(Some(exit)) => { return exit },
                                             Ok(None) => { continue },
-                                            Err(err2) => { return RunExit.Failed(err2) },
+                                            Err(err2) => { return self.unwind_to_floor(floor, err2) },
                                         }
                                     },
                                 }
@@ -2682,7 +2921,7 @@ impl RegisterVm {
                                     self.realm.exec_state.handlers.push(HandlerFrame {
                                         catch_pc: -1,
                                         finally_pc: handler.finally_pc,
-                                        catch_reg: 0,
+                                        catch_reg: handler.catch_reg,
                                         iterator_reg: NO_REG_U16,
                                         iterator_is_async: false,
                                         dispose_base: handler.dispose_base,
@@ -2715,9 +2954,7 @@ impl RegisterVm {
                     },
                     DisposeAfter.Propagate => {
                         let mut final_err = work.error ?? {
-                            let popped = self.pop_and_cleanup_top_frame(true)
-                            let _ = popped
-                            return RunExit.Failed(ScriptError.runtime(ScriptErrKind.HostError, "InternalError", "Missing exception during disposal"))
+                            return self.unwind_to_floor(floor, ScriptError.runtime(ScriptErrKind.HostError, "InternalError", "Missing exception during disposal"))
                         }
                         let cur_f = self.realm.exec_state.frames.iter_get(top_idx)
                         let cmi = cur_f.mod_idx as i64
@@ -2734,7 +2971,7 @@ impl RegisterVm {
                         match self.deliver_throw(popped, final_err, floor) {
                             Ok(Some(exit)) => { return exit },
                             Ok(None) => { continue },
-                            Err(fatal) => { return RunExit.Failed(fatal) },
+                            Err(fatal) => { return self.unwind_to_floor(floor, fatal) },
                         }
                     },
                 }
@@ -2748,13 +2985,13 @@ impl RegisterVm {
                     match self.deliver_throw(popped, err, floor) {
                         Ok(Some(exit)) => { return exit },
                         Ok(None) => { continue },
-                        Err(fatal) => { return RunExit.Failed(fatal) },
+                        Err(fatal) => { return self.unwind_to_floor(floor, fatal) },
                     }
                 }
                 let handler_base = self.realm.exec_state.frames.as_slice()[top_idx].handler_base
                 if self.realm.exec_state.handlers.len() > handler_base {
                     let hf = self.realm.exec_state.handlers.pop() ?? HandlerFrame {
-                        catch_pc: -1, finally_pc: -1, catch_reg: 0, iterator_reg: NO_REG_U16,
+                        catch_pc: -1, finally_pc: -1, catch_reg: NO_REG_U16, iterator_reg: NO_REG_U16,
                         iterator_is_async: false, dispose_base: 0, has_saved_completion: false,
                         saved_completion: Completion.normal(),
                     }
@@ -2784,11 +3021,13 @@ impl RegisterVm {
                 let has_d = self.realm.exec_state.disposals.len() > ef.dispose_base
                 let has_h = self.realm.exec_state.handlers.len() > ef.handler_base
                 if !has_d && !has_h {
+                    let is_derived = self.frame_meta.as_slice()[top_idx].is_derived_ctor
+                    let this_init = self.frame_meta.as_slice()[top_idx].ctor_this_initialized
                     let popped = self.pop_and_cleanup_top_frame(true)
-                    match self.deliver_return(popped, ScriptValue.undefined(), floor) {
-                        Ok(Some(done)) => { return RunExit.Completed(done) },
+                    match self.deliver_return(popped, is_derived, this_init, ScriptValue.undefined(), floor) {
+                        Ok(Some(exit)) => { return exit },
                         Ok(None) => { continue },
-                        Err(fatal) => { return RunExit.Failed(fatal) },
+                        Err(fatal) => { return self.unwind_to_floor(floor, fatal) },
                     }
                 }
                 let dw = self.dispose_before_completion(top_idx, FrameCompletion.Return(ScriptValue.undefined()))
@@ -3107,6 +3346,10 @@ impl RegisterVm {
             } else if op == OP_CLOSE_UPVALS {
                 self.close_upvals_from(ra)
             } else if op == OP_GET_THIS {
+                if self.frame_meta.as_slice()[top_idx].is_derived_ctor && !self.frame_meta.as_slice()[top_idx].ctor_this_initialized {
+                    self.set_frame_pending_err(top_idx, ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor"))
+                    continue
+                }
                 let cur_this = self.get_frame_this(top_idx)
                 let _ = self.realm.exec_state.reg_stack.set(ra, cur_this)
             } else if op == OP_SET_THIS {
@@ -3402,6 +3645,10 @@ impl RegisterVm {
                     Err(e) => { self.set_frame_pending_err(top_idx, e.clone()) },
                 }
             } else if op == OP_SUPER_CALL || op == OP_SUPER_CALL_SPREAD {
+                if self.frame_meta.as_slice()[top_idx].is_derived_ctor && self.frame_meta.as_slice()[top_idx].ctor_this_initialized {
+                    self.set_frame_pending_err(top_idx, ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "Super constructor may only be called once"))
+                    continue
+                }
                 let ctor_fn_v = self.realm.exec_state.reg_stack.iter_get(rb)
                 let cur_this = self.get_frame_this(top_idx)
                 let is_spread = op == OP_SUPER_CALL_SPREAD
@@ -3452,6 +3699,7 @@ impl RegisterVm {
                     }
                 }
                 let mut args = Vec[ScriptValue].new()
+                self.record_temp_arg_vec_alloc()
                 if !is_spread {
                     let argc = ins.c as i64
                     let mut ai = 0
@@ -3462,7 +3710,7 @@ impl RegisterVm {
                 } else if arg_arr_v.is_object() {
                     args.extend(self.realm.objects.as_slice()[arg_arr_v.obj_id() as i64].elements)
                 }
-                match self.exec_super_call(ctor_fn_v, cur_this, args) {
+                match self.exec_super_call_guarded(ctor_fn_v, cur_this, args, true) {
                     Ok(new_this) => {
                         self.set_frame_this(top_idx, new_this)
                         self.frame_meta.as_mut_slice()[top_idx].ctor_this_initialized = true
@@ -3561,38 +3809,26 @@ impl RegisterVm {
                     }
                 } else if ek == EXOTIC_NATIVE_FN {
                     let nf = self.realm.native_fns.iter_get(eidx)
-                    let eff_this = if nf.has_bound_recv { nf.bound_recv } else { recv }
-                    let saved_nr = self.pin_reg_stack()
-                    self.push_native_root(callee)
-                    self.push_native_root(eff_this)
-                    let mut args = Vec[ScriptValue].with_capacity(argc)
-                    let mut ai = 0
-                    while ai < argc {
-                        let av = self.realm.exec_state.reg_stack.iter_get(arg_base + ai)
-                        self.push_native_root(av)
-                        args.push(av)
-                        ai += 1
-                    }
-                    let call_res = if nf.host_idx >= 0 {
-                        let ctx = HostCallCtx { this_val: eff_this }
-                        let cb = self.realm.host_fns.as_slice()[nf.host_idx].callback
-                        cb(ctx, mut self.realm, args)
-                    } else {
-                        lang.call_builtin(mut self, nf.builtin_id, eff_this, args, nf)
-                    }
-                    self.unpin_reg_stack(saved_nr)
-                    match call_res {
-                        Ok(v) => { let _ = self.realm.exec_state.reg_stack.set(ra, v) },
-                        Err(e) => { self.set_frame_pending_err(top_idx, e.clone()) },
-                    }
-                } else {
+                    self.record_temp_arg_vec_alloc()
                     let mut args = Vec[ScriptValue].with_capacity(argc)
                     let mut ai = 0
                     while ai < argc {
                         args.push(self.realm.exec_state.reg_stack.iter_get(arg_base + ai))
                         ai += 1
                     }
-                    match self.call_value(callee, recv, args) {
+                    match self.invoke_native_fn_guarded(callee, nf, recv, args, true) {
+                        Ok(v) => { let _ = self.realm.exec_state.reg_stack.set(ra, v) },
+                        Err(e) => { self.set_frame_pending_err(top_idx, e.clone()) },
+                    }
+                } else {
+                    self.record_temp_arg_vec_alloc()
+                    let mut args = Vec[ScriptValue].with_capacity(argc)
+                    let mut ai = 0
+                    while ai < argc {
+                        args.push(self.realm.exec_state.reg_stack.iter_get(arg_base + ai))
+                        ai += 1
+                    }
+                    match self.call_value_guarded(callee, recv, args, true) {
                         Ok(v) => { let _ = self.realm.exec_state.reg_stack.set(ra, v) },
                         Err(e) => { self.set_frame_pending_err(top_idx, e.clone()) },
                     }
@@ -3642,13 +3878,23 @@ impl RegisterVm {
                         }
                     }
                 }
+                self.record_temp_arg_vec_alloc()
                 let mut args = Vec[ScriptValue].new()
                 if has_arr {
                     args.extend(self.realm.objects.as_slice()[arr_oid as i64].elements)
                 }
-                match self.call_value(callee, recv, args) {
-                    Ok(v) => { let _ = self.realm.exec_state.reg_stack.set(ra, v) },
-                    Err(e) => { self.set_frame_pending_err(top_idx, e.clone()) },
+                if callee.is_object() && self.realm.is_object_alive(callee.obj_id()) && self.realm.objects.as_slice()[callee.obj_id() as i64].exotic_kind == EXOTIC_NATIVE_FN {
+                    let eidx = self.realm.objects.as_slice()[callee.obj_id() as i64].exotic_idx as i64
+                    let nf = self.realm.native_fns.iter_get(eidx)
+                    match self.invoke_native_fn_guarded(callee, nf, recv, args, true) {
+                        Ok(v) => { let _ = self.realm.exec_state.reg_stack.set(ra, v) },
+                        Err(e) => { self.set_frame_pending_err(top_idx, e.clone()) },
+                    }
+                } else {
+                    match self.call_value_guarded(callee, recv, args, true) {
+                        Ok(v) => { let _ = self.realm.exec_state.reg_stack.set(ra, v) },
+                        Err(e) => { self.set_frame_pending_err(top_idx, e.clone()) },
+                    }
                 }
             } else if op == OP_CONSTRUCT || op == OP_CONSTRUCT_SPREAD {
                 let ctor = self.realm.exec_state.reg_stack.iter_get(rb)
@@ -3705,6 +3951,7 @@ impl RegisterVm {
                         continue
                     }
                 }
+                self.record_temp_arg_vec_alloc()
                 let mut args = Vec[ScriptValue].with_capacity(argc)
                 if !is_spread {
                     let mut ai = 0
@@ -3715,7 +3962,7 @@ impl RegisterVm {
                 } else if has_arr {
                     args.extend(self.realm.objects.as_slice()[arr_oid as i64].elements)
                 }
-                match self.construct_value(ctor, args, ctor) {
+                match self.construct_value_guarded(ctor, args, ctor, true) {
                     Ok(v) => { let _ = self.realm.exec_state.reg_stack.set(ra, v) },
                     Err(e) => { self.set_frame_pending_err(top_idx, e.clone()) },
                 }
@@ -3855,7 +4102,7 @@ impl RegisterVm {
                     match self.finish_suspend(popped, yielded, floor) {
                         Ok(Some(exit)) => { return exit },
                         Ok(None) => { continue },
-                        Err(fatal) => { return RunExit.Failed(fatal) },
+                        Err(fatal) => { return self.unwind_to_floor(floor, fatal) },
                     }
                 }
             } else if op == OP_NEW_REGEXP {
@@ -3884,11 +4131,13 @@ impl RegisterVm {
                 let has_d = self.realm.exec_state.disposals.len() > ef.dispose_base
                 let has_h = self.realm.exec_state.handlers.len() > ef.handler_base
                 if !has_d && !has_h {
+                    let is_derived = self.frame_meta.as_slice()[top_idx].is_derived_ctor
+                    let this_init = self.frame_meta.as_slice()[top_idx].ctor_this_initialized
                     let popped = self.pop_and_cleanup_top_frame(true)
-                    match self.deliver_return(popped, rval, floor) {
-                        Ok(Some(done)) => { return RunExit.Completed(done) },
+                    match self.deliver_return(popped, is_derived, this_init, rval, floor) {
+                        Ok(Some(exit)) => { return exit },
                         Ok(None) => { continue },
-                        Err(fatal) => { return RunExit.Failed(fatal) },
+                        Err(fatal) => { return self.unwind_to_floor(floor, fatal) },
                     }
                 }
                 let dw = self.dispose_before_completion(top_idx, FrameCompletion.Return(rval))
@@ -4012,6 +4261,10 @@ impl RegisterVm {
     }
 
     fn exec_super_call(mut self, ctor_fn_v: ScriptValue, cur_this: ScriptValue, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+        return self.exec_super_call_guarded(ctor_fn_v, cur_this, args, true)
+    }
+
+    fn exec_super_call_guarded(mut self, ctor_fn_v: ScriptValue, cur_this: ScriptValue, args: Vec[ScriptValue], charge_native: bool) -> Result[ScriptValue, ScriptError] {
         if !ctor_fn_v.is_object() {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid super call context"))
         }
@@ -4030,17 +4283,21 @@ impl RegisterVm {
         let sup_v = ScriptValue.from_object(sup_id as u32)
         if self.realm.objects.as_slice()[sup_id].exotic_kind == EXOTIC_CLOSURE {
             let prev_nd = self.realm.exec_state.native_depth
-            if prev_nd >= NATIVE_REENTRY_LIMIT {
-                return Err(max_native_reentry_err())
+            if charge_native {
+                if prev_nd >= NATIVE_REENTRY_LIMIT {
+                    return Err(max_native_reentry_err())
+                }
+                self.realm.exec_state.native_depth = prev_nd + 1
             }
             let sidx = self.realm.objects.as_slice()[sup_id].exotic_idx as i64
             let saved_floor = self.realm.exec_state.frames.len()
             let saved_nr = self.pin_reg_stack()
             self.push_native_root(sup_v)
             self.push_native_root(cur_this)
-            self.realm.exec_state.native_depth = prev_nd + 1
             defer {
-                self.realm.exec_state.native_depth = prev_nd
+                if charge_native {
+                    self.realm.exec_state.native_depth = prev_nd
+                }
                 self.unpin_reg_stack(saved_nr)
             }
             let cont = CallContinuation { kind: CONT_CONSTRUCT_DERIVED, destination: -1, receiver: cur_this }
@@ -4056,7 +4313,7 @@ impl RegisterVm {
                 RunExit.Failed(err) => Err(err.clone()),
             }
         }
-        let constructed = self.construct_value(sup_v, args, ctor_fn_v)?
+        let constructed = self.construct_value_guarded(sup_v, args, ctor_fn_v, charge_native)?
         if constructed.is_object() && cur_this.is_object() {
             let derived_proto = self.realm.shapes.get_proto(self.realm.objects.as_slice()[cur_this.obj_id() as i64].shape_id)
             let boid = constructed.obj_id() as i64
