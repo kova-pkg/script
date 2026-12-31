@@ -5,6 +5,7 @@
 
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
+import std.os.{args}
 import std.task.{monotonic_now_ns}
 import x.script.{SandboxLimits}
 import x.script.ts.{TsRuntime}
@@ -83,11 +84,28 @@ fn main() -> void {
     assert_msg(expected_m0 == "16010400", "unexpected m0-safe checksum: " + expected_m0)
 
     let m0_median_us = measure_median(mut rt, "globalThis.runM0Safe();", expected_m0, "m0_compat")
-    let deep_median_us = measure_median(mut rt, "globalThis.runDeep128();", "2560", "m1_deep128")
-    print(
-        "{\"bench\":\"m1_a_call_heavy\",\"iterations\":5" +
-        ",\"m0_compat_max_depth\":12,\"m0_compat_checksum\":\"" + expected_m0 +
-        "\",\"m0_compat_median_us\":" + fmt_i64(m0_median_us) +
-        ",\"deep128_checksum\":\"2560\",\"deep128_median_us\":" + fmt_i64(deep_median_us) + "}"
-    )
+    let argv = args()
+    let mut run_deep = false
+    let mut ai = 1
+    while ai < argv.len() {
+        if ("" + argv.as_slice()[ai]) == "--deep" {
+            run_deep = true
+        }
+        ai += 1
+    }
+    if run_deep {
+        let deep_median_us = measure_median(mut rt, "globalThis.runDeep128();", "2560", "m1_deep128")
+        print(
+            "{\"bench\":\"m1_a_call_heavy\",\"iterations\":5" +
+            ",\"m0_compat_max_depth\":12,\"m0_compat_checksum\":\"" + expected_m0 +
+            "\",\"m0_compat_median_us\":" + fmt_i64(m0_median_us) +
+            ",\"deep128_checksum\":\"2560\",\"deep128_median_us\":" + fmt_i64(deep_median_us) + "}"
+        )
+    } else {
+        print(
+            "{\"bench\":\"m1_a_call_heavy\",\"iterations\":5" +
+            ",\"m0_compat_max_depth\":12,\"m0_compat_checksum\":\"" + expected_m0 +
+            "\",\"m0_compat_median_us\":" + fmt_i64(m0_median_us) + "}"
+        )
+    }
 }

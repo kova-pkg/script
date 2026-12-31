@@ -64,6 +64,7 @@ struct FrameMeta {
     pending_err: ScriptError,
     is_derived_ctor: bool,
     ctor_this_initialized: bool,
+    derived_this_uv: i64,
 }
 
 // Preserves rich `ScriptError` diagnostics across nested `finally` blocks,
@@ -101,6 +102,14 @@ struct SuspTokenEntry {
     susp_obj: u32,
     susp_idx: u32,
     token: u64,
+}
+
+// Links an arrow closure created inside a derived constructor (or nested inside
+// such an arrow) to the shared lexical-`this` initialization-aware UpvalueCell.
+@derive(BitwiseCopy)
+struct ArrowThisCell {
+    closure_idx: u32,
+    upval_id: u32,
 }
 
 fn empty_script_error() -> ScriptError {
@@ -212,6 +221,7 @@ pub struct RegisterVm {
     suspended_open_upvals: Vec[SuspendedUpval],
     susp_next_token: Vec[i64],
     susp_tokens: Vec[SuspTokenEntry],
+    arrow_this_cells: Vec[ArrowThisCell],
     stat_temp_arg_vec_allocs: Vec[i64],
     stat_arguments_array_allocs: Vec[i64],
 }
@@ -238,6 +248,7 @@ impl RegisterVm {
             suspended_open_upvals: Vec[SuspendedUpval].with_capacity(0),
             susp_next_token: snt,
             susp_tokens: Vec[SuspTokenEntry].with_capacity(0),
+            arrow_this_cells: Vec[ArrowThisCell].with_capacity(0),
             stat_temp_arg_vec_allocs: stat_vec,
             stat_arguments_array_allocs: stat_args,
         }
@@ -297,8 +308,50 @@ impl RegisterVm {
         return 0
     }
 
+    fn lookup_arrow_this_uv(self, cidx: i64) -> i64 {
+        let mut i = 0
+        while i < self.arrow_this_cells.len() {
+            let entry = self.arrow_this_cells.iter_get(i)
+            if (entry.closure_idx as i64) == cidx {
+                return entry.upval_id as i64
+            }
+            i += 1
+        }
+        return -1
+    }
+
+    fn ensure_derived_this_uv(mut self, frame_idx: i64) -> u32 {
+        let existing = self.frame_meta.as_slice()[frame_idx].derived_this_uv
+        if existing >= 0 {
+            return existing as u32
+        }
+        let init_val = if self.frame_meta.as_slice()[frame_idx].ctor_this_initialized {
+            self.get_frame_this(frame_idx)
+        } else {
+            ScriptValue.uninitialized()
+        }
+        let uid = self.realm.upvalues.len() as u32
+        self.realm.upvalues.push(UpvalueCell {
+            is_open: false,
+            abs_reg: -1,
+            closed: init_val,
+        })
+        self.frame_meta.as_mut_slice()[frame_idx].derived_this_uv = uid as i64
+        return uid
+    }
+
+    // Single centralized terminal transition for suspended frames (P1 #2, #3).
+    fn mark_suspended_done(mut self, susp_obj_id: u32, susp_idx: u32) -> void {
+        if (susp_idx as i64) >= 0 && (susp_idx as i64) < self.realm.suspended.len() {
+            self.realm.suspended.as_mut_slice()[susp_idx as i64].status = SUSP_DONE
+            self.realm.suspended.as_mut_slice()[susp_idx as i64].dispose_work = None
+        }
+        self.clear_suspended_upvals(susp_obj_id, susp_idx)
+    }
+
     fn validate_suspended_handle(self, susp_obj: i64) -> Result[i64, ScriptError] {
-        if susp_obj < 0 {
+        // Check full i64 bounds BEFORE casting to u32 so `2^32 + valid_id` cannot alias! (P1 #4)
+        if susp_obj < 0 || susp_obj >= self.realm.objects.len() {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid suspended frame handle"))
         }
         let susp_obj_id = susp_obj as u32
@@ -999,10 +1052,23 @@ impl RegisterVm {
         return self.push_suspended_frame(susp_obj_id, request.value, mode, cont)
     }
 
+    // Keeps `exec_state.handlers` and `handler_errors` strictly aligned for callers
+    // installing a handler on the current top frame.
+    pub fn install_handler(mut self, handler: HandlerFrame) -> void {
+        self.realm.exec_state.handlers.push(handler)
+        self.handler_errors.push(HandlerErrMeta { has_err: false, err: empty_script_error() })
+    }
+
     pub fn complete_frame_step(mut self, result: Completion) -> ExecStep {
         let flen = self.realm.exec_state.frames.len()
         if flen == 0 {
             return ExecStep.Failed(ScriptError.runtime(ScriptErrKind.HostError, "InternalError", "No active frame to complete"))
+        }
+        if self.frame_meta.len() != flen {
+            return ExecStep.Failed(ScriptError.runtime(ScriptErrKind.HostError, "InternalError", "Execution frame/meta state mismatch"))
+        }
+        if self.handler_errors.len() != self.realm.exec_state.handlers.len() {
+            return ExecStep.Failed(ScriptError.runtime(ScriptErrKind.HostError, "InternalError", "Execution handler/error metadata mismatch"))
         }
         let top_idx = flen - 1
         let ef = self.realm.exec_state.frames.iter_get(top_idx)
@@ -1518,7 +1584,14 @@ impl RegisterVm {
             dispose_work: None,
             async_promise_obj: promise_id as i64,
         })
-        let susp_obj = self.realm.alloc_object_with_proto(-1, EXOTIC_SUSPENDED, sidx)?
+        let susp_obj = match self.realm.alloc_object_with_proto(-1, EXOTIC_SUSPENDED, sidx) {
+            Ok(id) => id,
+            Err(err) => {
+                self.realm.suspended.as_mut_slice()[sidx as i64].status = SUSP_DONE
+                self.realm.suspended.as_mut_slice()[sidx as i64].dispose_work = None
+                return Err(err)
+            },
+        }
         let _ = self.register_susp_token(susp_obj, sidx)
         self.resume_async_frame(susp_obj, ScriptValue.undefined(), false)?
         return Ok(ScriptValue.from_object(promise_id))
@@ -1575,7 +1648,11 @@ impl RegisterVm {
             dispose_work: None,
             async_promise_obj: promise_id as i64,
         })
-        let susp_obj = self.realm.alloc_object_with_proto(-1, EXOTIC_SUSPENDED, sidx) catch err { return PushResult.Failed(err) }
+        let susp_obj = self.realm.alloc_object_with_proto(-1, EXOTIC_SUSPENDED, sidx) catch err {
+            self.realm.suspended.as_mut_slice()[sidx as i64].status = SUSP_DONE
+            self.realm.suspended.as_mut_slice()[sidx as i64].dispose_work = None
+            return PushResult.Failed(err)
+        }
         let _ = self.register_susp_token(susp_obj, sidx)
         let cont = CallContinuation { kind: CONT_ASYNC_BODY, destination: dest, receiver: promise_val }
         match self.push_suspended_frame(susp_obj, ScriptValue.undefined(), 0, cont) {
@@ -1583,7 +1660,7 @@ impl RegisterVm {
             PushResult.NativeCompleted(v) => { return PushResult.NativeCompleted(v) },
             PushResult.Suspended(v) => { return PushResult.Suspended(v) },
             PushResult.Failed(err) => {
-                self.realm.suspended.as_mut_slice()[sidx as i64].status = SUSP_DONE
+                self.mark_suspended_done(susp_obj, sidx)
                 if is_uncatchable(err) {
                     return PushResult.Failed(err.clone())
                 }
@@ -1666,7 +1743,7 @@ impl RegisterVm {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Generator is already running"))
         }
         if mode == 1 && status == SUSP_START {
-            self.realm.suspended.as_mut_slice()[sidx].status = SUSP_DONE
+            self.mark_suspended_done(susp_obj_id, sidx as u32)
             return Ok(IterStepResult { value: sent, done: true })
         }
         let sig = self.resume_suspended_raw(susp_obj_id, sent, mode)?
@@ -1695,9 +1772,8 @@ impl RegisterVm {
         match self.push_suspended_frame(susp_obj_id, sent, mode, cont) {
             PushResult.Pushed => {},
             PushResult.Failed(err) => {
-                let sidx = self.realm.objects.as_slice()[susp_obj_id as i64].exotic_idx as i64
-                self.realm.suspended.as_mut_slice()[sidx].status = SUSP_DONE
-                self.realm.suspended.as_mut_slice()[sidx].dispose_work = None
+                let sidx = self.realm.objects.as_slice()[susp_obj_id as i64].exotic_idx as u32
+                self.mark_suspended_done(susp_obj_id, sidx)
                 return Err(err)
             },
             PushResult.NativeCompleted(v) => { return Ok(RunExit.Completed(v)) },
@@ -1840,6 +1916,7 @@ impl RegisterVm {
             pending_err: empty_script_error(),
             is_derived_ctor: is_derived,
             ctor_this_initialized: true,
+            derived_this_uv: -1,
         })
 
         // Handle resume mode (resumed disposal / throw / return).
@@ -1903,6 +1980,7 @@ impl RegisterVm {
             pending_err: empty_script_error(),
             is_derived_ctor: is_derived,
             ctor_this_initialized: true,
+            derived_this_uv: -1,
         })
         return match self.run_until_floor(saved_floor) {
             RunExit.Completed(v) => Ok(v),
@@ -1963,8 +2041,14 @@ impl RegisterVm {
             let _ = self.realm.exec_state.reg_stack.set(new_base + pi, av)
             pi += 1
         }
+        let arrow_this_uv = if is_construct { -1 } else { self.lookup_arrow_this_uv(cidx) }
+        let frame_this = if arrow_this_uv >= 0 {
+            self.realm.upvalues.iter_get(arrow_this_uv).closed
+        } else {
+            eff_this
+        }
         // Store GC-visible frame slots before any possible allocation.
-        let _ = self.realm.exec_state.reg_stack.set(new_base + f_rcount + FRAME_SLOT_THIS, eff_this)
+        let _ = self.realm.exec_state.reg_stack.set(new_base + f_rcount + FRAME_SLOT_THIS, frame_this)
         let _ = self.realm.exec_state.reg_stack.set(new_base + f_rcount + FRAME_SLOT_CALLEE, callee)
 
         // Lazily materialize full-args array ONLY when `func.uses_arguments` is true.
@@ -2027,6 +2111,7 @@ impl RegisterVm {
             pending_err: empty_script_error(),
             is_derived_ctor: is_derived,
             ctor_this_initialized: !is_derived,
+            derived_this_uv: arrow_this_uv,
         })
         return PushResult.Pushed
     }
@@ -2075,7 +2160,13 @@ impl RegisterVm {
             let _ = self.realm.exec_state.reg_stack.set(new_base + pi, av)
             pi += 1
         }
-        let _ = self.realm.exec_state.reg_stack.set(new_base + f_rcount + FRAME_SLOT_THIS, eff_this)
+        let arrow_this_uv = if is_construct { -1 } else { self.lookup_arrow_this_uv(cidx) }
+        let frame_this = if arrow_this_uv >= 0 {
+            self.realm.upvalues.iter_get(arrow_this_uv).closed
+        } else {
+            eff_this
+        }
+        let _ = self.realm.exec_state.reg_stack.set(new_base + f_rcount + FRAME_SLOT_THIS, frame_this)
         let _ = self.realm.exec_state.reg_stack.set(new_base + f_rcount + FRAME_SLOT_CALLEE, callee)
 
         if uses_args && total_args > 0 {
@@ -2123,6 +2214,7 @@ impl RegisterVm {
             pending_err: empty_script_error(),
             is_derived_ctor: is_derived,
             ctor_this_initialized: !is_derived,
+            derived_this_uv: arrow_this_uv,
         })
         return PushResult.Pushed
     }
@@ -2196,10 +2288,8 @@ impl RegisterVm {
         // Close open upvalues strictly BEFORE truncating/reusing reg_stack slots.
         self.close_upvals_from(frame.base_reg)
         if mark_susp_done && frame.susp_obj >= 0 {
-            let sidx = self.realm.objects.as_slice()[frame.susp_obj].exotic_idx as i64
-            self.realm.suspended.as_mut_slice()[sidx].status = SUSP_DONE
-            self.realm.suspended.as_mut_slice()[sidx].dispose_work = None
-            self.clear_suspended_upvals(frame.susp_obj as u32, sidx as u32)
+            let sidx = self.realm.objects.as_slice()[frame.susp_obj].exotic_idx as u32
+            self.mark_suspended_done(frame.susp_obj as u32, sidx)
         }
         while self.realm.exec_state.disposals.len() > frame.dispose_base {
             let _ = self.realm.exec_state.disposals.pop()
@@ -2707,6 +2797,10 @@ impl RegisterVm {
         if ck == CONT_CONSTRUCT_DERIVED {
             self.set_frame_this(cidx, result)
             self.frame_meta.as_mut_slice()[cidx].ctor_this_initialized = true
+            let d_uv = self.frame_meta.as_slice()[cidx].derived_this_uv
+            if d_uv >= 0 {
+                self.realm.upvalues.as_mut_slice()[d_uv].closed = result
+            }
             let caller_ck = self.realm.exec_state.frames.as_slice()[cidx].continuation.kind
             if caller_ck == CONT_CONSTRUCT_BASE || caller_ck == CONT_CONSTRUCT_DERIVED {
                 self.realm.exec_state.frames.as_mut_slice()[cidx].continuation.receiver = result
@@ -2730,7 +2824,15 @@ impl RegisterVm {
                 self.push_native_root(ScriptValue.from_object(popped.susp_obj as u32))
             }
             defer { self.unpin_reg_stack(saved_nr) }
-            let wrapped_id = self.wrap_into_promise(yielded)?
+            let wrapped_id = self.wrap_into_promise(yielded) catch fatal {
+                // Terminate the already-popped suspended frame so it cannot remain
+                // resumable in SUSP_AWAIT with detached captures after fatal exit (P1 #2).
+                if popped.susp_obj >= 0 {
+                    let sidx = self.realm.objects.as_slice()[popped.susp_obj].exotic_idx as u32
+                    self.mark_suspended_done(popped.susp_obj as u32, sidx)
+                }
+                return Err(fatal)
+            }
             self.attach_promise_reaction(wrapped_id, ScriptValue.undefined(), ScriptValue.undefined(), -1, popped.susp_obj)
             if self.realm.exec_state.frames.len() == floor {
                 return Ok(Some(RunExit.Completed(promise_val)))
@@ -3346,6 +3448,16 @@ impl RegisterVm {
             } else if op == OP_CLOSE_UPVALS {
                 self.close_upvals_from(ra)
             } else if op == OP_GET_THIS {
+                let d_uv = self.frame_meta.as_slice()[top_idx].derived_this_uv
+                if d_uv >= 0 {
+                    let uv_val = self.realm.upvalues.iter_get(d_uv).closed
+                    if uv_val.is_uninitialized() {
+                        self.set_frame_pending_err(top_idx, ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor"))
+                        continue
+                    }
+                    let _ = self.realm.exec_state.reg_stack.set(ra, uv_val)
+                    continue
+                }
                 if self.frame_meta.as_slice()[top_idx].is_derived_ctor && !self.frame_meta.as_slice()[top_idx].ctor_this_initialized {
                     self.set_frame_pending_err(top_idx, ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor"))
                     continue
@@ -3595,14 +3707,38 @@ impl RegisterVm {
                     }
                     ui += 1
                 }
+                let mut shared_arrow_uv: i64 = -1
+                if is_arrow {
+                    let f_is_derived = self.frame_meta.as_slice()[top_idx].is_derived_ctor
+                    let f_init = self.frame_meta.as_slice()[top_idx].ctor_this_initialized
+                    let f_duv = self.frame_meta.as_slice()[top_idx].derived_this_uv
+                    if f_duv >= 0 {
+                        shared_arrow_uv = f_duv
+                        uv_ids.push(f_duv as u32)
+                    } else if f_is_derived && !f_init {
+                        let uid = self.ensure_derived_this_uv(top_idx)
+                        shared_arrow_uv = uid as i64
+                        uv_ids.push(uid)
+                    }
+                }
                 let cur_this = self.get_frame_this(top_idx)
                 let cidx = self.realm.closures.len() as u32
+                if shared_arrow_uv >= 0 {
+                    self.arrow_this_cells.push(ArrowThisCell {
+                        closure_idx: cidx,
+                        upval_id: shared_arrow_uv as u32,
+                    })
+                }
                 self.realm.closures.push(ClosureCell {
                     mod_idx: mod_idx,
                     func_idx: child_fn_idx,
                     upvals: move uv_ids,
                     has_bound_this: is_arrow,
-                    bound_this: if is_arrow { cur_this } else { ScriptValue.undefined() },
+                    bound_this: if is_arrow {
+                        if shared_arrow_uv >= 0 { ScriptValue.undefined() } else { cur_this }
+                    } else {
+                        ScriptValue.undefined()
+                    },
                     bound_args: Vec[ScriptValue].new(),
                     home_obj: -1,
                     super_ctor: -1,
@@ -3714,6 +3850,10 @@ impl RegisterVm {
                     Ok(new_this) => {
                         self.set_frame_this(top_idx, new_this)
                         self.frame_meta.as_mut_slice()[top_idx].ctor_this_initialized = true
+                        let d_uv = self.frame_meta.as_slice()[top_idx].derived_this_uv
+                        if d_uv >= 0 {
+                            self.realm.upvalues.as_mut_slice()[d_uv].closed = new_this
+                        }
                         let caller_ck = self.realm.exec_state.frames.as_slice()[top_idx].continuation.kind
                         if caller_ck == CONT_CONSTRUCT_BASE || caller_ck == CONT_CONSTRUCT_DERIVED {
                             self.realm.exec_state.frames.as_mut_slice()[top_idx].continuation.receiver = new_this

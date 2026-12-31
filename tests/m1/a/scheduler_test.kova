@@ -9,9 +9,9 @@ import x.script.{
     COMP_RETURN, COMP_THROW, Completion, CallContinuation, CallRequest, CallResult,
     EXOTIC_SUSPENDED, ExecFrame, ExecStep, HandlerFrame,
     HostCallCtx, InterruptHandle, NATIVE_REENTRY_LIMIT, NO_REG_U16,
-    PushResult, RESUME_NEXT, Realm, ResumeRequest, SandboxLimits,
+    PushResult, RESUME_NEXT, Realm, ResumeRequest, SUSP_DONE, SandboxLimits,
     ScriptErrKind, ScriptError, ScriptValue,
-    call_value, complete_frame, is_interrupted, resume_suspended,
+    call_value, complete_frame, is_interrupted, push_call, resume_suspended,
 }
 import x.script.ts.{TsRuntime}
 
@@ -403,23 +403,37 @@ fn test_ctor_super_spread_bound_and_rest() -> void {
         "class Sub extends Base { constructor(a, b) { super(a); this.sub = b; } }\n" +
         "const s = new Sub(3, 4);\n" +
         "check(s.base === 3 && s.sub === 4, 'derived super object return preserved');\n" +
-        "// P1 #6: all 4 derived-constructor initialization rules\n" +
+        "// P1 #5 & #6: derived-constructor initialization rules including arrow functions\n" +
         "class BasePlain { constructor() {} }\n" +
         "class ThisBeforeSuper extends BasePlain { constructor() { const t = this; super(); } }\n" +
         "class DoubleSuper extends BasePlain { constructor() { super(); super(); } }\n" +
         "class NoSuper extends BasePlain { constructor() {} }\n" +
         "class ReturnPrim extends BasePlain { constructor() { super(); return 42; } }\n" +
         "class ReturnObjNoSuper extends BasePlain { constructor() { return { custom: 77 }; } }\n" +
+        "class ArrowBeforeSuper extends BasePlain { constructor() { const g = () => this; g(); super(); } }\n" +
+        "class BaseOverride { constructor() { return { fromBase: 42 }; } }\n" +
+        "class ArrowSeesOverride extends BaseOverride {\n" +
+        "  constructor() {\n" +
+        "    const g = () => this;\n" +
+        "    super();\n" +
+        "    this.after = 99;\n" +
+        "    return g();\n" +
+        "  }\n" +
+        "}\n" +
         "let e1 = ''; try { new ThisBeforeSuper(); } catch (e) { e1 = e.name; }\n" +
         "let e2 = ''; try { new DoubleSuper(); } catch (e) { e2 = e.name; }\n" +
         "let e3 = ''; try { new NoSuper(); } catch (e) { e3 = e.name; }\n" +
         "let e4 = ''; try { new ReturnPrim(); } catch (e) { e4 = e.name; }\n" +
+        "let e5 = ''; try { new ArrowBeforeSuper(); } catch (e) { e5 = e.name; }\n" +
         "const r5 = new ReturnObjNoSuper();\n" +
+        "const r6 = new ArrowSeesOverride();\n" +
         "check(e1 === 'ReferenceError', 'this before super throws ReferenceError');\n" +
         "check(e2 === 'ReferenceError', 'double super throws ReferenceError');\n" +
         "check(e3 === 'ReferenceError', 'missing super throws ReferenceError');\n" +
         "check(e4 === 'TypeError', 'derived non-undefined primitive return throws TypeError');\n" +
+        "check(e5 === 'ReferenceError', 'arrow before super throws ReferenceError');\n" +
         "check(r5.custom === 77, 'derived object return without super allowed');\n" +
+        "check(r6.fromBase === 42 && r6.after === 99, 'arrow created before super sees replacement object');\n" +
         "// Spread calls + rest args + bound functions\n" +
         "function collect(first, ...rest) { return [this ? this.tag : 'none', first, rest.join('-')].join(':'); }\n" +
         "const args = [10, 20, 30];\n" +
@@ -474,34 +488,76 @@ fn test_public_contract_edge_cases() -> void {
     }
     assert_msg(rt.vm.realm.counter(CNT_FUEL) == fuel_before2, "fuel consumed on completed suspended handle")
 
-    // P1 #7: complete_frame_step with COMP_RETURN/COMP_THROW must route through active handlers/disposals (ExecStep.Continue).
-    let base_reg = rt.vm.realm.exec_state.reg_stack.len()
-    let h_base = rt.vm.realm.exec_state.handlers.len()
-    let d_base = rt.vm.realm.exec_state.disposals.len()
-    rt.vm.realm.exec_state.handlers.push(HandlerFrame {
+    // P1 #4: oversized i64 `2^32 + valid_susp_obj` must NOT alias a valid u32 ID.
+    let oversized_susp = 4294967296 + done_susp
+    match resume_suspended(mut rt.vm, ResumeRequest { susp_obj: oversized_susp, kind: RESUME_NEXT, value: ScriptValue.undefined(), destination: -1, module_idx: 0 }) {
+        PushResult.Failed(err) => assert_msg(err.kind == ScriptErrKind.TypeError, "expected TypeError for oversized susp_obj"),
+        _ => assert_msg(false, "expected Failed for oversized susp_obj aliasing u32"),
+    }
+
+    // P0: Push real frames via `push_call`, install valid aligned handlers,
+    // and exercise COMP_RETURN and COMP_THROW independently through `complete_frame`.
+    let mut rt_cf1 = make_rt(256, 5000000)
+    defer rt_cf1.destroy()
+    let _ = eval_ok_str(mut rt_cf1, "globalThis.realTarget = function realTarget() { return 42; }; 'ok';", "real_frame_setup1")
+    let g1 = rt_cf1.vm.realm.counter(CNT_GLOBAL_OBJ) as u32
+    let t1a = rt_cf1.vm.realm.atoms.intern("realTarget")
+    let t1v = rt_cf1.vm.get_prop_fast_or_slow(ScriptValue.from_object(g1), t1a, -1) catch _ { ScriptValue.undefined() }
+    assert_msg(t1v.is_object(), "expected realTarget closure")
+    match push_call(mut rt_cf1.vm, CallRequest { callee: t1v, receiver: ScriptValue.undefined(), kind: CALL_KIND_ORDINARY, destination: -1, arg_base: 0, arg_count: 0 }) {
+        PushResult.Pushed => {},
+        _ => assert_msg(false, "expected PushResult.Pushed for real frame (COMP_RETURN)"),
+    }
+    rt_cf1.vm.install_handler(HandlerFrame {
         catch_pc: -1, finally_pc: 0, catch_reg: NO_REG_U16, iterator_reg: NO_REG_U16,
         iterator_is_async: false, dispose_base: 0, has_saved_completion: false, saved_completion: Completion.normal(),
     })
-    rt.vm.realm.exec_state.frames.push(ExecFrame {
-        mod_idx: 0, func_idx: 0, base_reg: base_reg, reg_count: 0, pc: 0,
-        handler_base: h_base, dispose_base: d_base, susp_obj: -1,
-        continuation: CallContinuation.none(), pending: Completion.normal(),
-    })
-    match complete_frame(mut rt.vm, Completion.with_kind(COMP_RETURN, ScriptValue.from_i64(9), -1)) {
+    match complete_frame(mut rt_cf1.vm, Completion.with_kind(COMP_RETURN, ScriptValue.from_i64(9), -1)) {
         ExecStep.Continue => {},
         _ => assert_msg(false, "expected ExecStep.Continue for COMP_RETURN with active handler"),
     }
-    match complete_frame(mut rt.vm, Completion.with_kind(COMP_THROW, ScriptValue.from_i64(1), -1)) {
+
+    let mut rt_cf2 = make_rt(256, 5000000)
+    defer rt_cf2.destroy()
+    let _ = eval_ok_str(mut rt_cf2, "globalThis.realTarget = function realTarget() { return 42; }; 'ok';", "real_frame_setup2")
+    let g2 = rt_cf2.vm.realm.counter(CNT_GLOBAL_OBJ) as u32
+    let t2a = rt_cf2.vm.realm.atoms.intern("realTarget")
+    let t2v = rt_cf2.vm.get_prop_fast_or_slow(ScriptValue.from_object(g2), t2a, -1) catch _ { ScriptValue.undefined() }
+    match push_call(mut rt_cf2.vm, CallRequest { callee: t2v, receiver: ScriptValue.undefined(), kind: CALL_KIND_ORDINARY, destination: -1, arg_base: 0, arg_count: 0 }) {
+        PushResult.Pushed => {},
+        _ => assert_msg(false, "expected PushResult.Pushed for real frame (COMP_THROW)"),
+    }
+    rt_cf2.vm.install_handler(HandlerFrame {
+        catch_pc: -1, finally_pc: 0, catch_reg: NO_REG_U16, iterator_reg: NO_REG_U16,
+        iterator_is_async: false, dispose_base: 0, has_saved_completion: false, saved_completion: Completion.normal(),
+    })
+    match complete_frame(mut rt_cf2.vm, Completion.with_kind(COMP_THROW, ScriptValue.from_i64(1), -1)) {
         ExecStep.Continue => {},
         _ => assert_msg(false, "expected ExecStep.Continue for COMP_THROW with active handler"),
     }
-    // Clean up synthetic test frame.
-    let _ = rt.vm.realm.exec_state.frames.pop()
-    let _ = rt.vm.realm.exec_state.handlers.pop()
+
+    // Verify bare frame pops cleanly on COMP_RETURN as well.
+    let mut rt_bare = make_rt(256, 5000000)
+    defer rt_bare.destroy()
+    let _ = eval_ok_str(mut rt_bare, "globalThis.bare = function bare() { return 7; }; 'ok';", "bare_setup")
+    let gb = rt_bare.vm.realm.counter(CNT_GLOBAL_OBJ) as u32
+    let ba = rt_bare.vm.realm.atoms.intern("bare")
+    let bv = rt_bare.vm.get_prop_fast_or_slow(ScriptValue.from_object(gb), ba, -1) catch _ { ScriptValue.undefined() }
+    match push_call(mut rt_bare.vm, CallRequest { callee: bv, receiver: ScriptValue.undefined(), kind: CALL_KIND_ORDINARY, destination: -1, arg_base: 0, arg_count: 0 }) {
+        PushResult.Pushed => {},
+        _ => assert_msg(false, "expected PushResult.Pushed for bare frame"),
+    }
+    match complete_frame(mut rt_bare.vm, Completion.with_kind(COMP_RETURN, ScriptValue.from_i64(55), -1)) {
+        ExecStep.Popped(c) => assert_msg(c.kind == COMP_RETURN && c.value.payload == 55, "expected Popped(55)"),
+        _ => assert_msg(false, "expected ExecStep.Popped for bare COMP_RETURN"),
+    }
+    assert_msg(rt_bare.vm.realm.exec_state.frames.len() == 0, "bare frame not popped")
 }
 
 fn test_quota_async_unwind_and_uncatchable() -> void {
-    // P0 #3: quota exhaustion during async await/throw must leave frames.len() == 0 and native_depth == 0.
+    // P0 #3 & P1 #6: quota exhaustion specifically inside finish_suspend() wrap_into_promise
+    // must unwind all frames above floor, restore native_depth == 0, AND mark the popped
+    // suspended frame SUSP_DONE so it cannot remain resumable.
     let mut rt_q = make_rt(256, 5000000)
     defer rt_q.destroy()
     let _ = eval_ok_str(mut rt_q,
@@ -509,12 +565,27 @@ fn test_quota_async_unwind_and_uncatchable() -> void {
         "globalThis.outer = async function outer() { return await globalThis.willAwait(); };\n" +
         "'ok';",
         "quota_async_setup")
+    let susp_before = rt_q.vm.realm.suspended.len()
     let cur_live = rt_q.vm.realm.counter(CNT_LIVE_OBJECTS)
-    rt_q.vm.realm.set_counter(CNT_MAX_OBJECTS, cur_live + 2)
-    let _ = rt_q.eval("globalThis.outer();")
+    // Allow module namespace (1 obj) + outer (2 objs: promise+susp) + willAwait (2 objs: promise+susp)
+    // to start so wrap_into_promise(123) inside finish_suspend() hits MemoryQuotaExceeded!
+    rt_q.vm.realm.set_counter(CNT_MAX_OBJECTS, cur_live + 5)
+    let q_res = rt_q.eval("globalThis.outer();")
+    match q_res {
+        Ok(_) => assert_msg(false, "expected MemoryQuotaExceeded during async await wrap_into_promise"),
+        Err(err) => assert_msg(err.kind == ScriptErrKind.MemoryQuotaExceeded, "expected MemoryQuotaExceeded, got " + err.format()),
+    }
+    assert_msg(rt_q.vm.realm.suspended.len() - susp_before >= 2,
+        "expected outer and inner async frames to start before finish_suspend quota failure, got " + fmt_i64(rt_q.vm.realm.suspended.len() - susp_before))
     assert_msg(rt_q.vm.realm.exec_state.frames.len() == 0,
         "frames leaked after quota-exhausted async await: " + fmt_i64(rt_q.vm.realm.exec_state.frames.len()))
     assert_msg(rt_q.vm.realm.exec_state.native_depth == 0, "native_depth leaked after quota exhaustion")
+    let mut si = susp_before
+    while si < rt_q.vm.realm.suspended.len() {
+        assert_msg(rt_q.vm.realm.suspended.as_slice()[si].status == SUSP_DONE,
+            "suspended frame left resumable after fatal finish_suspend failure: status=" + fmt_i64(rt_q.vm.realm.suspended.as_slice()[si].status as i64))
+        si += 1
+    }
 
     let mut rt = make_rt(256, 5000000)
     defer rt.destroy()
