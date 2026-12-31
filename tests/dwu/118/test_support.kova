@@ -2,7 +2,7 @@
 
 package dwu.verifier_test
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.text.{repeat}
 
@@ -50,16 +50,16 @@ pub fn wire_limits() -> ResourceLimits {
 }
 
 pub fn wire_constants() -> Vec[Constant] {
-    let constants = Vec[Constant].with_capacity(1)
+    let mut constants = Vec[Constant].with_capacity(1)
     constants.push(Constant.Int(42))
     return constants
 }
 
 pub fn make_wire_module_with_constants(
-    code: Vec[Instruction],
-    constants: Vec[Constant],
+    move code: Vec[Instruction],
+    move constants: Vec[Constant],
 ) -> BytecodeModule {
-    let functions = Vec[WireFunction].with_capacity(1)
+    let mut functions = Vec[WireFunction].with_capacity(1)
     functions.push(WireFunction.create("main", 0, 8, 8, code))
     return BytecodeModule.create(
         source_identity("file:///tests/dwu/118/main.kov"),
@@ -69,12 +69,12 @@ pub fn make_wire_module_with_constants(
     )
 }
 
-pub fn make_wire_module(code: Vec[Instruction]) -> BytecodeModule {
+pub fn make_wire_module(move code: Vec[Instruction]) -> BytecodeModule {
     return make_wire_module_with_constants(code, wire_constants())
 }
 
 pub fn simple_wire_code() -> Vec[Instruction] {
-    let code = Vec[Instruction].with_capacity(2)
+    let mut code = Vec[Instruction].with_capacity(2)
     code.push(Instruction.make(5, 0, 0, 0, 0))
     code.push(Instruction.make(52, 0, 0, 0, 0))
     return code
@@ -107,7 +107,7 @@ pub fn expect_wire_error(
 }
 
 pub fn expect_bytes_error(
-    input: ByteBuffer,
+    input: Bytes,
     expected: String,
     label: String,
 ) -> void {
@@ -122,7 +122,7 @@ pub fn expect_bytes_error(
     }
 }
 
-pub fn expect_bytes_rejected(input: ByteBuffer, label: String) -> void {
+pub fn expect_bytes_rejected(input: Bytes, label: String) -> void {
     match verify_bytes(input) {
         Ok(_) => assert_msg(false, label + ": verifier accepted invalid bytes"),
         Err(_) => {},
@@ -167,23 +167,23 @@ fn empty_report() -> VerifyReport {
     }
 }
 
-pub fn clone_bytes(input: ByteBuffer) -> ByteBuffer {
-    return input.slice(0, input.len()) catch {
+pub fn clone_bytes(input: Bytes) -> Bytes {
+    return input.slice_copy(0, input.len()) catch {
         assert_msg(false, "clone bytes")
-        return input
+        return Bytes.new()
     }
 }
 
-pub fn with_u8(input: ByteBuffer, index: i64, value: u8) -> ByteBuffer {
-    let copy = clone_bytes(input)
+pub fn with_u8(input: Bytes, index: i64, value: u8) -> Bytes {
+    let mut copy = clone_bytes(input)
     copy.set(index, value) catch {
         assert_msg(false, "patch byte")
     }
     return copy
 }
 
-pub fn with_u16(input: ByteBuffer, index: i64, value: u16) -> ByteBuffer {
-    let copy = clone_bytes(input)
+pub fn with_u16(input: Bytes, index: i64, value: u16) -> Bytes {
+    let mut copy = clone_bytes(input)
     let mut offset = 0
     while offset < 2 {
         copy.set(index + offset, ((value >> ((offset * 8) as u16)) & 255) as u8) catch {
@@ -194,8 +194,8 @@ pub fn with_u16(input: ByteBuffer, index: i64, value: u16) -> ByteBuffer {
     return copy
 }
 
-pub fn with_u32(input: ByteBuffer, index: i64, value: u32) -> ByteBuffer {
-    let copy = clone_bytes(input)
+pub fn with_u32(input: Bytes, index: i64, value: u32) -> Bytes {
+    let mut copy = clone_bytes(input)
     let mut offset = 0
     while offset < 4 {
         copy.set(index + offset, ((value >> ((offset * 8) as u32)) & 255) as u8) catch {
@@ -206,22 +206,22 @@ pub fn with_u32(input: ByteBuffer, index: i64, value: u32) -> ByteBuffer {
     return copy
 }
 
-pub fn with_appended_byte(input: ByteBuffer, value: u8) -> ByteBuffer {
-    let copy = clone_bytes(input)
+pub fn with_appended_byte(input: Bytes, value: u8) -> Bytes {
+    let mut copy = clone_bytes(input)
     copy.push_byte(value) catch {
         assert_msg(false, "append byte")
     }
     return copy
 }
 
-pub fn truncated(input: ByteBuffer, length: i64) -> ByteBuffer {
-    return input.slice(0, length) catch {
+pub fn truncated(input: Bytes, length: i64) -> Bytes {
+    return input.slice_copy(0, length) catch {
         assert_msg(false, "truncate bytes")
         return clone_bytes(input)
     }
 }
 
-pub fn read_u32_at(input: ByteBuffer, index: i64) -> u32 {
+pub fn read_u32_at(input: Bytes, index: i64) -> u32 {
     let b0 = input.at(index) ?? { return 0 }
     let b1 = input.at(index + 1) ?? { return 0 }
     let b2 = input.at(index + 2) ?? { return 0 }
@@ -230,10 +230,10 @@ pub fn read_u32_at(input: ByteBuffer, index: i64) -> u32 {
 }
 
 pub fn runtime_atoms(names: Vec[String]) -> ScriptAtoms {
-    let atoms = ScriptAtoms.create()
+    let mut atoms = ScriptAtoms.create()
     let mut index = 0
     while index < names.len() {
-        let _ = atoms.intern(names.iter_get(index))
+        let _ = atoms.intern(names.as_slice()[index])
         index += 1
     }
     return atoms
@@ -251,7 +251,7 @@ pub fn compiled_func(
     name_atom: u32,
     param_count: u16,
     reg_count: u16,
-    code: Vec[Instr],
+    move code: Vec[Instr],
 ) -> CompiledFunc {
     return CompiledFunc {
         name_atom: name_atom,
@@ -272,8 +272,8 @@ pub fn compiled_func_with_upvalues(
     name_atom: u32,
     param_count: u16,
     reg_count: u16,
-    code: Vec[Instr],
-    upvalues: Vec[UpvalDesc],
+    move code: Vec[Instr],
+    move upvalues: Vec[UpvalDesc],
 ) -> CompiledFunc {
     return CompiledFunc {
         name_atom: name_atom,
@@ -291,11 +291,11 @@ pub fn compiled_func_with_upvalues(
 }
 
 pub fn runtime_module(
-    atoms: ScriptAtoms,
-    constants: Vec[ScriptValue],
-    funcs: Vec[CompiledFunc],
-    imports: Vec[ImportBinding],
-    exports: Vec[ExportBinding],
+    move atoms: ScriptAtoms,
+    move constants: Vec[ScriptValue],
+    move funcs: Vec[CompiledFunc],
+    move imports: Vec[ImportBinding],
+    move exports: Vec[ExportBinding],
     instantiate: Option[u32],
     entry: u32,
     total_ic_slots: u32,
@@ -313,11 +313,11 @@ pub fn runtime_module(
     }
 }
 
-pub fn one_function_module(code: Vec[Instr], reg_count: u16) -> ScriptModule {
-    let names = Vec[String].with_capacity(1)
+pub fn one_function_module(move code: Vec[Instr], reg_count: u16) -> ScriptModule {
+    let mut names = Vec[String].with_capacity(1)
     names.push("main")
     let atoms = runtime_atoms(names)
-    let funcs = Vec[CompiledFunc].with_capacity(1)
+    let mut funcs = Vec[CompiledFunc].with_capacity(1)
     funcs.push(compiled_func(0, 0, reg_count, code))
     return runtime_module(
         atoms,

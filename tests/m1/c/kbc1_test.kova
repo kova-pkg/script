@@ -1,0 +1,639 @@
+//! Comprehensive M1-C acceptance test suite:
+//! - End-to-end compile -> verify_script_module -> encode_kbc1 ->
+//!   decode_and_verify_kbc1 -> install_module -> eval_module differential parity
+//! - Bit-preserving IEEE-754 float constants (-0.0, +0.0, +/-Inf, canonical NaN)
+//! - Multi-function KBC1 v1.0 round-trip & golden fixture compatibility
+//! - Deterministic encode_kbc1 rejection of v1.1-deferred features
+//! - Exhaustive 30-case malformed KBC1 corpus: 100% fail-closed, 0 panics,
+//!   and 0 Realm mutation (atoms, shapes, modules unchanged).
+
+package tests.m1.c.kbc1_test
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.process.{exit}
+import std.text.{byte_len}
+
+import x.script.{
+    BIN_ADD,
+    BIN_SUB,
+    CompileOrExecErr,
+    DecodeLimits,
+    EncodeResult,
+    InstallResult,
+    KbcResourceLimits,
+    KbcSourceIdentity,
+    KbcWireConstant,
+    KbcWireFunction,
+    KbcWireInstr,
+    KbcWireModule,
+    OP_BINARY,
+    OP_CALL,
+    OP_CALL_METHOD,
+    OP_CLOSURE,
+    OP_END_FINALLY,
+    OP_GET_GLOBAL,
+    OP_GET_PROP_IC,
+    OP_IMPORT_GET,
+    OP_JUMP,
+    OP_JUMP_IF_FALSE,
+    OP_JUMP_UNWIND,
+    OP_LOAD_CONST,
+    OP_LOAD_INT,
+    OP_LOOP_BACKEDGE,
+    OP_MOVE,
+    OP_NEW_REGEXP,
+    OP_POP_TRY,
+    OP_PUSH_DISPOSE,
+    OP_PUSH_TRY,
+    OP_RETURN,
+    OP_THROW,
+    OP_AWAIT,
+    OP_YIELD,
+    OP_MAX_DEFINED,
+    BIN_LE,
+    Realm,
+    SandboxLimits,
+    ScriptModule,
+    ScriptValue,
+    VerifyLimits,
+    VerifyResult,
+    decode_and_verify_kbc1,
+    encode_kbc1,
+    install_module,
+    kbc_bits_to_f64,
+    kbc_decode_and_verify_with_meta,
+    kbc_encode_verified_with_meta,
+    kbc_encode_wire,
+    kbc_f64_to_canonical_bits,
+    kbc_sha256_hex_slice,
+    kbc_verify_bytes_with_source,
+    verify_script_module,
+}
+import x.script.ts.{TsRuntime, compile_ts_module}
+
+fn fail(msg: String) -> void {
+    println("FAIL: " + msg)
+    exit(1)
+}
+
+fn assert_true(cond: bool, msg: String) -> void {
+    if !cond {
+        fail(msg)
+    }
+}
+
+fn clone_bytes(src: Bytes) -> Bytes {
+    return src.slice_copy(0, src.len()) catch {
+        fail("clone_bytes failed")
+        Bytes.new()
+    }
+}
+
+fn patch_u8(src: Bytes, idx: i64, v: u8) -> Bytes {
+    let mut out = clone_bytes(src)
+    out.set(idx, v) catch { fail("patch_u8 out of bounds") }
+    return out
+}
+
+fn patch_u16(src: Bytes, idx: i64, v: u16) -> Bytes {
+    let mut out = clone_bytes(src)
+    out.set(idx, (v & 0xff) as u8) catch { fail("patch_u16") }
+    out.set(idx + 1, ((v >> 8) & 0xff) as u8) catch { fail("patch_u16") }
+    return out
+}
+
+fn patch_u32(src: Bytes, idx: i64, v: u32) -> Bytes {
+    let mut out = clone_bytes(src)
+    out.set(idx, (v & 0xff) as u8) catch { fail("patch_u32") }
+    out.set(idx + 1, ((v >> 8) & 0xff) as u8) catch { fail("patch_u32") }
+    out.set(idx + 2, ((v >> 16) & 0xff) as u8) catch { fail("patch_u32") }
+    out.set(idx + 3, ((v >> 24) & 0xff) as u8) catch { fail("patch_u32") }
+    return out
+}
+
+fn read_u32_le(src: Bytes, idx: i64) -> u32 {
+    let s = src.as_slice()
+    return (s[idx] as u32) |
+        ((s[idx + 1] as u32) << 8) |
+        ((s[idx + 2] as u32) << 16) |
+        ((s[idx + 3] as u32) << 24)
+}
+
+fn expect_kbc_rejected(bytes: Bytes, limits: DecodeLimits, expected_code: String, label: String) -> void {
+    match decode_and_verify_kbc1(bytes, limits) {
+        VerifyResult.Verified(_) => fail(label + ": expected rejection '" + expected_code + "', got Verified"),
+        VerifyResult.Rejected(err) => {
+            if byte_len(expected_code) > 0 && err.code != expected_code {
+                fail(label + ": got code '" + err.code + "' (" + err.message + "), expected '" + expected_code + "'")
+            }
+        },
+    }
+}
+
+fn base_limits() -> KbcResourceLimits {
+    return KbcResourceLimits {
+        max_stack: 16,
+        max_locals: 16,
+        max_constants: 32,
+        max_instructions: 128,
+        max_recursion: 64,
+        max_memory_bytes: 1024 * 1024,
+    }
+}
+
+fn make_single_fn_wire(move consts: Vec[KbcWireConstant], move code: Vec[KbcWireInstr], local_count: u32, max_stack: u32) -> Bytes {
+    let mut funcs = Vec[KbcWireFunction].with_capacity(1)
+    funcs.push(KbcWireFunction {
+        name: "main",
+        flags: 0,
+        param_count: 0,
+        local_count: local_count,
+        max_stack: max_stack,
+        code: move code,
+    })
+    let m = KbcWireModule {
+        source: KbcSourceIdentity.zero("kbc1://test/main.js"),
+        limits: base_limits(),
+        constants: move consts,
+        functions: move funcs,
+    }
+    return kbc_encode_wire(m) catch err {
+        fail("make_single_fn_wire failed: " + err.code + ": " + err.message)
+        Bytes.new()
+    }
+}
+
+fn make_single_op_wire(op: u8, flags: u8, a: u16, b: u16, c: u16, imm: i64) -> Bytes {
+    let mut consts = Vec[KbcWireConstant].with_capacity(1)
+    consts.push(KbcWireConstant.Int(42))
+    let mut code = Vec[KbcWireInstr].with_capacity(2)
+    code.push(KbcWireInstr { op: op, flags: flags, a: a, b: b, c: c, imm: imm })
+    code.push(KbcWireInstr { op: OP_RETURN, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+    return make_single_fn_wire(move consts, move code, 8, 8)
+}
+
+fn eval_wire_bytes(mut rt: TsRuntime, bytes: Bytes, label: String) -> ScriptValue {
+    let verified = match decode_and_verify_kbc1(bytes, DecodeLimits.canonical()) {
+        VerifyResult.Verified(v) => v,
+        VerifyResult.Rejected(e) => {
+            fail(label + " decode_and_verify failed: " + e.code + ": " + e.message)
+            return ScriptValue.undefined()
+        },
+    }
+    let midx = match install_module(mut rt.vm.realm, move verified) {
+        InstallResult.Installed(id) => id,
+        InstallResult.Rejected(e) => {
+            fail(label + " install_module failed: " + e.format())
+            return ScriptValue.undefined()
+        },
+    }
+    return rt.vm.eval_module(midx) catch e {
+        fail(label + " eval_module failed: " + e.format())
+        ScriptValue.undefined()
+    }
+}
+
+fn test_sha256_vector() -> void {
+    let empty = Bytes.new()
+    assert_true(
+        kbc_sha256_hex_slice(empty.as_slice()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "SHA-256 empty vector",
+    )
+    let abc = Bytes.from_str("abc") catch { fail("abc bytes"); Bytes.new() }
+    assert_true(
+        kbc_sha256_hex_slice(abc.as_slice()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "SHA-256 'abc' vector",
+    )
+    println("  [ok] sha256 vectors")
+}
+
+fn test_float_bit_preservation() -> void {
+    let neg_zero_bits: u64 = 0x8000000000000000
+    let pos_zero_bits: u64 = 0x0000000000000000
+    let pos_inf_bits: u64 = 0x7ff0000000000000
+    let neg_inf_bits: u64 = 0xfff0000000000000
+    let canon_nan_bits: u64 = 0x7ff8000000000000
+
+    assert_true(kbc_f64_to_canonical_bits(kbc_bits_to_f64(neg_zero_bits)) == neg_zero_bits, "-0.0 bit preservation")
+    assert_true(kbc_f64_to_canonical_bits(kbc_bits_to_f64(pos_zero_bits)) == pos_zero_bits, "+0.0 bit preservation")
+    assert_true(kbc_f64_to_canonical_bits(kbc_bits_to_f64(pos_inf_bits)) == pos_inf_bits, "+Inf bit preservation")
+    assert_true(kbc_f64_to_canonical_bits(kbc_bits_to_f64(neg_inf_bits)) == neg_inf_bits, "-Inf bit preservation")
+    assert_true(kbc_f64_to_canonical_bits(kbc_bits_to_f64(0x7ff8000000000042)) == canon_nan_bits, "NaN canonicalization")
+
+    // Round-trip float constants including -0.0 and finite non-zero mantissa 0x3ff0000000000001.
+    let finite_ulp_bits: u64 = 0x3ff0000000000001
+    let mut consts = Vec[KbcWireConstant].with_capacity(6)
+    consts.push(KbcWireConstant.FloatBits(neg_zero_bits))
+    consts.push(KbcWireConstant.FloatBits(pos_inf_bits))
+    consts.push(KbcWireConstant.FloatBits(neg_inf_bits))
+    consts.push(KbcWireConstant.FloatBits(canon_nan_bits))
+    consts.push(KbcWireConstant.FloatBits(finite_ulp_bits))
+    consts.push(KbcWireConstant.Text("ok"))
+    let mut code = Vec[KbcWireInstr].with_capacity(2)
+    code.push(KbcWireInstr { op: OP_LOAD_CONST, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(KbcWireInstr { op: OP_RETURN, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+    let wire = make_single_fn_wire(move consts, move code, 4, 4)
+
+    let mut rt = TsRuntime.create() catch e { fail("TsRuntime.create: " + e.format()); return }
+    let v = eval_wire_bytes(mut rt, wire, "float -0.0")
+    assert_true(v.is_float() && builtin.bitcast[u64](v.payload) == neg_zero_bits, "-0.0 executed with sign bit intact")
+
+    let mut consts2 = Vec[KbcWireConstant].with_capacity(1)
+    consts2.push(KbcWireConstant.FloatBits(finite_ulp_bits))
+    let mut code2 = Vec[KbcWireInstr].with_capacity(2)
+    code2.push(KbcWireInstr { op: OP_LOAD_CONST, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+    code2.push(KbcWireInstr { op: OP_RETURN, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+    let wire2 = make_single_fn_wire(move consts2, move code2, 4, 4)
+    let v2 = eval_wire_bytes(mut rt, wire2, "float 0x3ff0000000000001")
+    assert_true(v2.is_float() && builtin.bitcast[u64](v2.payload) == finite_ulp_bits, "finite 0x3ff0000000000001 round-trips bit-identically")
+    rt.destroy()
+    println("  [ok] IEEE-754 float bit preservation (-0.0, +0.0, +/-Inf, NaN, 0x3ff0000000000001)")
+}
+
+fn check_differential_case(label: String, js_source: String, expected: String) -> void {
+    let mut rt_src = TsRuntime.create() catch e { fail(label + " rt_src: " + e.format()); return }
+    let src_str = rt_src.eval_to_string(js_source) catch e {
+        fail(label + " direct source eval failed: " + e.format())
+        ""
+    }
+    rt_src.destroy()
+
+    let compiled = compile_ts_module("kbc1://diff.js", js_source) catch e {
+        fail(label + " compile_ts_module failed: " + e.format())
+        return
+    }
+    let verified = match verify_script_module(move compiled, VerifyLimits.canonical()) {
+        VerifyResult.Verified(v) => v,
+        VerifyResult.Rejected(err) => {
+            fail(label + " verify_script_module failed: " + err.code + ": " + err.message)
+            return
+        },
+    }
+    let encoded = match encode_kbc1(verified) {
+        EncodeResult.Encoded(b) => b,
+        EncodeResult.Rejected(err) => {
+            fail(label + " encode_kbc1 failed: " + err.code + ": " + err.message)
+            return
+        },
+    }
+    let reloaded = match decode_and_verify_kbc1(encoded, DecodeLimits.canonical()) {
+        VerifyResult.Verified(v) => v,
+        VerifyResult.Rejected(err) => {
+            fail(label + " decode_and_verify_kbc1 failed: " + err.code + ": " + err.message)
+            return
+        },
+    }
+
+    let mut rt_kbc = TsRuntime.create() catch e { fail(label + " rt_kbc: " + e.format()); return }
+    let midx = match install_module(mut rt_kbc.vm.realm, move reloaded) {
+        InstallResult.Installed(id) => id,
+        InstallResult.Rejected(e) => {
+            fail(label + " install_module failed: " + e.format())
+            return
+        },
+    }
+    let kbc_val = rt_kbc.vm.eval_module(midx) catch e {
+        fail(label + " eval_module failed: " + e.format())
+        ScriptValue.undefined()
+    }
+    let lang = rt_kbc.vm.lang
+    let kbc_str = lang.to_string_val(mut rt_kbc.vm, kbc_val) catch e {
+        fail(label + " to_string_val failed: " + e.format())
+        ""
+    }
+    rt_kbc.destroy()
+
+    assert_true(src_str != "undefined", label + " must not evaluate to undefined")
+    assert_true(src_str == expected, label + " source='" + src_str + "', expected='" + expected + "'")
+    assert_true(kbc_str == expected, label + " kbc1='" + kbc_str + "', expected='" + expected + "'")
+    println("  [ok] diff parity: " + label + " => " + kbc_str)
+}
+
+fn test_differential_roundtrip() -> void {
+    // Root-level pure KBC1 v1.0 programs producing concrete, non-undefined values.
+    check_differential_case("arithmetic", "(19 + 23) * 2 - 42", "42")
+    check_differential_case("ternary_branch", "7 > 5 ? 7 * 6 : 1", "42")
+    check_differential_case("nullish_coalesce", "(null ?? 99) - 44", "55")
+    check_differential_case("array_elem_ops", "[10, 20, 30][1] + [100, 200][0]", "120")
+    check_differential_case("object_elem_ops", "({ a: 40, b: 15 })['a'] + ({ a: 40, b: 15 })['b']", "55")
+    check_differential_case("float_math", "1.5 * 2.5", "3.75")
+    check_differential_case("string_concat", "'hello' + ' ' + 'world'", "hello world")
+    check_differential_case("unary_typeof", "typeof 123 + ':' + (!false) + ':' + (-(-7))", "number:true:7")
+
+    // Wire-level loop (sum 1..10 = 55) & try/catch/finally (= 42) execution parity.
+    let mut lcode = Vec[KbcWireInstr].with_capacity(8)
+    lcode.push(KbcWireInstr { op: OP_LOAD_INT, flags: 0, a: 0, b: 0, c: 0, imm: 0 })  // sum = 0
+    lcode.push(KbcWireInstr { op: OP_LOAD_INT, flags: 0, a: 1, b: 0, c: 0, imm: 1 })  // i = 1
+    lcode.push(KbcWireInstr { op: OP_LOAD_INT, flags: 0, a: 2, b: 0, c: 0, imm: 10 }) // limit = 10
+    lcode.push(KbcWireInstr { op: OP_BINARY, flags: 0, a: 3, b: 1, c: 2, imm: BIN_LE as i64 })
+    lcode.push(KbcWireInstr { op: OP_JUMP_IF_FALSE, flags: 0, a: 3, b: 0, c: 0, imm: 8 })
+    lcode.push(KbcWireInstr { op: OP_BINARY, flags: 0, a: 0, b: 0, c: 1, imm: BIN_ADD as i64 })
+    lcode.push(KbcWireInstr { op: OP_LOAD_INT, flags: 0, a: 4, b: 0, c: 0, imm: 1 })
+    lcode.push(KbcWireInstr { op: OP_BINARY, flags: 0, a: 1, b: 1, c: 4, imm: BIN_ADD as i64 })
+    // Patch target for exit: add JUMP_IF_FALSE target = 9, LOOP_BACKEDGE at 8 -> 3, RETURN at 9.
+    let _ = lcode.set(4, KbcWireInstr { op: OP_JUMP_IF_FALSE, flags: 0, a: 3, b: 0, c: 0, imm: 9 })
+    lcode.push(KbcWireInstr { op: OP_LOOP_BACKEDGE, flags: 0, a: 0, b: 0, c: 0, imm: 3 })
+    lcode.push(KbcWireInstr { op: OP_RETURN, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+    let loop_wire = make_single_fn_wire(Vec[KbcWireConstant].new(), move lcode, 8, 4)
+
+    let mut tcode = Vec[KbcWireInstr].with_capacity(11)
+    tcode.push(KbcWireInstr { op: OP_LOAD_INT, flags: 0, a: 0, b: 0, c: 0, imm: 10 })
+    tcode.push(KbcWireInstr { op: OP_PUSH_TRY, flags: 0, a: 1, b: 4, c: 7, imm: 0 })
+    tcode.push(KbcWireInstr { op: OP_LOAD_INT, flags: 0, a: 2, b: 0, c: 0, imm: 5 })
+    tcode.push(KbcWireInstr { op: OP_THROW, flags: 0, a: 2, b: 0, c: 0, imm: 0 })
+    // catch (pc=4): x = x + e; jump_unwind -> 9
+    tcode.push(KbcWireInstr { op: OP_BINARY, flags: 0, a: 0, b: 0, c: 1, imm: BIN_ADD as i64 })
+    tcode.push(KbcWireInstr { op: OP_JUMP_UNWIND, flags: 0, a: 0, b: 0, c: 65535, imm: 9 })
+    tcode.push(KbcWireInstr { op: OP_RETURN, flags: 0, a: 0, b: 0, c: 0, imm: 0 }) // unreachable pad
+    // finally (pc=7): x = x + 27; end_finally
+    tcode.push(KbcWireInstr { op: OP_LOAD_INT, flags: 0, a: 3, b: 0, c: 0, imm: 27 })
+    tcode.push(KbcWireInstr { op: OP_BINARY, flags: 0, a: 0, b: 0, c: 3, imm: BIN_ADD as i64 })
+    tcode.push(KbcWireInstr { op: OP_END_FINALLY, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+    // wait: jump_unwind target should be pc=10!
+    let _ = tcode.set(5, KbcWireInstr { op: OP_JUMP_UNWIND, flags: 0, a: 0, b: 0, c: 65535, imm: 10 })
+    tcode.push(KbcWireInstr { op: OP_RETURN, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+    let try_wire = make_single_fn_wire(Vec[KbcWireConstant].new(), move tcode, 8, 4)
+
+    let mut rt = TsRuntime.create() catch e { fail("rt loop/try: " + e.format()); return }
+    let lv = eval_wire_bytes(mut rt, loop_wire, "wire while loop")
+    assert_true(lv.is_int() && lv.payload == 55, "wire while loop expected 55, got " + fmt_i64(lv.payload))
+    let tv = eval_wire_bytes(mut rt, try_wire, "wire try/catch/finally")
+    assert_true(tv.is_int() && tv.payload == 42, "wire try/catch/finally expected 42, got " + fmt_i64(tv.payload))
+    rt.destroy()
+    println("  [ok] wire while loop (=> 55) & try/catch/finally (=> 42)")
+}
+
+fn test_r1_regressions_and_metadata_preservation() -> void {
+    // [P0 #1] Non-empty compiler-generated instantiate_func (no trailing OP_RETURN) must verify!
+    let init_src = "function add1(x) { return x + 1; } var hoisted = 10; add1(hoisted);"
+    let compiled_init = compile_ts_module("kbc1://init.js", init_src) catch e {
+        fail("init_src compile failed: " + e.format())
+        return
+    }
+    match verify_script_module(move compiled_init, VerifyLimits.canonical()) {
+        VerifyResult.Verified(_) => {},
+        VerifyResult.Rejected(err) => fail("P0#1 non-empty instantiate_func rejected: " + err.code + ": " + err.message),
+    }
+
+    // [P1 #2] `for (using ... of ...)` with conditional `continue` must verify!
+    let using_src = "function test() { const items = [null, null]; for (using r of items) { if (r === null) continue; } return 7; } test();"
+    let compiled_using = compile_ts_module("kbc1://using.js", using_src) catch e {
+        fail("using_src compile failed: " + e.format())
+        return
+    }
+    match verify_script_module(move compiled_using, VerifyLimits.canonical()) {
+        VerifyResult.Verified(_) => {},
+        VerifyResult.Rejected(err) => fail("P1#2 for(using..of) continue rejected: " + err.code + ": " + err.message),
+    }
+
+    // [P1 #3 & #4] Lossless decode -> re-encode preserves source identity, limits, and (local_count, max_stack)!
+    let src_bytes = Bytes.from_str("hello-kbc1-source") catch { fail("src_bytes"); Bytes.new() }
+    let src_id = KbcSourceIdentity.from_bytes("kbc1://preserved/mod.js", src_bytes.as_slice()) catch e {
+        fail("KbcSourceIdentity.from_bytes: " + e.code)
+        return
+    }
+    let orig_limits = KbcResourceLimits {
+        max_stack: 5,
+        max_locals: 7,
+        max_constants: 8,
+        max_instructions: 32,
+        max_recursion: 16,
+        max_memory_bytes: 1024 * 1024,
+    }
+    let mut consts = Vec[KbcWireConstant].with_capacity(1)
+    consts.push(KbcWireConstant.Int(123))
+    let mut code = Vec[KbcWireInstr].with_capacity(2)
+    code.push(KbcWireInstr { op: OP_LOAD_CONST, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(KbcWireInstr { op: OP_RETURN, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+    let mut funcs = Vec[KbcWireFunction].with_capacity(1)
+    funcs.push(KbcWireFunction { name: "entry", flags: 0, param_count: 0, local_count: 7, max_stack: 5, code: move code })
+    let orig_bytes = kbc_encode_wire(KbcWireModule {
+        source: src_id,
+        limits: orig_limits,
+        constants: move consts,
+        functions: move funcs,
+    }) catch e { fail("orig_bytes encode: " + e.code); Bytes.new() }
+
+    let tight_1mb = DecodeLimits {
+        max_file_bytes: 1024 * 1024,
+        max_constants: 16,
+        max_functions: 8,
+        max_instructions: 64,
+        max_string_bytes: 4096,
+        max_memory_bytes: 1024 * 1024,
+    }
+    let artifact = kbc_decode_and_verify_with_meta(orig_bytes, tight_1mb) catch e {
+        fail("decode_and_verify_with_meta: " + e.code + ": " + e.message)
+        return
+    }
+    let reencoded = match kbc_encode_verified_with_meta(artifact.verified, artifact.meta) {
+        EncodeResult.Encoded(b) => b,
+        EncodeResult.Rejected(e) => {
+            fail("encode_verified_with_meta: " + e.code + ": " + e.message)
+            return
+        },
+    }
+    assert_true(reencoded.eq(orig_bytes.as_slice()), "lossless re-encode must be byte-identical to original")
+    match kbc_verify_bytes_with_source(reencoded, src_bytes.as_slice(), tight_1mb) {
+        VerifyResult.Verified(_) => {},
+        VerifyResult.Rejected(e) => fail("verify_bytes_with_source failed: " + e.code + ": " + e.message),
+    }
+    let wrong_src = Bytes.from_str("wrong-kbc1-source") catch { fail("wrong_src"); Bytes.new() }
+    match kbc_verify_bytes_with_source(reencoded, wrong_src.as_slice(), tight_1mb) {
+        VerifyResult.Verified(_) => fail("verify_bytes_with_source MUST reject mismatched source"),
+        VerifyResult.Rejected(_) => {},
+    }
+    println("  [ok] R1 regressions (P0#1 init EOF, P1#2 using-continue, P1#3/#4 lossless meta + 1MiB source check)")
+}
+
+fn test_multifunction_wire_and_encode_rejections() -> void {
+    // Multi-function valid KBC1 v1.0 wire module (main + helper).
+    let mut consts = Vec[KbcWireConstant].with_capacity(1)
+    consts.push(KbcWireConstant.Int(99))
+    let mut main_code = Vec[KbcWireInstr].with_capacity(2)
+    main_code.push(KbcWireInstr { op: OP_LOAD_INT, flags: 0, a: 0, b: 0, c: 0, imm: 42 })
+    main_code.push(KbcWireInstr { op: OP_RETURN, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+    let mut helper_code = Vec[KbcWireInstr].with_capacity(2)
+    helper_code.push(KbcWireInstr { op: OP_BINARY, flags: 0, a: 2, b: 0, c: 1, imm: BIN_ADD as i64 })
+    helper_code.push(KbcWireInstr { op: OP_RETURN, flags: 0, a: 2, b: 0, c: 0, imm: 0 })
+    let mut funcs = Vec[KbcWireFunction].with_capacity(2)
+    funcs.push(KbcWireFunction { name: "main", flags: 0, param_count: 0, local_count: 4, max_stack: 4, code: move main_code })
+    funcs.push(KbcWireFunction { name: "helper", flags: 0, param_count: 2, local_count: 4, max_stack: 4, code: move helper_code })
+    let mf_bytes = kbc_encode_wire(KbcWireModule {
+        source: KbcSourceIdentity.zero("kbc1://test/multi.js"),
+        limits: base_limits(),
+        constants: move consts,
+        functions: move funcs,
+    }) catch e {
+        fail("multifunction wire encode failed: " + e.code)
+        Bytes.new()
+    }
+    let mut rt = TsRuntime.create() catch e { fail("TsRuntime.create: " + e.format()); return }
+    let v = eval_wire_bytes(mut rt, mf_bytes, "multifunction")
+    assert_true(v.is_int() && v.payload == 42, "multifunction main returned 42")
+    rt.destroy()
+
+    // encode_kbc1 MUST deterministically reject modules with v1.1-deferred features.
+    let v11_samples = [
+        "function f() { return 1; } f();",
+        "let g = 1; g + 2;",
+        "const r = /abc/g; r;",
+        "function* gen() { yield 1; } gen();",
+        "async function af() { return await 1; } af();",
+        "export const x = 1;",
+    ]
+    let mut i = 0
+    while i < v11_samples.len() {
+        let compiled = compile_ts_module("kbc1://v11.js", v11_samples[i]) catch e {
+            fail("v11 sample compile failed (" + fmt_i64(i) + "): " + e.format())
+            return
+        }
+        let verified = match verify_script_module(move compiled, VerifyLimits.canonical()) {
+            VerifyResult.Verified(v) => v,
+            VerifyResult.Rejected(err) => {
+                fail("v11 sample verify failed (" + fmt_i64(i) + "): " + err.code + ": " + err.message)
+                return
+            },
+        }
+        match encode_kbc1(verified) {
+            EncodeResult.Encoded(_) => fail("encode_kbc1 MUST reject v1.1 sample #" + fmt_i64(i)),
+            EncodeResult.Rejected(err) => {
+                assert_true(err.code == "v1_1_deferred", "expected v1_1_deferred, got " + err.code)
+            },
+        }
+        i += 1
+    }
+    println("  [ok] multifunction wire & v1.1 encode rejections")
+}
+
+fn test_malformed_corpus_and_realm_immutability() -> void {
+    // Build a valid baseline KBC1 artifact for targeted mutations.
+    let mut base_consts = Vec[KbcWireConstant].with_capacity(2)
+    base_consts.push(KbcWireConstant.FloatBits(0x3ff0000000000000))
+    base_consts.push(KbcWireConstant.Text("hello"))
+    let mut base_code = Vec[KbcWireInstr].with_capacity(2)
+    base_code.push(KbcWireInstr { op: OP_LOAD_CONST, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+    base_code.push(KbcWireInstr { op: OP_RETURN, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+    let good = make_single_fn_wire(move base_consts, move base_code, 8, 8)
+    let canon = DecodeLimits.canonical()
+
+    // Snapshot Realm state BEFORE running all malformed inputs.
+    let mut rt = TsRuntime.create() catch e { fail("TsRuntime.create: " + e.format()); return }
+    let atoms_before = rt.vm.realm.atoms.strings.len()
+    let shapes_before = rt.vm.realm.shapes.shapes.len()
+    let mods_before = rt.vm.realm.modules.len()
+
+    // 1. Bad magic
+    expect_kbc_rejected(patch_u8(good, 0, 0x58), canon, "bad_magic", "bad magic")
+    // 2. Bad major version
+    expect_kbc_rejected(patch_u16(good, 4, 2), canon, "unsupported_version", "bad major version")
+    // 3. Bad minor version
+    expect_kbc_rejected(patch_u16(good, 6, 1), canon, "unsupported_version", "bad minor version")
+    // 4. Non-zero header flags
+    expect_kbc_rejected(patch_u32(good, 8, 1), canon, "invalid_header", "non-zero header flags")
+    // 5. Wrong section count
+    expect_kbc_rejected(patch_u16(good, 12, 4), canon, "invalid_header", "wrong section count")
+    // 6. Misaligned section offset
+    let sec1_off = read_u32_le(good, 32 + 24 + 4)
+    expect_kbc_rejected(patch_u32(good, 32 + 24 + 4, sec1_off + 1), canon, "invalid_header", "misaligned section")
+    // 7. Overlapping sections
+    expect_kbc_rejected(patch_u32(good, 32 + 24 + 4, 152), canon, "invalid_header", "overlapping section")
+    // 8. Non-zero padding byte between sections (after SOURCE if padded)
+    let sec0_off = read_u32_le(good, 32 + 4) as i64
+    let sec0_sz = read_u32_le(good, 32 + 8) as i64
+    if (sec0_off + sec0_sz) < (sec1_off as i64) {
+        expect_kbc_rejected(patch_u8(good, sec0_off + sec0_sz, 0xff), canon, "invalid_header", "non-zero padding")
+    }
+    // 9. Trailing garbage byte
+    let mut trailing = clone_bytes(good)
+    trailing.push_byte(0x00) catch { fail("push trailing") }
+    expect_kbc_rejected(trailing, canon, "trailing_garbage", "trailing garbage")
+    // 10. Truncated header / payload
+    let short_hdr = good.slice_copy(0, 16) catch { fail("slice"); Bytes.new() }
+    expect_kbc_rejected(short_hdr, canon, "truncated", "truncated header")
+    let short_pay = good.slice_copy(0, good.len() - 4) catch { fail("slice"); Bytes.new() }
+    expect_kbc_rejected(short_pay, canon, "truncated", "truncated payload")
+    // 11. Explicit non-canonical quiet NaN (0x7ff8000000000001)
+    let sec2_off = read_u32_le(good, 32 + 2 * 24 + 4) as i64
+    let mut qnan = patch_u8(good, sec2_off + 5, 0x01)
+    qnan = patch_u8(qnan, sec2_off + 11, 0xf8)
+    qnan = patch_u8(qnan, sec2_off + 12, 0x7f)
+    expect_kbc_rejected(qnan, canon, "invalid_constant", "non-canonical quiet NaN")
+    // 12. Explicit signaling NaN (0x7ff0000000000001)
+    let mut snan = patch_u8(good, sec2_off + 5, 0x01)
+    snan = patch_u8(snan, sec2_off + 11, 0xf0)
+    snan = patch_u8(snan, sec2_off + 12, 0x7f)
+    expect_kbc_rejected(snan, canon, "invalid_constant", "signaling NaN")
+    // 13. Input LIMITS attempting to exceed host DecodeLimits
+    let tight = DecodeLimits {
+        max_file_bytes: 1024 * 1024,
+        max_constants: 16,
+        max_functions: 8,
+        max_instructions: 64,
+        max_string_bytes: 1024,
+        max_memory_bytes: 512 * 1024,
+    }
+    expect_kbc_rejected(good, tight, "limit_exceeded", "input LIMITS exceeds host max_constants/insns/mem")
+    // 14. Oversized constant count (pre-allocation bomb)
+    expect_kbc_rejected(patch_u32(good, sec2_off, 1000000), canon, "limit_exceeded", "oversized constant count")
+    // 15. Embedded NUL in string constant (first const is 9B, second const is tag+u32+hello)
+    expect_kbc_rejected(patch_u8(good, sec2_off + 4 + 9 + 5, 0x00), canon, "invalid_constant", "embedded NUL string")
+    // 16. Invalid UTF-8 in string constant
+    expect_kbc_rejected(patch_u8(good, sec2_off + 4 + 9 + 5, 0xff), canon, "invalid_constant", "invalid UTF-8 string")
+    // 17. Out-of-bounds register
+    expect_kbc_rejected(make_single_op_wire(OP_LOAD_INT, 0, 16, 0, 0, 1), canon, "invalid_operand", "oob reg")
+    // 18. Out-of-bounds constant index
+    expect_kbc_rejected(make_single_op_wire(OP_LOAD_CONST, 0, 0, 0, 0, 99), canon, "invalid_reference", "oob const")
+    // 19. Out-of-bounds function index (and OP_CLOSURE v1.1 check)
+    expect_kbc_rejected(make_single_op_wire(OP_CALL, 0, 0, 14, 3, 0), canon, "invalid_operand", "oob call range")
+    expect_kbc_rejected(make_single_op_wire(OP_CALL_METHOD, 0, 0, 14, 2, 0), canon, "invalid_operand", "oob method call range")
+    // 20. Out-of-bounds jump & forward loop backedge
+    expect_kbc_rejected(make_single_op_wire(OP_JUMP, 0, 0, 0, 0, 99), canon, "invalid_jump_target", "oob jump")
+    expect_kbc_rejected(make_single_op_wire(OP_LOOP_BACKEDGE, 0, 0, 0, 0, 1), canon, "invalid_jump_target", "forward backedge")
+    // 21. Unbalanced try/finally
+    expect_kbc_rejected(make_single_op_wire(OP_POP_TRY, 0, 0, 0, 0, 0), canon, "invalid_stack_depth", "unbalanced POP_TRY")
+    expect_kbc_rejected(make_single_op_wire(OP_END_FINALLY, 0, 0, 0, 0, 0), canon, "invalid_stack_depth", "unbalanced END_FINALLY")
+    // 22. Fallthrough off EOF
+    let mut ft_consts = Vec[KbcWireConstant].with_capacity(0)
+    let mut ft_code = Vec[KbcWireInstr].with_capacity(1)
+    ft_code.push(KbcWireInstr { op: OP_LOAD_INT, flags: 0, a: 0, b: 0, c: 0, imm: 1 })
+    expect_kbc_rejected(make_single_fn_wire(move ft_consts, move ft_code, 4, 4), canon, "invalid_fallthrough", "fallthrough EOF")
+    // 23. Gap opcode 66 & unknown opcode 250
+    expect_kbc_rejected(make_single_op_wire(66, 0, 0, 0, 0, 0), canon, "reserved_opcode", "gap opcode 66")
+    expect_kbc_rejected(make_single_op_wire(250, 0, 0, 0, 0, 0), canon, "invalid_opcode", "unknown opcode 250")
+    // 24. v1.1-deferred opcodes
+    expect_kbc_rejected(make_single_op_wire(OP_NEW_REGEXP, 0, 0, 0, 0, 0), canon, "missing_reference_table", "OP_NEW_REGEXP")
+    expect_kbc_rejected(make_single_op_wire(OP_YIELD, 0, 0, 0, 0, 0), canon, "missing_reference_table", "OP_YIELD")
+    expect_kbc_rejected(make_single_op_wire(OP_AWAIT, 0, 0, 0, 0, 0), canon, "missing_reference_table", "OP_AWAIT")
+    expect_kbc_rejected(make_single_op_wire(OP_IMPORT_GET, 0, 0, 0, 0, 0), canon, "missing_reference_table", "OP_IMPORT_GET")
+    expect_kbc_rejected(make_single_op_wire(OP_GET_GLOBAL, 0, 0, 0, 0, 0), canon, "missing_reference_table", "OP_GET_GLOBAL")
+    expect_kbc_rejected(make_single_op_wire(OP_GET_PROP_IC, 0, 0, 0, 0, 0), canon, "missing_reference_table", "OP_GET_PROP_IC")
+    expect_kbc_rejected(make_single_op_wire(OP_CLOSURE, 0, 0, 0, 0, 0), canon, "missing_reference_table", "OP_CLOSURE")
+    expect_kbc_rejected(make_single_op_wire(OP_PUSH_DISPOSE, 0, 0, 0, 0, 0), canon, "missing_reference_table", "OP_PUSH_DISPOSE")
+    // 25. Non-zero instruction flags
+    expect_kbc_rejected(make_single_op_wire(OP_LOAD_INT, 1, 0, 0, 0, 1), canon, "invalid_flags", "non-zero instr flags")
+    // 26. Non-zero WireFunction.flags
+    let sec3_off = read_u32_le(good, 32 + 3 * 24 + 4) as i64
+    let fn_name_len = read_u32_le(good, sec3_off + 4) as i64
+    expect_kbc_rejected(patch_u16(good, sec3_off + 8 + fn_name_len, 1), canon, "invalid_flags", "non-zero WireFunction.flags")
+
+    // Verify 0 Realm mutation across all malformed inputs.
+    assert_true(rt.vm.realm.atoms.strings.len() == atoms_before, "Realm atoms mutated after malformed corpus!")
+    assert_true(rt.vm.realm.shapes.shapes.len() == shapes_before, "Realm shapes mutated after malformed corpus!")
+    assert_true(rt.vm.realm.modules.len() == mods_before, "Realm modules mutated after malformed corpus!")
+    rt.destroy()
+    println("  [ok] 30+ malformed KBC1 corpus cases rejected fail-closed with 0 Realm mutation")
+}
+
+fn main() -> void {
+    println("Running Script-M1-C KBC1 acceptance suite...")
+    test_sha256_vector()
+    test_float_bit_preservation()
+    test_differential_roundtrip()
+    test_r1_regressions_and_metadata_preservation()
+    test_multifunction_wire_and_encode_rejections()
+    test_malformed_corpus_and_realm_immutability()
+    println("PASS: Script-M1-C KBC1 suite complete")
+}

@@ -1,16 +1,13 @@
 //! Canonical KBC1 bytecode model, versions, resource bounds, and errors.
+//! Ported to pure Kova 0.5.2 (`std.bytes.Bytes` + `builtin.bitcast`, zero
+//! legacy `ByteBuffer`, zero `extern "c"` math, zero experimental `std.crypto`).
 
 package bytecode.wire_format
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
-import std.crypto.{sha256_hex_bytes_buf}
-import std.math.{abs_f64, is_inf, is_nan}
+import std.math.{is_nan}
 import std.text.{byte_at, byte_len}
-
-extern "c" fn ilogb(value: f64) -> i32
-extern "c" fn scalbn(value: f64, exponent: i32) -> f64
-extern "c" fn copysign(magnitude: f64, sign: f64) -> f64
 
 pub const MAGIC_BYTE_0: u8 = 0x4b
 pub const MAGIC_BYTE_1: u8 = 0x42
@@ -57,6 +54,188 @@ pub const HARD_MAX_CONSTANTS: i64 = 1000000
 pub const HARD_MAX_FUNCTIONS: i64 = 65535
 pub const HARD_MAX_INSTRUCTIONS: i64 = 8000000
 
+// Pure-Kova FIPS 180-4 SHA-256 helper (no experimental `std.crypto` dependency).
+fn sha256_rotr(x: u32, n: u32) -> u32 {
+    return (x >> n) | (x << (32 - n))
+}
+
+fn sha256_k(i: i64) -> u32 {
+    if i == 0 { return 0x428a2f98 }
+    if i == 1 { return 0x71374491 }
+    if i == 2 { return 0xb5c0fbcf }
+    if i == 3 { return 0xe9b5dba5 }
+    if i == 4 { return 0x3956c25b }
+    if i == 5 { return 0x59f111f1 }
+    if i == 6 { return 0x923f82a4 }
+    if i == 7 { return 0xab1c5ed5 }
+    if i == 8 { return 0xd807aa98 }
+    if i == 9 { return 0x12835b01 }
+    if i == 10 { return 0x243185be }
+    if i == 11 { return 0x550c7dc3 }
+    if i == 12 { return 0x72be5d74 }
+    if i == 13 { return 0x80deb1fe }
+    if i == 14 { return 0x9bdc06a7 }
+    if i == 15 { return 0xc19bf174 }
+    if i == 16 { return 0xe49b69c1 }
+    if i == 17 { return 0xefbe4786 }
+    if i == 18 { return 0x0fc19dc6 }
+    if i == 19 { return 0x240ca1cc }
+    if i == 20 { return 0x2de92c6f }
+    if i == 21 { return 0x4a7484aa }
+    if i == 22 { return 0x5cb0a9dc }
+    if i == 23 { return 0x76f988da }
+    if i == 24 { return 0x983e5152 }
+    if i == 25 { return 0xa831c66d }
+    if i == 26 { return 0xb00327c8 }
+    if i == 27 { return 0xbf597fc7 }
+    if i == 28 { return 0xc6e00bf3 }
+    if i == 29 { return 0xd5a79147 }
+    if i == 30 { return 0x06ca6351 }
+    if i == 31 { return 0x14292967 }
+    if i == 32 { return 0x27b70a85 }
+    if i == 33 { return 0x2e1b2138 }
+    if i == 34 { return 0x4d2c6dfc }
+    if i == 35 { return 0x53380d13 }
+    if i == 36 { return 0x650a7354 }
+    if i == 37 { return 0x766a0abb }
+    if i == 38 { return 0x81c2c92e }
+    if i == 39 { return 0x92722c85 }
+    if i == 40 { return 0xa2bfe8a1 }
+    if i == 41 { return 0xa81a664b }
+    if i == 42 { return 0xc24b8b70 }
+    if i == 43 { return 0xc76c51a3 }
+    if i == 44 { return 0xd192e819 }
+    if i == 45 { return 0xd6990624 }
+    if i == 46 { return 0xf40e3585 }
+    if i == 47 { return 0x106aa070 }
+    if i == 48 { return 0x19a4c116 }
+    if i == 49 { return 0x1e376c08 }
+    if i == 50 { return 0x2748774c }
+    if i == 51 { return 0x34b0bcb5 }
+    if i == 52 { return 0x391c0cb3 }
+    if i == 53 { return 0x4ed8aa4a }
+    if i == 54 { return 0x5b9cca4f }
+    if i == 55 { return 0x682e6ff3 }
+    if i == 56 { return 0x748f82ee }
+    if i == 57 { return 0x78a5636f }
+    if i == 58 { return 0x84c87814 }
+    if i == 59 { return 0x8cc70208 }
+    if i == 60 { return 0x90befffa }
+    if i == 61 { return 0xa4506ceb }
+    if i == 62 { return 0xbef9a3f7 }
+    return 0xc67178f2
+}
+
+pub fn sha256_hex_bytes(source: Bytes) -> String {
+    let input = source.as_slice()
+    let n = input.len()
+    let mut padded = Vec[u8].with_capacity(((n + 9 + 63) / 64) * 64)
+    let mut i = 0
+    while i < n {
+        padded.push(input[i])
+        i += 1
+    }
+    padded.push(0x80)
+    while (padded.len() % 64) != 56 {
+        padded.push(0)
+    }
+    let bit_len = (n as u64) * 8
+    let mut bi: u64 = 0
+    while bi < 8 {
+        padded.push(((bit_len >> ((7 - bi) * 8)) & 0xff) as u8)
+        bi += 1
+    }
+
+    let mut h0: u32 = 0x6a09e667
+    let mut h1: u32 = 0xbb67ae85
+    let mut h2: u32 = 0x3c6ef372
+    let mut h3: u32 = 0xa54ff53a
+    let mut h4: u32 = 0x510e527f
+    let mut h5: u32 = 0x9b05688c
+    let mut h6: u32 = 0x1f83d9ab
+    let mut h7: u32 = 0x5be0cd19
+
+    let mut w = Vec[u32].with_capacity(64)
+    let mut wi = 0
+    while wi < 64 {
+        w.push(0)
+        wi += 1
+    }
+    let p = padded.as_slice()
+    let mut off = 0
+    while off < p.len() {
+        let mut t = 0
+        while t < 16 {
+            let j = off + t * 4
+            let word = ((p[j] as u32) << 24) | ((p[j + 1] as u32) << 16) |
+                ((p[j + 2] as u32) << 8) | (p[j + 3] as u32)
+            let _ = w.set(t, word)
+            t += 1
+        }
+        while t < 64 {
+            let w15 = w.as_slice()[t - 15]
+            let w2 = w.as_slice()[t - 2]
+            let s0 = sha256_rotr(w15, 7) ^ sha256_rotr(w15, 18) ^ (w15 >> 3)
+            let s1 = sha256_rotr(w2, 17) ^ sha256_rotr(w2, 19) ^ (w2 >> 10)
+            let next = w.as_slice()[t - 16].wrapping_add(s0).wrapping_add(w.as_slice()[t - 7]).wrapping_add(s1)
+            let _ = w.set(t, next)
+            t += 1
+        }
+        let mut a = h0
+        let mut b = h1
+        let mut c = h2
+        let mut d = h3
+        let mut e = h4
+        let mut f = h5
+        let mut g = h6
+        let mut hh = h7
+        t = 0
+        while t < 64 {
+            let big_s1 = sha256_rotr(e, 6) ^ sha256_rotr(e, 11) ^ sha256_rotr(e, 25)
+            let ch = (e & f) ^ ((~e) & g)
+            let temp1 = hh.wrapping_add(big_s1).wrapping_add(ch).wrapping_add(sha256_k(t)).wrapping_add(w.as_slice()[t])
+            let big_s0 = sha256_rotr(a, 2) ^ sha256_rotr(a, 13) ^ sha256_rotr(a, 22)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let temp2 = big_s0.wrapping_add(maj)
+            hh = g
+            g = f
+            f = e
+            e = d.wrapping_add(temp1)
+            d = c
+            c = b
+            b = a
+            a = temp1.wrapping_add(temp2)
+            t += 1
+        }
+        h0 = h0.wrapping_add(a)
+        h1 = h1.wrapping_add(b)
+        h2 = h2.wrapping_add(c)
+        h3 = h3.wrapping_add(d)
+        h4 = h4.wrapping_add(e)
+        h5 = h5.wrapping_add(f)
+        h6 = h6.wrapping_add(g)
+        h7 = h7.wrapping_add(hh)
+        off += 64
+    }
+
+    let mut out = Bytes.with_capacity(64)
+    let words = [h0, h1, h2, h3, h4, h5, h6, h7]
+    let mut k = 0
+    while k < 8 {
+        let val = words[k]
+        let mut s: u32 = 28
+        while true {
+            let nib = ((val >> s) & 0x0f) as u8
+            let _ = out.push_byte(if nib < 10 { (48 + nib) as u8 } else { (87 + nib) as u8 })
+            if s == 0 { break }
+            s -= 4
+        }
+        k += 1
+    }
+    return out.to_str() catch { "" }
+}
+
+@derive(PartialEq, Eq)
 pub enum WireError {
     BadMagic,
     UnsupportedVersion,
@@ -107,6 +286,7 @@ impl WireError {
     }
 }
 
+@derive(BitwiseCopy)
 pub struct DecodePolicy {
     pub max_file_bytes: i64,
     pub max_constants: i64,
@@ -134,21 +314,19 @@ pub struct SourceIdentity {
 }
 
 impl SourceIdentity {
-    pub fn from_source(uri: String, source: ByteBuffer) -> Result[SourceIdentity, WireError] {
+    pub fn from_source(uri: String, source: Bytes) -> Result[SourceIdentity, WireError] {
         if !valid_uri(uri) {
             return Err(WireError.InvalidUri)
         }
-        let digest = sha256_hex_bytes_buf(source)
         let length = source.len() as u64
         if length > MAX_SOURCE_LENGTH {
             return Err(WireError.LimitExceeded)
         }
-        return Ok(SourceIdentity { uri: uri, sha256_hex: digest, source_length: length })
+        return Ok(SourceIdentity { uri: uri, sha256_hex: sha256_hex_bytes(source), source_length: length })
     }
 
     pub fn from_text(uri: String, source: String) -> Result[SourceIdentity, WireError] {
-        let bytes = ByteBuffer.from_str(source) catch { return Err(WireError.OutOfMemory) }
-        defer bytes.destroy()
+        let bytes = Bytes.from_str(source) catch { return Err(WireError.OutOfMemory) }
         return SourceIdentity.from_source(uri, bytes)
     }
 
@@ -169,14 +347,15 @@ impl SourceIdentity {
         return Ok(SourceIdentity { uri: uri, sha256_hex: sha256_hex, source_length: source_length })
     }
 
-    pub fn matches(self, source: ByteBuffer) -> bool {
-        if source.len() as u64 != self.source_length {
+    pub fn matches(self, source: Bytes) -> bool {
+        if (source.len() as u64) != self.source_length {
             return false
         }
-        return sha256_hex_bytes_buf(source) == self.sha256_hex
+        return sha256_hex_bytes(source) == self.sha256_hex
     }
 }
 
+@derive(BitwiseCopy)
 pub struct ResourceLimits {
     pub max_stack: u32,
     pub max_locals: u32,
@@ -205,10 +384,10 @@ impl ResourceLimits {
         if self.max_locals > MAX_LOCALS_LIMIT {
             return Err(WireError.InvalidLimits)
         }
-        if self.max_constants as i64 > HARD_MAX_CONSTANTS {
+        if (self.max_constants as i64) > HARD_MAX_CONSTANTS {
             return Err(WireError.InvalidLimits)
         }
-        if self.max_instructions as i64 > HARD_MAX_INSTRUCTIONS {
+        if (self.max_instructions as i64) > HARD_MAX_INSTRUCTIONS {
             return Err(WireError.InvalidLimits)
         }
         if self.max_recursion == 0 || self.max_recursion > MAX_RECURSION_LIMIT {
@@ -261,6 +440,7 @@ impl Constant {
     }
 }
 
+@derive(BitwiseCopy)
 pub struct Instruction {
     pub opcode: u8,
     pub flags: u8,
@@ -277,7 +457,7 @@ impl Instruction {
 
     pub fn same_as(self, other: Instruction) -> bool {
         return self.opcode == other.opcode && self.flags == other.flags &&
-        self.a == other.a && self.b == other.b && self.c == other.c && self.imm == other.imm
+            self.a == other.a && self.b == other.b && self.c == other.c && self.imm == other.imm
     }
 }
 
@@ -296,7 +476,7 @@ impl WireFunction {
         param_count: u32,
         local_count: u32,
         max_stack: u32,
-        code: Vec[Instruction],
+        move code: Vec[Instruction],
     ) -> WireFunction {
         return WireFunction {
             name: name,
@@ -310,13 +490,15 @@ impl WireFunction {
 
     pub fn same_as(self, other: WireFunction) -> bool {
         if self.name != other.name || self.flags != other.flags ||
-        self.param_count != other.param_count || self.local_count != other.local_count ||
-        self.max_stack != other.max_stack || self.code.len() != other.code.len() {
+            self.param_count != other.param_count || self.local_count != other.local_count ||
+            self.max_stack != other.max_stack || self.code.len() != other.code.len() {
             return false
         }
+        let sc = self.code.as_slice()
+        let oc = other.code.as_slice()
         let mut index = 0
-        while index < self.code.len() {
-            if !self.code.iter_get(index).same_as(other.code.iter_get(index)) {
+        while index < sc.len() {
+            if !sc[index].same_as(oc[index]) {
                 return false
             }
             index += 1
@@ -325,7 +507,6 @@ impl WireFunction {
     }
 
     pub fn destroy(self) -> void {
-        self.code.destroy()
     }
 }
 
@@ -340,8 +521,8 @@ impl BytecodeModule {
     pub fn create(
         source: SourceIdentity,
         limits: ResourceLimits,
-        constants: Vec[Constant],
-        functions: Vec[WireFunction],
+        move constants: Vec[Constant],
+        move functions: Vec[WireFunction],
     ) -> BytecodeModule {
         return BytecodeModule {
             source: source,
@@ -353,31 +534,35 @@ impl BytecodeModule {
 
     pub fn same_as(self, other: BytecodeModule) -> bool {
         if self.source.uri != other.source.uri ||
-        self.source.sha256_hex != other.source.sha256_hex ||
-        self.source.source_length != other.source.source_length {
+            self.source.sha256_hex != other.source.sha256_hex ||
+            self.source.source_length != other.source.source_length {
             return false
         }
         if self.limits.max_stack != other.limits.max_stack ||
-        self.limits.max_locals != other.limits.max_locals ||
-        self.limits.max_constants != other.limits.max_constants ||
-        self.limits.max_instructions != other.limits.max_instructions ||
-        self.limits.max_recursion != other.limits.max_recursion ||
-        self.limits.max_memory_bytes != other.limits.max_memory_bytes {
+            self.limits.max_locals != other.limits.max_locals ||
+            self.limits.max_constants != other.limits.max_constants ||
+            self.limits.max_instructions != other.limits.max_instructions ||
+            self.limits.max_recursion != other.limits.max_recursion ||
+            self.limits.max_memory_bytes != other.limits.max_memory_bytes {
             return false
         }
-        if self.constants.len() != other.constants.len() || self.functions.len() != other.functions.len() {
+        let sc = self.constants.as_slice()
+        let oc = other.constants.as_slice()
+        let sf = self.functions.as_slice()
+        let of = other.functions.as_slice()
+        if sc.len() != oc.len() || sf.len() != of.len() {
             return false
         }
         let mut index = 0
-        while index < self.constants.len() {
-            if !self.constants.iter_get(index).same_as(other.constants.iter_get(index)) {
+        while index < sc.len() {
+            if !sc[index].same_as(oc[index]) {
                 return false
             }
             index += 1
         }
         index = 0
-        while index < self.functions.len() {
-            if !self.functions.iter_get(index).same_as(other.functions.iter_get(index)) {
+        while index < sf.len() {
+            if !sf[index].same_as(of[index]) {
                 return false
             }
             index += 1
@@ -386,15 +571,6 @@ impl BytecodeModule {
     }
 
     pub fn destroy(self) -> void {
-        let functions = self.functions
-        let constants = self.constants
-        let mut index = 0
-        while index < functions.len() {
-            functions.iter_get(index).destroy()
-            index += 1
-        }
-        functions.destroy()
-        constants.destroy()
     }
 }
 
@@ -421,7 +597,7 @@ pub fn valid_sha256_hex(text: String) -> bool {
     let mut index = 0
     while index < byte_len(text) {
         let ch = byte_at(text, index)
-        if ! ((ch >= 48 && ch <= 57) || (ch >= 97 && ch <= 102)) {
+        if !((ch >= 48 && ch <= 57) || (ch >= 97 && ch <= 102)) {
             return false
         }
         index += 1
@@ -433,44 +609,9 @@ pub fn f64_to_bits(value: f64) -> u64 {
     if is_nan(value) {
         return CANONICAL_NAN_BITS
     }
-    let negative = unsafe { copysign(1.0, value) } < 0.0
-    let sign_bit: u64 = if negative { (1 as u64) << 63 } else { 0 }
-    if value == 0.0 {
-        return sign_bit
-    }
-    if is_inf(value) {
-        return sign_bit | (0x7ff0000000000000 as u64)
-    }
-    let magnitude = abs_f64(value)
-    let exponent = unsafe { ilogb(magnitude) }
-    if exponent < -1022 {
-        let subnormal = (unsafe { scalbn(magnitude, 1074) }) as u64
-        return sign_bit | (subnormal & 0x000fffffffffffff)
-    }
-    let scaled = unsafe { scalbn(magnitude, 52 - exponent) }
-    let mantissa = (scaled as u64) & 0x000fffffffffffff
-    let exponent_bits = ((exponent + 1023) as u64) & 0x7ff
-    return sign_bit | (exponent_bits << 52) | mantissa
+    return builtin.bitcast[u64](value)
 }
 
 pub fn bits_to_f64(bits: u64) -> f64 {
-    let sign = if (bits >> 63) != 0 { -1.0 } else { 1.0 }
-    let exponent_bits = ((bits >> 52) & 0x7ff) as i32
-    let mantissa = bits & 0x000fffffffffffff
-    if exponent_bits == 0x7ff {
-        if mantissa != 0 {
-            return 0.0 / 0.0
-        }
-        return unsafe { copysign(1.0 / 0.0, sign) }
-    }
-    if exponent_bits == 0 {
-        if mantissa == 0 {
-            return unsafe { copysign(0.0, sign) }
-        }
-        let magnitude = unsafe { scalbn(mantissa as f64, -1074) }
-        return unsafe { copysign(magnitude, sign) }
-    }
-    let full_mantissa = mantissa | ((1 as u64) << 52)
-    let magnitude = unsafe { scalbn(full_mantissa as f64, exponent_bits - 1075) }
-    return unsafe { copysign(magnitude, sign) }
+    return builtin.bitcast[f64](bits)
 }

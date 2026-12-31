@@ -1,0 +1,1419 @@
+//! Canonical opcode-driven fail-closed semantic verifier for KBC1 v1.0 wire
+//! modules and in-memory `ScriptModule`s.
+//!
+//! Uses `x/script/opcode.kova` (`opcode_desc(op)`, operand roles, masks,
+//! `implicit_range_kind`, `extra_flags`, `cf_flags`, `kbc_v1_0`) as the SOLE
+//! opcode authority — zero duplicated opcode tables.
+
+package x.script
+
+import atom
+import kbc_wire
+import m1_module_types
+import opcode
+import value
+import std.bytes.{Bytes}
+import std.collections.{HashMap, HashSet, Vec}
+import std.fmt.{fmt_i64}
+import std.hash.{Hash, Hasher}
+import std.text.{byte_len}
+
+const KBC_NO_REG: u16 = 65535
+const KBC_MAX_CTRL_DEPTH: i64 = 65535
+const KBC_DATA_PROP_ATTR_MASK: i64 = 7
+const KBC_HARD_MAX_REGISTERS: i64 = 65536
+const KBC_HARD_MAX_UPVALUES: i64 = 65536
+const KBC_HARD_MAX_HANDLERS: i64 = 8000000
+const KBC_HARD_MAX_ATOMS: i64 = 1000000
+const KBC_HARD_MAX_IMPORTS: i64 = 1000000
+const KBC_HARD_MAX_EXPORTS: i64 = 1000000
+const KBC_HARD_MAX_IC_SLOTS: i64 = 65535
+const KBC_HARD_MAX_CLOSURE_DEPTH: i64 = 65535
+const KBC_HARD_MAX_FN_INSNS: i64 = 1000000
+const KBC_MAX_SECTIONS: i64 = 5
+
+fn verr(code: String, message: String, fi: i64, ii: i64) -> ModuleVerifyError {
+    return ModuleVerifyError {
+        code: code,
+        message: message,
+        function: fi,
+        instruction: ii,
+        byte_offset: -1,
+    }
+}
+
+fn validate_verify_limits(limits: VerifyLimits) -> Result[void, ModuleVerifyError] {
+    if limits.max_file_bytes <= 0 || limits.max_file_bytes > KBC_HARD_MAX_FILE_BYTES {
+        return Err(verr("invalid_limits", "max_file_bytes must be in 1..=67108864", -1, -1))
+    }
+    if limits.max_sections < 0 || limits.max_sections > KBC_MAX_SECTIONS {
+        return Err(verr("invalid_limits", "max_sections must be in 0..=5", -1, -1))
+    }
+    if limits.max_constants < 0 || limits.max_constants > KBC_HARD_MAX_CONSTANTS {
+        return Err(verr("invalid_limits", "max_constants exceeds hard cap", -1, -1))
+    }
+    if limits.max_functions < 0 || limits.max_functions > KBC_HARD_MAX_FUNCTIONS {
+        return Err(verr("invalid_limits", "max_functions exceeds hard cap", -1, -1))
+    }
+    if limits.max_instructions < 0 || limits.max_instructions > KBC_HARD_MAX_INSTRUCTIONS {
+        return Err(verr("invalid_limits", "max_instructions exceeds hard cap", -1, -1))
+    }
+    if limits.max_function_instructions <= 0 ||
+        limits.max_function_instructions > KBC_HARD_MAX_FN_INSNS ||
+        limits.max_function_instructions > limits.max_instructions {
+        return Err(verr("invalid_limits", "max_function_instructions is invalid", -1, -1))
+    }
+    if limits.max_stack <= 0 || limits.max_stack > (KBC_MAX_STACK_LIMIT as i64) {
+        return Err(verr("invalid_limits", "max_stack exceeds hard cap", -1, -1))
+    }
+    if limits.max_locals < 0 || limits.max_locals > (KBC_MAX_LOCALS_LIMIT as i64) {
+        return Err(verr("invalid_limits", "max_locals exceeds hard cap", -1, -1))
+    }
+    if limits.max_registers <= 0 || limits.max_registers > KBC_HARD_MAX_REGISTERS {
+        return Err(verr("invalid_limits", "max_registers exceeds hard cap", -1, -1))
+    }
+    if limits.max_upvalues < 0 || limits.max_upvalues > KBC_HARD_MAX_UPVALUES {
+        return Err(verr("invalid_limits", "max_upvalues exceeds hard cap", -1, -1))
+    }
+    if limits.max_exception_handlers < 0 || limits.max_exception_handlers > KBC_HARD_MAX_HANDLERS {
+        return Err(verr("invalid_limits", "max_exception_handlers exceeds hard cap", -1, -1))
+    }
+    if limits.max_atoms < 0 || limits.max_atoms > KBC_HARD_MAX_ATOMS {
+        return Err(verr("invalid_limits", "max_atoms exceeds hard cap", -1, -1))
+    }
+    if limits.max_imports < 0 || limits.max_imports > KBC_HARD_MAX_IMPORTS {
+        return Err(verr("invalid_limits", "max_imports exceeds hard cap", -1, -1))
+    }
+    if limits.max_exports < 0 || limits.max_exports > KBC_HARD_MAX_EXPORTS {
+        return Err(verr("invalid_limits", "max_exports exceeds hard cap", -1, -1))
+    }
+    if limits.max_ic_slots < 0 || limits.max_ic_slots > KBC_HARD_MAX_IC_SLOTS {
+        return Err(verr("invalid_limits", "max_ic_slots exceeds hard cap", -1, -1))
+    }
+    if limits.max_recursion <= 0 || limits.max_recursion > (KBC_MAX_RECURSION_LIMIT as i64) {
+        return Err(verr("invalid_limits", "max_recursion exceeds hard cap", -1, -1))
+    }
+    if limits.max_closure_depth < 0 || limits.max_closure_depth > KBC_HARD_MAX_CLOSURE_DEPTH {
+        return Err(verr("invalid_limits", "max_closure_depth exceeds hard cap", -1, -1))
+    }
+    return Ok(void)
+}
+
+@derive(BitwiseCopy)
+struct VClosureEdge {
+    parent: i64,
+    child: i64,
+}
+
+fn check_reg_idx(reg_count: i64, local_count: i64, max_stack: i64, reg: i64, fi: i64, ii: i64) -> Result[void, ModuleVerifyError] {
+    if reg < 0 || reg >= reg_count {
+        return Err(verr("invalid_operand", "register " + fmt_i64(reg) + " outside frame size " + fmt_i64(reg_count), fi, ii))
+    }
+    if reg >= local_count {
+        if reg - local_count >= max_stack {
+            return Err(verr("invalid_operand", "register " + fmt_i64(reg) + " exceeds declared max_stack", fi, ii))
+        }
+    }
+    return Ok(void)
+}
+
+fn check_reg_range(reg_count: i64, local_count: i64, max_stack: i64, start: i64, count: i64, fi: i64, ii: i64) -> Result[void, ModuleVerifyError] {
+    if count < 0 || start < 0 || (count > 0 && start > reg_count - count) {
+        return Err(verr("invalid_operand", "register range starting at " + fmt_i64(start) + " count " + fmt_i64(count) + " exceeds frame", fi, ii))
+    }
+    if count == 0 {
+        return Ok(void)
+    }
+    check_reg_idx(reg_count, local_count, max_stack, start, fi, ii)?
+    return check_reg_idx(reg_count, local_count, max_stack, start + count - 1, fi, ii)
+}
+
+fn check_role_value(
+    role: u8,
+    val: i64,
+    is_wire: bool,
+    atoms_len: i64,
+    consts_len: i64,
+    funcs_len: i64,
+    code_len: i64,
+    reg_count: i64,
+    local_count: i64,
+    max_stack: i64,
+    upval_count: i64,
+    total_ic_slots: i64,
+    mut used_ic_slots: HashSet[i64],
+    op: u8,
+    fi: i64,
+    ii: i64,
+) -> Result[void, ModuleVerifyError] {
+    if role == OPROLE_NONE || role == OPROLE_INT || role == OPROLE_COUNT {
+        return Ok(void)
+    }
+    if role == OPROLE_REG {
+        return check_reg_idx(reg_count, local_count, max_stack, val, fi, ii)
+    }
+    if role == OPROLE_REG_OR_NONE {
+        if val == (KBC_NO_REG as i64) { return Ok(void) }
+        return check_reg_idx(reg_count, local_count, max_stack, val, fi, ii)
+    }
+    if role == OPROLE_CONST {
+        if val < 0 || val >= consts_len {
+            return Err(verr("invalid_reference", "constant index " + fmt_i64(val) + " out of range", fi, ii))
+        }
+        return Ok(void)
+    }
+    if role == OPROLE_ATOM {
+        if is_wire || atoms_len < 0 {
+            return Err(verr("missing_reference_table", "opcode requires atom table absent from KBC1 v1.0", fi, ii))
+        }
+        if val < 0 || val > 4294967295 || val >= atoms_len {
+            return Err(verr("invalid_reference", "atom index " + fmt_i64(val) + " out of range", fi, ii))
+        }
+        return Ok(void)
+    }
+    if role == OPROLE_FUNC {
+        if val < 0 || val >= funcs_len {
+            return Err(verr("invalid_reference", "function index " + fmt_i64(val) + " out of range", fi, ii))
+        }
+        return Ok(void)
+    }
+    if role == OPROLE_UPVAL {
+        if is_wire {
+            return Err(verr("missing_reference_table", "upvalue opcode requires metadata absent from KBC1 v1.0", fi, ii))
+        }
+        if val < 0 || val >= upval_count {
+            return Err(verr("invalid_upvalue", "upvalue index " + fmt_i64(val) + " out of range", fi, ii))
+        }
+        return Ok(void)
+    }
+    if role == OPROLE_IC {
+        if val == (KBC_NO_REG as i64) { return Ok(void) }
+        if is_wire || total_ic_slots < 0 {
+            return Err(verr("missing_reference_table", "inline-cache slot requires metadata absent from KBC1 v1.0", fi, ii))
+        }
+        if val < 0 || val >= total_ic_slots {
+            return Err(verr("invalid_inline_cache", "inline-cache slot " + fmt_i64(val) + " out of range", fi, ii))
+        }
+        if !used_ic_slots.insert(val) {
+            return Err(verr("invalid_inline_cache", "inline-cache slot " + fmt_i64(val) + " reused", fi, ii))
+        }
+        return Ok(void)
+    }
+    if role == OPROLE_SUBOP {
+        if op == OP_BINARY {
+            if val < 0 || val > (BIN_INSTANCEOF as i64) {
+                return Err(verr("invalid_operand", "binary sub-opcode out of range", fi, ii))
+            }
+            return Ok(void)
+        }
+        if op == OP_UNARY {
+            if val < (UN_NEG as i64) || val > (UN_VOID as i64) {
+                return Err(verr("invalid_operand", "unary sub-opcode out of range", fi, ii))
+            }
+            return Ok(void)
+        }
+        return Err(verr("invalid_operand", "unexpected sub-opcode role", fi, ii))
+    }
+    if role == OPROLE_JUMP {
+        if val < 0 || val >= code_len {
+            return Err(verr("invalid_jump_target", "jump target " + fmt_i64(val) + " outside [0, " + fmt_i64(code_len) + ")", fi, ii))
+        }
+        return Ok(void)
+    }
+    if role == OPROLE_FLAGS {
+        if op == OP_DEFINE_PROP {
+            if (val & ~KBC_DATA_PROP_ATTR_MASK) != 0 {
+                return Err(verr("invalid_operand", "OP_DEFINE_PROP attribute bits outside mask 0x7", fi, ii))
+            }
+            return Ok(void)
+        }
+        if op == OP_DEFINE_ACCESSOR {
+            if val != 0 && val != 1 {
+                return Err(verr("invalid_operand", "OP_DEFINE_ACCESSOR mode must be 0 or 1", fi, ii))
+            }
+            return Ok(void)
+        }
+        return Ok(void)
+    }
+    if role == OPROLE_HANDLER_TARGET_OR_NONE {
+        if val == (KBC_NO_REG as i64) { return Ok(void) }
+        if val < 0 || val >= code_len {
+            return Err(verr("invalid_handler", "handler target " + fmt_i64(val) + " outside [0, " + fmt_i64(code_len) + ")", fi, ii))
+        }
+        return Ok(void)
+    }
+    if role == OPROLE_DEPTH {
+        if op == OP_RUN_DISPOSE && (val < 0 || val > KBC_HARD_MAX_HANDLERS) {
+            return Err(verr("invalid_stack_depth", "dispose depth target out of range", fi, ii))
+        }
+        return Ok(void)
+    }
+    if role == OPROLE_BOOL_IMM {
+        if val != 0 && val != 1 {
+            return Err(verr("invalid_operand", "boolean operand must be 0 or 1", fi, ii))
+        }
+        return Ok(void)
+    }
+    return Err(verr("invalid_opcode", "unrecognized operand role", fi, ii))
+}
+
+fn feature_bits_for_opcode(desc: OpcodeDesc) -> u32 {
+    let op = desc.op
+    if op == OP_YIELD { return KBC_FEAT_GENERATORS }
+    if op == OP_AWAIT || op == OP_GET_ASYNC_ITER { return KBC_FEAT_ASYNC }
+    if op == OP_PUSH_DISPOSE || op == OP_RUN_DISPOSE || op == OP_PUSH_ITER_CLOSE { return KBC_FEAT_DISPOSAL }
+    if op == OP_IMPORT_GET { return KBC_FEAT_ESM }
+    if op == OP_CLOSURE || op == OP_GET_UPVAL || op == OP_SET_UPVAL || op == OP_CLOSE_UPVALS {
+        return KBC_FEAT_CLOSURES
+    }
+    if op == OP_PUSH_TRY || op == OP_POP_TRY || op == OP_END_FINALLY || op == OP_JUMP_UNWIND {
+        return KBC_FEAT_SYNC_TRY
+    }
+    if op == OP_NEW_OBJ || op == OP_NEW_ARR || op == OP_ARR_PUSH || op == OP_ARR_SPREAD ||
+        op == OP_OBJ_SPREAD || op == OP_COPY_DATA_PROPS || op == OP_DEFINE_PROP ||
+        op == OP_DEFINE_ACCESSOR || op == OP_GET_ELEM || op == OP_SET_ELEM ||
+        op == OP_DELETE_ELEM || op == OP_CLASS_EXTENDS || op == OP_SET_HOME_OBJ {
+        return KBC_FEAT_OBJECTS
+    }
+    if !desc.kbc_v1_0 {
+        return KBC_FEAT_CLOSURES
+    }
+    return KBC_FEAT_CORE
+}
+
+// ============================================================================
+// Control-flow & balanced try/catch/finally/dispose verifier (CFG stage 4).
+// Driven directly by `opcode_desc(op).cf_flags`.
+// ============================================================================
+
+@derive(BitwiseCopy)
+struct KbcCfgState {
+    handler: i64,
+    dispose_depth: i64,
+}
+
+@derive(BitwiseCopy, PartialEq, Eq)
+pub struct KbcCfgHandlerKey {
+    parent: i64,
+    dispose_base: i64,
+    finally_handler: i64,
+    pending_finally_pc: u16,
+    catch_pc: u16,
+    catch_reg: u16,
+    iterator_reg: i64,
+    iterator_async_reg: u16,
+}
+
+impl Hash for KbcCfgHandlerKey {
+    pub fn hash_into[H: Hasher](self, mut state: H) -> void {
+        state.write_u64(builtin.bitcast[u64](self.parent))
+        state.write_u64(builtin.bitcast[u64](self.dispose_base))
+        state.write_u64(builtin.bitcast[u64](self.finally_handler))
+        state.write_u64(self.pending_finally_pc as u64)
+        state.write_u64(self.catch_pc as u64)
+        state.write_u64(self.catch_reg as u64)
+        state.write_u64(builtin.bitcast[u64](self.iterator_reg))
+        state.write_u64(self.iterator_async_reg as u64)
+    }
+}
+
+@derive(BitwiseCopy)
+struct KbcCfgHandler {
+    key: KbcCfgHandlerKey,
+    depth: i64,
+    end_pc: i64,
+    first_completion: i64,
+}
+
+@derive(BitwiseCopy)
+struct KbcCfgCompletion {
+    origin: i64,
+    next: i64,
+}
+
+@derive(BitwiseCopy)
+enum KbcCfgWork {
+    Visit(i64),
+    Resume(i64, i64),
+}
+
+struct KbcCfg {
+    fi: i64,
+    code_len: i64,
+    states: Vec[KbcCfgState],
+    handlers: Vec[KbcCfgHandler],
+    handler_ids: HashMap[KbcCfgHandlerKey, i64],
+    queue: Vec[KbcCfgWork],
+    completions: Vec[KbcCfgCompletion],
+    seen_completions: HashSet[i64],
+}
+
+impl KbcCfg {
+    fn queue_state(
+        mut self,
+        code: []Instr,
+        target: i64,
+        handler: i64,
+        dispose_depth: i64,
+        source: i64,
+    ) -> Result[void, ModuleVerifyError] {
+        let prev = self.states.as_slice()[target]
+        if prev.handler == -2 {
+            let _ = self.states.set(target, KbcCfgState { handler: handler, dispose_depth: dispose_depth })
+            self.queue.push(KbcCfgWork.Visit(target))
+        } else if prev.handler != handler {
+            return Err(verr("stack_mismatch", "join at instruction " + fmt_i64(target) + " has inconsistent handler state", self.fi, source))
+        } else if prev.dispose_depth != dispose_depth {
+            // `for (using ... of ...)` can join fallthrough (depth d) with
+            // conditional `continue` (drained depth <= d) directly at OP_RUN_DISPOSE.
+            // Both depths must be valid for OP_RUN_DISPOSE's target and handler base.
+            if code[target].op == OP_RUN_DISPOSE {
+                let run_target = code[target].imm
+                let dbase = self.dispose_base(handler)
+                if run_target < dbase || run_target > dispose_depth || run_target > prev.dispose_depth {
+                    return Err(verr("invalid_stack_depth", "OP_RUN_DISPOSE join target outside incoming dispose stack", self.fi, source))
+                }
+                let normalized = if dispose_depth < prev.dispose_depth { dispose_depth } else { prev.dispose_depth }
+                let _ = self.states.set(target, KbcCfgState { handler: handler, dispose_depth: normalized })
+            } else {
+                return Err(verr("stack_mismatch", "join at instruction " + fmt_i64(target) + " has inconsistent dispose depth", self.fi, source))
+            }
+        }
+        return Ok(void)
+    }
+
+    fn handler_depth(self, handler: i64) -> i64 {
+        if handler < 0 { return 0 }
+        return self.handlers.as_slice()[handler].depth
+    }
+
+    fn dispose_base(self, handler: i64) -> i64 {
+        if handler < 0 { return 0 }
+        return self.handlers.as_slice()[handler].key.dispose_base
+    }
+
+    fn intern_handler(mut self, key: KbcCfgHandlerKey, depth: i64) -> i64 {
+        if let Some(id) = self.handler_ids.get_copy(key) {
+            return id
+        }
+        let id = self.handlers.len()
+        self.handlers.push(KbcCfgHandler { key: key, depth: depth, end_pc: -1, first_completion: -1 })
+        let _ = self.handler_ids.insert(key, id)
+        return id
+    }
+
+    fn enter_finally(mut self, code: []Instr, id: i64, origin: i64, source: i64) -> Result[void, ModuleVerifyError] {
+        let mut h = self.handlers.as_slice()[id]
+        self.queue_state(code, h.key.pending_finally_pc as i64, id, h.key.dispose_base, source)?
+        let key = id * (self.code_len + 1) + origin + 1
+        if self.seen_completions.insert(key) {
+            if h.end_pc >= 0 {
+                self.queue.push(KbcCfgWork.Resume(id, origin))
+            } else {
+                let next = h.first_completion
+                h.first_completion = self.completions.len()
+                self.completions.push(KbcCfgCompletion { origin: origin, next: next })
+                let _ = self.handlers.set(id, h)
+            }
+        }
+        return Ok(void)
+    }
+
+    fn end_finally(mut self, id: i64, pc: i64) -> void {
+        let mut h = self.handlers.as_slice()[id]
+        if h.end_pc >= 0 { return }
+        h.end_pc = pc
+        let _ = self.handlers.set(id, h)
+        let mut next = h.first_completion
+        while next >= 0 {
+            let comp = self.completions.as_slice()[next]
+            self.queue.push(KbcCfgWork.Resume(id, comp.origin))
+            next = comp.next
+        }
+    }
+
+    fn unwind(
+        mut self,
+        code: []Instr,
+        state: KbcCfgState,
+        origin: i64,
+        source: i64,
+        budget: i64,
+    ) -> Result[i64, ModuleVerifyError] {
+        let mut target_try: i64 = 0
+        let mut target_dispose: i64 = 0
+        let mut target_pc: i64 = -1
+        if origin >= 0 {
+            let j = code[origin]
+            target_try = j.a as i64
+            target_dispose = j.b as i64
+            target_pc = j.imm
+        }
+        let mut depth = self.handler_depth(state.handler)
+        if target_try > depth || target_dispose > state.dispose_depth {
+            return Err(verr("invalid_stack_depth", "unwind target deepens control stack", self.fi, source))
+        }
+        let mut id = state.handler
+        let mut crossed: i64 = 0
+        while depth > target_try {
+            if crossed >= budget {
+                return Err(verr("limit_exceeded", "CFG unwind work exceeds verifier budget", self.fi, source))
+            }
+            crossed += 1
+            let hk = self.handlers.as_slice()[id].key
+            if target_dispose > hk.dispose_base {
+                return Err(verr("invalid_stack_depth", "unwind target retains disposals drained by handler", self.fi, source))
+            }
+            if hk.finally_handler >= 0 {
+                self.enter_finally(code, hk.finally_handler, origin, source)?
+                return Ok(crossed)
+            }
+            id = hk.parent
+            depth -= 1
+        }
+        if target_pc >= 0 {
+            if target_dispose < self.dispose_base(id) {
+                return Err(verr("invalid_stack_depth", "unwind drains below retained handler dispose_base", self.fi, source))
+            }
+            self.queue_state(code, target_pc, id, target_dispose, source)?
+        }
+        return Ok(crossed)
+    }
+}
+
+fn verify_func_cfg(
+    code: []Instr,
+    fi: i64,
+    is_generator: bool,
+    allow_implicit_eof_return: bool,
+    limits: VerifyLimits,
+) -> Result[void, ModuleVerifyError] {
+    let code_len = code.len()
+    if code_len == 0 {
+        return Ok(void)
+    }
+    let mut states = Vec[KbcCfgState].try_with_capacity(code_len) catch {
+        return Err(verr("out_of_memory", "CFG state allocation failed", fi, -1))
+    }
+    let mut i = 0
+    while i < code_len {
+        states.push(KbcCfgState { handler: -2, dispose_depth: 0 })
+        i += 1
+    }
+    let mut cfg = KbcCfg {
+        fi: fi,
+        code_len: code_len,
+        states: states,
+        handlers: Vec[KbcCfgHandler].new(),
+        handler_ids: HashMap[KbcCfgHandlerKey, i64].new(),
+        queue: Vec[KbcCfgWork].with_capacity(code_len),
+        completions: Vec[KbcCfgCompletion].new(),
+        seen_completions: HashSet[i64].new(),
+    }
+    cfg.queue_state(code, 0, -1, 0, -1)?
+
+    let mut cursor: i64 = 0
+    let mut unwind_budget: i64 = KBC_HARD_MAX_INSTRUCTIONS
+    while cursor < cfg.queue.len() {
+        let work = cfg.queue.as_slice()[cursor]
+        cursor += 1
+        let pc = match work {
+            KbcCfgWork.Visit(p) => p,
+            KbcCfgWork.Resume(id, origin) => {
+                let h = cfg.handlers.as_slice()[id]
+                let st = KbcCfgState { handler: h.key.parent, dispose_depth: h.key.dispose_base }
+                let spent = cfg.unwind(code, st, origin, h.end_pc, unwind_budget)?
+                unwind_budget -= spent
+                continue
+            },
+        }
+        let state = cfg.states.as_slice()[pc]
+        let ins = code[pc]
+        let desc = match opcode_desc(ins.op) {
+            Some(d) => d,
+            None => {
+                return Err(verr("reserved_opcode", "unallocated opcode in CFG", fi, pc))
+            },
+        }
+        let cf = desc.cf_flags
+        let mut next_handler = state.handler
+        let mut next_dispose = state.dispose_depth
+
+        if (cf & CF_RETURN) != 0 {
+            let spent = cfg.unwind(code, state, -1, pc, unwind_budget)?
+            unwind_budget -= spent
+            continue
+        }
+        if ins.op == OP_JUMP_UNWIND {
+            let spent = cfg.unwind(code, state, pc, pc, unwind_budget)?
+            unwind_budget -= spent
+            continue
+        }
+        if (cf & CF_THROW) != 0 && (cf & CF_FALLTHROUGH) == 0 {
+            continue
+        }
+        if (cf & CF_SUSPEND) != 0 && is_generator {
+            let spent = cfg.unwind(code, state, -1, pc, unwind_budget)?
+            unwind_budget -= spent
+        }
+        if (cf & CF_LOOP_BACKEDGE) != 0 && ins.imm > pc {
+            return Err(verr("invalid_jump_target", "loop backedge must not point forward", fi, pc))
+        }
+        if (cf & CF_JUMP) != 0 {
+            cfg.queue_state(code, ins.imm, state.handler, state.dispose_depth, pc)?
+            continue
+        }
+        if (cf & CF_BRANCH) != 0 {
+            cfg.queue_state(code, ins.imm, state.handler, state.dispose_depth, pc)?
+        }
+        if (cf & CF_PUSH_TRY) != 0 || (cf & CF_PUSH_ITER_CLOSE) != 0 {
+            let depth = cfg.handler_depth(state.handler) + 1
+            if depth > KBC_MAX_CTRL_DEPTH {
+                return Err(verr("limit_exceeded", "handler nesting exceeds representable depth", fi, pc))
+            }
+            if depth > limits.max_exception_handlers {
+                return Err(verr("invalid_stack_depth", "handler depth exceeds max_exception_handlers", fi, pc))
+            }
+            let mut key = KbcCfgHandlerKey {
+                parent: state.handler,
+                dispose_base: state.dispose_depth,
+                finally_handler: -1,
+                pending_finally_pc: KBC_NO_REG,
+                catch_pc: KBC_NO_REG,
+                catch_reg: KBC_NO_REG,
+                iterator_reg: -1,
+                iterator_async_reg: KBC_NO_REG,
+            }
+            if (cf & CF_PUSH_ITER_CLOSE) != 0 {
+                key.iterator_reg = ins.a as i64
+                key.iterator_async_reg = ins.b
+            }
+            if (cf & CF_PUSH_TRY) != 0 && ins.c != KBC_NO_REG {
+                key.pending_finally_pc = ins.c
+                let finally_id = cfg.intern_handler(key, depth)
+                key.pending_finally_pc = KBC_NO_REG
+                key.finally_handler = finally_id
+                cfg.queue_state(code, ins.c as i64, finally_id, state.dispose_depth, pc)?
+            }
+            if (cf & CF_PUSH_TRY) != 0 && ins.b != KBC_NO_REG {
+                let catch_handler = if key.finally_handler < 0 {
+                    state.handler
+                } else {
+                    cfg.intern_handler(key, depth)
+                }
+                key.catch_pc = ins.b
+                key.catch_reg = ins.a
+                cfg.queue_state(code, ins.b as i64, catch_handler, state.dispose_depth, pc)?
+            }
+            next_handler = cfg.intern_handler(key, depth)
+        }
+        if (cf & CF_POP_TRY) != 0 || (cf & CF_END_FINALLY) != 0 {
+            if state.handler < 0 {
+                return Err(verr("invalid_stack_depth", "control stack underflow", fi, pc))
+            }
+            let h = cfg.handlers.as_slice()[state.handler]
+            if (cf & CF_END_FINALLY) != 0 && h.key.pending_finally_pc != KBC_NO_REG {
+                cfg.end_finally(state.handler, pc)
+                continue
+            }
+            next_handler = h.key.parent
+        }
+        if (cf & CF_PUSH_DISPOSE) != 0 {
+            next_dispose += 1
+            if next_dispose > KBC_MAX_CTRL_DEPTH {
+                return Err(verr("limit_exceeded", "dispose depth exceeds representable bound", fi, pc))
+            }
+            if next_dispose > limits.max_exception_handlers {
+                return Err(verr("invalid_stack_depth", "dispose depth exceeds limit", fi, pc))
+            }
+        }
+        if (cf & CF_RUN_DISPOSE) != 0 {
+            if ins.imm > state.dispose_depth || ins.imm < cfg.dispose_base(state.handler) {
+                return Err(verr("invalid_stack_depth", "OP_RUN_DISPOSE target outside live scope", fi, pc))
+            }
+            next_dispose = ins.imm
+        }
+        if pc + 1 >= code_len {
+            // `ts/compiler.kova` emits non-empty `instantiate_func` without a
+            // trailing OP_RETURN; VM implicitly returns undefined at EOF.
+            if allow_implicit_eof_return {
+                let eof_state = KbcCfgState { handler: next_handler, dispose_depth: next_dispose }
+                let spent = cfg.unwind(code, eof_state, -1, pc, unwind_budget)?
+                unwind_budget -= spent
+                continue
+            }
+            return Err(verr("invalid_fallthrough", "reachable instruction falls off end of function", fi, pc))
+        }
+        cfg.queue_state(code, pc + 1, next_handler, next_dispose, pc)?
+    }
+    return Ok(void)
+}
+
+fn verify_closure_graph(
+    funcs: []CompiledFunc,
+    entry_func: i64,
+    instantiate_func: i64,
+    edges: []VClosureEdge,
+    limits: VerifyLimits,
+    require_reachable: bool,
+) -> Result[void, ModuleVerifyError] {
+    let n = funcs.len()
+    let mut head = Vec[i64].with_capacity(n)
+    let mut indeg = Vec[i64].with_capacity(n)
+    let mut depth = Vec[i64].with_capacity(n)
+    let mut i = 0
+    while i < n {
+        head.push(-1)
+        indeg.push(0)
+        depth.push(0)
+        i += 1
+    }
+    let mut edge_to = Vec[i64].with_capacity(edges.len())
+    let mut edge_next = Vec[i64].with_capacity(edges.len())
+    i = 0
+    while i < edges.len() {
+        let e = edges[i]
+        edge_to.push(e.child)
+        edge_next.push(head.as_slice()[e.parent])
+        let _ = head.set(e.parent, i)
+        let _ = indeg.set(e.child, indeg.as_slice()[e.child] + 1)
+        i += 1
+    }
+    if require_reachable {
+        i = 0
+        while i < n {
+            let is_root = i == entry_func || (instantiate_func >= 0 && i == instantiate_func)
+            if is_root {
+                if funcs[i].upvals.len() != 0 {
+                    return Err(verr("invalid_upvalue", "root function cannot capture upvalues", i, -1))
+                }
+            } else if indeg.as_slice()[i] == 0 {
+                return Err(verr("invalid_reference", "non-root function has no closure reference", i, -1))
+            }
+            i += 1
+        }
+    }
+    let mut queue = Vec[i64].with_capacity(n)
+    i = 0
+    while i < n {
+        if indeg.as_slice()[i] == 0 {
+            queue.push(i)
+        }
+        i += 1
+    }
+    let mut cursor = 0
+    let mut processed = 0
+    while cursor < queue.len() {
+        let parent = queue.as_slice()[cursor]
+        cursor += 1
+        processed += 1
+        let mut ei = head.as_slice()[parent]
+        while ei >= 0 {
+            let child = edge_to.as_slice()[ei]
+            let cand = depth.as_slice()[parent] + 1
+            if cand > depth.as_slice()[child] {
+                let _ = depth.set(child, cand)
+            }
+            if cand > limits.max_closure_depth {
+                return Err(verr("limit_exceeded", "closure nesting exceeds max_closure_depth", parent, -1))
+            }
+            let rem = indeg.as_slice()[child] - 1
+            let _ = indeg.set(child, rem)
+            if rem == 0 {
+                queue.push(child)
+            }
+            ei = edge_next.as_slice()[ei]
+        }
+    }
+    if processed != n {
+        return Err(verr("reference_cycle", "closure graph contains a cycle", -1, -1))
+    }
+    return Ok(void)
+}
+
+fn validate_script_const(val: ScriptValue, atoms_len: i64, syms_len: i64) -> Result[u32, ModuleVerifyError] {
+    if val.tag == TAG_STRING {
+        if (val.atom_id() as i64) >= atoms_len {
+            return Err(verr("invalid_reference", "constant string atom outside table", -1, -1))
+        }
+        return Ok(KBC_FEAT_STRINGS)
+    }
+    if val.tag == TAG_SYMBOL {
+        if (val.atom_id() as i64) >= syms_len {
+            return Err(verr("invalid_reference", "constant symbol outside table", -1, -1))
+        }
+        return Ok(KBC_FEAT_OBJECTS)
+    }
+    if val.tag == TAG_FLOAT {
+        let bits = builtin.bitcast[u64](val.payload)
+        if !kbc_is_canonical_float_bits(bits) {
+            return Err(verr("invalid_constant", "constant float contains non-canonical NaN payload", -1, -1))
+        }
+        return Ok(KBC_FEAT_CORE)
+    }
+    if val.tag == TAG_BOOL {
+        if val.payload != 0 && val.payload != 1 {
+            return Err(verr("invalid_constant", "boolean constant payload must be 0 or 1", -1, -1))
+        }
+        return Ok(KBC_FEAT_CORE)
+    }
+    if val.tag == TAG_UNDEFINED || val.tag == TAG_NULL || val.tag == TAG_INT {
+        return Ok(KBC_FEAT_CORE)
+    }
+    if val.tag == TAG_BIGINT {
+        return Ok(KBC_FEAT_OBJECTS)
+    }
+    if val.tag == TAG_OBJECT || val.tag == TAG_EXTERNAL || val.tag == TAG_UNINITIALIZED {
+        return Err(verr("invalid_constant", "runtime constants cannot be objects, externals, or uninitialized", -1, -1))
+    }
+    return Err(verr("invalid_constant", "unknown constant value tag", -1, -1))
+}
+
+// ============================================================================
+// Public verifier entrypoints (construct opaque `VerifiedModule` on pass).
+// ============================================================================
+
+pub fn kbc_verify_script_module(move module: ScriptModule, limits: VerifyLimits) -> VerifyResult {
+    validate_verify_limits(limits) catch e { return VerifyResult.Rejected(e) }
+    let atoms_len = module.atoms.strings.len()
+    let syms_len = module.atoms.sym_descriptions.len()
+    if atoms_len > limits.max_atoms {
+        return VerifyResult.Rejected(verr("limit_exceeded", "atom count exceeds max_atoms", -1, -1))
+    }
+    if module.constants.len() > limits.max_constants {
+        return VerifyResult.Rejected(verr("limit_exceeded", "constant count exceeds max_constants", -1, -1))
+    }
+    if module.funcs.len() > limits.max_functions {
+        return VerifyResult.Rejected(verr("limit_exceeded", "function count exceeds max_functions", -1, -1))
+    }
+    if module.imports.len() > limits.max_imports {
+        return VerifyResult.Rejected(verr("limit_exceeded", "import count exceeds max_imports", -1, -1))
+    }
+    if module.exports.len() > limits.max_exports {
+        return VerifyResult.Rejected(verr("limit_exceeded", "export count exceeds max_exports", -1, -1))
+    }
+    let total_ic = module.total_ic_slots as i64
+    if total_ic > limits.max_ic_slots {
+        return VerifyResult.Rejected(verr("limit_exceeded", "total_ic_slots exceeds max_ic_slots", -1, -1))
+    }
+
+    let mut feat_bits: u32 = KBC_FEAT_CORE
+    let consts = module.constants.as_slice()
+    let mut ci = 0
+    while ci < consts.len() {
+        let fb = validate_script_const(consts[ci], atoms_len, syms_len) catch e { return VerifyResult.Rejected(e) }
+        feat_bits = feat_bits | fb
+        ci += 1
+    }
+
+    let imports = module.imports.as_slice()
+    if imports.len() > 0 || module.is_module {
+        feat_bits = feat_bits | KBC_FEAT_ESM
+    }
+    let mut imi = 0
+    while imi < imports.len() {
+        let imp = imports[imi]
+        if (imp.spec_atom as i64) >= atoms_len ||
+            (imp.imported_atom as i64) >= atoms_len ||
+            (imp.local_atom as i64) >= atoms_len {
+            return VerifyResult.Rejected(verr("invalid_reference", "import binding atom out of range", -1, -1))
+        }
+        imi += 1
+    }
+
+    let exports = module.exports.as_slice()
+    if exports.len() > 0 {
+        feat_bits = feat_bits | KBC_FEAT_ESM
+    }
+    let mut seen_exp = HashSet[i64].with_capacity(exports.len())
+    let mut exi = 0
+    while exi < exports.len() {
+        let exp = exports[exi]
+        let ea = exp.exported_atom as i64
+        let la = exp.local_atom as i64
+        if ea >= atoms_len || la >= atoms_len {
+            return VerifyResult.Rejected(verr("invalid_reference", "export binding atom out of range", -1, -1))
+        }
+        if ea == 0 || la == 0 {
+            return VerifyResult.Rejected(verr("invalid_export", "export binding cannot use empty atom", -1, -1))
+        }
+        if !seen_exp.insert(ea) {
+            return VerifyResult.Rejected(verr("invalid_export", "duplicate exported atom", -1, -1))
+        }
+        exi += 1
+    }
+
+    let funcs = module.funcs.as_slice()
+    let entry_idx = module.entry_func as i64
+    if entry_idx < 0 || entry_idx >= funcs.len() {
+        return VerifyResult.Rejected(verr("invalid_entry_point", "entry_func out of range", -1, -1))
+    }
+    let mut inst_idx: i64 = -1
+    if let Some(iv) = module.instantiate_func {
+        inst_idx = iv as i64
+        if inst_idx < 0 || inst_idx >= funcs.len() {
+            return VerifyResult.Rejected(verr("invalid_entry_point", "instantiate_func out of range", -1, -1))
+        }
+    }
+
+    let mut total_insns: i64 = 0
+    let mut total_upvals: i64 = 0
+    let mut max_frame: i64 = 0
+    let mut exc_handlers: i64 = 0
+    let mut edges = Vec[VClosureEdge].new()
+    let mut used_ic = HashSet[i64].new()
+
+    let mut fi = 0
+    while fi < funcs.len() {
+        let param_count = funcs[fi].param_count as i64
+        let reg_count = funcs[fi].reg_count as i64
+        if (funcs[fi].name_atom as i64) >= atoms_len {
+            return VerifyResult.Rejected(verr("invalid_reference", "function name atom out of range", fi, -1))
+        }
+        if funcs[fi].is_derived_ctor && !funcs[fi].is_constructor {
+            return VerifyResult.Rejected(verr("invalid_function", "is_derived_ctor requires is_constructor", fi, -1))
+        }
+        if reg_count <= 0 || reg_count > limits.max_registers || reg_count > limits.max_stack {
+            return VerifyResult.Rejected(verr("limit_exceeded", "function reg_count exceeds frame limit", fi, -1))
+        }
+        if param_count > reg_count {
+            return VerifyResult.Rejected(verr("invalid_function", "param_count exceeds reg_count", fi, -1))
+        }
+        if funcs[fi].upvals.len() > limits.max_upvalues {
+            return VerifyResult.Rejected(verr("limit_exceeded", "function upval count exceeds limit", fi, -1))
+        }
+        total_upvals += funcs[fi].upvals.len()
+        if total_upvals > limits.max_instructions {
+            return VerifyResult.Rejected(verr("limit_exceeded", "total upvalue count exceeds limit", fi, -1))
+        }
+        if (funcs[fi].ic_count as i64) > total_ic {
+            return VerifyResult.Rejected(verr("invalid_inline_cache", "function ic_count exceeds module total_ic_slots", fi, -1))
+        }
+        if funcs[fi].is_async { feat_bits = feat_bits | KBC_FEAT_ASYNC }
+        if funcs[fi].is_generator { feat_bits = feat_bits | KBC_FEAT_GENERATORS }
+        if funcs[fi].is_arrow || funcs[fi].is_constructor || funcs[fi].is_derived_ctor || funcs[fi].uses_arguments || funcs[fi].upvals.len() > 0 || funcs[fi].ic_count > 0 {
+            feat_bits = feat_bits | KBC_FEAT_CLOSURES
+        }
+        if reg_count > max_frame { max_frame = reg_count }
+
+        let code = funcs[fi].code.as_slice()
+        if code.len() == 0 && fi != inst_idx {
+            return VerifyResult.Rejected(verr("invalid_fallthrough", "function must contain at least one instruction", fi, -1))
+        }
+        if code.len() > limits.max_function_instructions {
+            return VerifyResult.Rejected(verr("limit_exceeded", "function instruction count exceeds limit", fi, -1))
+        }
+        total_insns += code.len()
+        if total_insns > limits.max_instructions {
+            return VerifyResult.Rejected(verr("limit_exceeded", "total instruction count exceeds limit", -1, -1))
+        }
+        let has_async_frame = funcs[fi].is_async && fi != inst_idx
+        let cur_upvals_len = funcs[fi].upvals.len()
+
+        let mut ii = 0
+        while ii < code.len() {
+            let ins = code[ii]
+            if ins.flags != 0 {
+                return VerifyResult.Rejected(verr("invalid_flags", "instruction flags must be zero", fi, ii))
+            }
+            let desc = match opcode_desc(ins.op) {
+                Some(d) => d,
+                None => {
+                    if ins.op > OP_MAX_DEFINED {
+                        return VerifyResult.Rejected(verr("invalid_opcode", "unknown opcode " + fmt_i64(ins.op as i64), fi, ii))
+                    }
+                    return VerifyResult.Rejected(verr("reserved_opcode", "reserved gap opcode " + fmt_i64(ins.op as i64), fi, ii))
+                },
+            }
+            feat_bits = feat_bits | feature_bits_for_opcode(desc)
+            if (desc.cf_flags & (CF_PUSH_TRY | CF_PUSH_ITER_CLOSE)) != 0 {
+                exc_handlers += 1
+                if exc_handlers > limits.max_exception_handlers {
+                    return VerifyResult.Rejected(verr("limit_exceeded", "exception handler count exceeds limit", fi, ii))
+                }
+            }
+            if ins.op == OP_PUSH_DISPOSE && ins.b != 0 && !has_async_frame {
+                return VerifyResult.Rejected(verr("invalid_operand", "async disposal requires an async frame", fi, ii))
+            }
+            if ins.op == OP_PUSH_ITER_CLOSE && ins.b != KBC_NO_REG && !has_async_frame {
+                return VerifyResult.Rejected(verr("invalid_operand", "async iterator cleanup requires an async frame", fi, ii))
+            }
+
+            check_role_value(desc.role_a, ins.a as i64, false, atoms_len, consts.len(), funcs.len(), code.len(), reg_count, 0, reg_count, cur_upvals_len, total_ic, mut used_ic, ins.op, fi, ii) catch e { return VerifyResult.Rejected(e) }
+            check_role_value(desc.role_b, ins.b as i64, false, atoms_len, consts.len(), funcs.len(), code.len(), reg_count, 0, reg_count, cur_upvals_len, total_ic, mut used_ic, ins.op, fi, ii) catch e { return VerifyResult.Rejected(e) }
+            check_role_value(desc.role_c, ins.c as i64, false, atoms_len, consts.len(), funcs.len(), code.len(), reg_count, 0, reg_count, cur_upvals_len, total_ic, mut used_ic, ins.op, fi, ii) catch e { return VerifyResult.Rejected(e) }
+            check_role_value(desc.role_imm, ins.imm, false, atoms_len, consts.len(), funcs.len(), code.len(), reg_count, 0, reg_count, cur_upvals_len, total_ic, mut used_ic, ins.op, fi, ii) catch e { return VerifyResult.Rejected(e) }
+
+            if (desc.extra_flags & OPF_ITER_MODE_C) != 0 && ins.c > 1 {
+                return VerifyResult.Rejected(verr("invalid_operand", "iterator mode must be 0 or 1", fi, ii))
+            }
+            if desc.implicit_range_kind == RANGE_CALL_B_PLUS_C {
+                check_reg_range(reg_count, 0, reg_count, ins.b as i64, (ins.c as i64) + 1, fi, ii) catch e { return VerifyResult.Rejected(e) }
+            } else if desc.implicit_range_kind == RANGE_METHOD_B_PLUS_C_PLUS_1 {
+                check_reg_range(reg_count, 0, reg_count, ins.b as i64, (ins.c as i64) + 2, fi, ii) catch e { return VerifyResult.Rejected(e) }
+            } else if desc.implicit_range_kind == RANGE_SPREAD_B_PAIR {
+                check_reg_range(reg_count, 0, reg_count, ins.b as i64, 2, fi, ii) catch e { return VerifyResult.Rejected(e) }
+            }
+
+            if ins.op == OP_CLOSURE {
+                let child_uvs = funcs[ins.imm].upvals.as_slice()
+                let mut ui = 0
+                while ui < child_uvs.len() {
+                    let uv = child_uvs[ui]
+                    if uv.is_local {
+                        check_reg_idx(reg_count, 0, reg_count, uv.index as i64, fi, ii) catch e { return VerifyResult.Rejected(e) }
+                    } else if (uv.index as i64) >= cur_upvals_len {
+                        return VerifyResult.Rejected(verr("invalid_upvalue", "child upvalue captures outside parent table", fi, ii))
+                    }
+                    ui += 1
+                }
+                edges.push(VClosureEdge { parent: fi, child: ins.imm })
+            }
+            ii += 1
+        }
+        verify_func_cfg(code, fi, funcs[fi].is_generator, fi == inst_idx, limits) catch e { return VerifyResult.Rejected(e) }
+        fi += 1
+    }
+
+    verify_closure_graph(funcs, entry_idx, inst_idx, edges.as_slice(), limits, true) catch e {
+        return VerifyResult.Rejected(e)
+    }
+
+    return VerifyResult.Verified(VerifiedModule {
+        module: move module,
+        features: KbcFeatureFlags { bits: feat_bits },
+        instruction_count: total_insns,
+        max_frame_slots: max_frame,
+    })
+}
+
+// Preserved wire metadata for lossless KBC1 v1.0 decode -> re-encode round-trips.
+// Frozen `VerifiedModule` in `x/script/m1_module_types.kova` does not yet carry a
+// `wire_meta` slot; M1-D can attach `Option[KbcWireMeta]` directly on `VerifiedModule`.
+pub struct KbcFuncLayout {
+    pub name: String,
+    pub param_count: u32,
+    pub local_count: u32,
+    pub max_stack: u32,
+}
+
+pub struct KbcWireMeta {
+    pub source: KbcSourceIdentity,
+    pub limits: KbcResourceLimits,
+    pub func_layouts: Vec[KbcFuncLayout],
+}
+
+pub struct KbcVerifiedArtifact {
+    pub verified: VerifiedModule,
+    pub meta: KbcWireMeta,
+}
+
+pub fn kbc_decode_and_verify_with_meta(bytes: Bytes, limits: DecodeLimits) -> Result[KbcVerifiedArtifact, ModuleVerifyError] {
+    let wire = kbc_decode_wire(bytes, limits)?
+    let vlim = VerifyLimits.canonical()
+    let max_consts = limits.max_constants
+    let max_funcs = limits.max_functions
+    let max_insns = limits.max_instructions
+
+    let wconsts = wire.constants.as_slice()
+    let wfuncs = wire.functions.as_slice()
+    if wconsts.len() > max_consts {
+        return Err(verr("limit_exceeded", "constant count exceeds host DecodeLimits", -1, -1))
+    }
+    if wfuncs.len() > max_funcs {
+        return Err(verr("limit_exceeded", "function count exceeds host DecodeLimits", -1, -1))
+    }
+
+    let mut feat_bits: u32 = KBC_FEAT_CORE
+    let mut atoms = AtomTable.create()
+    let mut constants = Vec[ScriptValue].try_with_capacity(wconsts.len()) catch {
+        return Err(verr("out_of_memory", "constants allocation failed", -1, -1))
+    }
+    let mut ci = 0
+    while ci < wconsts.len() {
+        match wconsts[ci] {
+            KbcWireConstant.Undefined => constants.push(ScriptValue.undefined()),
+            KbcWireConstant.Null => constants.push(ScriptValue.null()),
+            KbcWireConstant.Bool(b) => constants.push(ScriptValue.from_bool(b)),
+            KbcWireConstant.Int(v) => constants.push(ScriptValue.from_i64(v)),
+            KbcWireConstant.FloatBits(bits) => {
+                if !kbc_is_canonical_float_bits(bits) {
+                    return Err(verr("invalid_constant", "non-canonical NaN rejected", -1, -1))
+                }
+                constants.push(ScriptValue.from_f64_raw(kbc_bits_to_f64(bits)))
+            },
+            KbcWireConstant.Text(text) => {
+                feat_bits = feat_bits | KBC_FEAT_STRINGS
+                let aid = atoms.intern(text)
+                constants.push(ScriptValue.from_atom(aid))
+            },
+        }
+        ci += 1
+    }
+
+    let mut total_insns: i64 = 0
+    let mut max_frame: i64 = 0
+    let mut exc_handlers: i64 = 0
+    let mut used_ic = HashSet[i64].new()
+    let mut funcs = Vec[CompiledFunc].try_with_capacity(wfuncs.len()) catch {
+        return Err(verr("out_of_memory", "functions allocation failed", -1, -1))
+    }
+    let mut layouts = Vec[KbcFuncLayout].try_with_capacity(wfuncs.len()) catch {
+        return Err(verr("out_of_memory", "layout allocation failed", -1, -1))
+    }
+
+    let mut fi = 0
+    while fi < wfuncs.len() {
+        if wfuncs[fi].flags != 0 {
+            return Err(verr("invalid_flags", "WireFunction.flags must be zero in KBC1 v1.0", fi, -1))
+        }
+        if wfuncs[fi].param_count > wfuncs[fi].local_count {
+            return Err(verr("invalid_function", "param_count exceeds local_count", fi, -1))
+        }
+        let local_count = wfuncs[fi].local_count as i64
+        let max_stack = wfuncs[fi].max_stack as i64
+        let reg_count = local_count + max_stack
+        if reg_count <= 0 || reg_count > 65535 || reg_count > vlim.max_registers {
+            return Err(verr("limit_exceeded", "function frame exceeds u16 register limit", fi, -1))
+        }
+        if reg_count > max_frame { max_frame = reg_count }
+        let wcode = wfuncs[fi].code.as_slice()
+        if wcode.len() == 0 {
+            return Err(verr("invalid_fallthrough", "wire function must contain at least one instruction", fi, -1))
+        }
+        total_insns += wcode.len()
+        if total_insns > max_insns || total_insns > (wire.limits.max_instructions as i64) {
+            return Err(verr("limit_exceeded", "total instruction count exceeds limit", fi, -1))
+        }
+
+        let mut code = Vec[Instr].try_with_capacity(wcode.len()) catch {
+            return Err(verr("out_of_memory", "code allocation failed", fi, -1))
+        }
+        let mut ii = 0
+        while ii < wcode.len() {
+            let wi = wcode[ii]
+            if wi.flags != 0 {
+                return Err(verr("invalid_flags", "instruction flags must be zero", fi, ii))
+            }
+            let desc = match opcode_desc(wi.op) {
+                Some(d) => d,
+                None => {
+                    if wi.op > OP_MAX_DEFINED {
+                        return Err(verr("invalid_opcode", "unknown opcode " + fmt_i64(wi.op as i64), fi, ii))
+                    }
+                    return Err(verr("reserved_opcode", "reserved gap opcode " + fmt_i64(wi.op as i64), fi, ii))
+                },
+            }
+            // Strict KBC1 v1.0 feature allowlist driven solely by `opcode_desc(op).kbc_v1_0`.
+            if !desc.kbc_v1_0 {
+                return Err(verr(
+                    "missing_reference_table",
+                    "opcode " + desc.name + " is deferred to KBC1 v1.1",
+                    fi,
+                    ii,
+                ))
+            }
+            feat_bits = feat_bits | feature_bits_for_opcode(desc)
+            if (desc.cf_flags & (CF_PUSH_TRY | CF_PUSH_ITER_CLOSE)) != 0 {
+                exc_handlers += 1
+                if exc_handlers > vlim.max_exception_handlers {
+                    return Err(verr("limit_exceeded", "exception handler count exceeds limit", fi, ii))
+                }
+            }
+
+            check_role_value(desc.role_a, wi.a as i64, true, -1, wconsts.len(), wfuncs.len(), wcode.len(), reg_count, local_count, max_stack, 0, -1, mut used_ic, wi.op, fi, ii)?
+            check_role_value(desc.role_b, wi.b as i64, true, -1, wconsts.len(), wfuncs.len(), wcode.len(), reg_count, local_count, max_stack, 0, -1, mut used_ic, wi.op, fi, ii)?
+            check_role_value(desc.role_c, wi.c as i64, true, -1, wconsts.len(), wfuncs.len(), wcode.len(), reg_count, local_count, max_stack, 0, -1, mut used_ic, wi.op, fi, ii)?
+            check_role_value(desc.role_imm, wi.imm, true, -1, wconsts.len(), wfuncs.len(), wcode.len(), reg_count, local_count, max_stack, 0, -1, mut used_ic, wi.op, fi, ii)?
+
+            if (desc.extra_flags & OPF_ITER_MODE_C) != 0 && wi.c > 1 {
+                return Err(verr("invalid_operand", "iterator mode must be 0 or 1", fi, ii))
+            }
+            if desc.implicit_range_kind == RANGE_CALL_B_PLUS_C {
+                check_reg_range(reg_count, local_count, max_stack, wi.b as i64, (wi.c as i64) + 1, fi, ii)?
+            } else if desc.implicit_range_kind == RANGE_METHOD_B_PLUS_C_PLUS_1 {
+                check_reg_range(reg_count, local_count, max_stack, wi.b as i64, (wi.c as i64) + 2, fi, ii)?
+            } else if desc.implicit_range_kind == RANGE_SPREAD_B_PAIR {
+                check_reg_range(reg_count, local_count, max_stack, wi.b as i64, 2, fi, ii)?
+            }
+
+            code.push(Instr {
+                op: wi.op,
+                flags: wi.flags,
+                a: wi.a,
+                b: wi.b,
+                c: wi.c,
+                imm: wi.imm,
+                span_offset: 0,
+            })
+            ii += 1
+        }
+
+        verify_func_cfg(code.as_slice(), fi, false, false, vlim)?
+        let name_atom = atoms.intern(wfuncs[fi].name)
+        layouts.push(KbcFuncLayout {
+            name: "" + wfuncs[fi].name,
+            param_count: wfuncs[fi].param_count,
+            local_count: wfuncs[fi].local_count,
+            max_stack: wfuncs[fi].max_stack,
+        })
+        funcs.push(CompiledFunc {
+            name_atom: name_atom,
+            param_count: wfuncs[fi].param_count as u16,
+            reg_count: reg_count as u16,
+            is_arrow: false,
+            is_async: false,
+            is_generator: false,
+            is_constructor: false,
+            is_derived_ctor: false,
+            uses_arguments: false,
+            ic_count: 0,
+            code: code,
+            upvals: Vec[UpvalDesc].new(),
+        })
+        fi += 1
+    }
+
+    let script_mod = ScriptModule {
+        name: "" + wire.source.uri,
+        atoms: atoms,
+        constants: constants,
+        funcs: funcs,
+        imports: Vec[ImportBinding].new(),
+        exports: Vec[ExportBinding].new(),
+        is_module: false,
+        line_map: LineMap { line_starts: Vec[i64].new() },
+        instantiate_func: None,
+        entry_func: 0,
+        total_ic_slots: 0,
+    }
+    let meta = KbcWireMeta {
+        source: KbcSourceIdentity {
+            uri: "" + wire.source.uri,
+            sha256_hex: "" + wire.source.sha256_hex,
+            source_length: wire.source.source_length,
+        },
+        limits: wire.limits,
+        func_layouts: layouts,
+    }
+    let verified = VerifiedModule {
+        module: move script_mod,
+        features: KbcFeatureFlags { bits: feat_bits },
+        instruction_count: total_insns,
+        max_frame_slots: max_frame,
+    }
+    return Ok(KbcVerifiedArtifact { verified: move verified, meta: move meta })
+}
+
+pub fn kbc_decode_and_verify(bytes: Bytes, limits: DecodeLimits) -> VerifyResult {
+    return match kbc_decode_and_verify_with_meta(bytes, limits) {
+        Ok(artifact) => {
+            let KbcVerifiedArtifact { verified: v, meta: _m } = move artifact
+            VerifyResult.Verified(move v)
+        },
+        Err(e) => VerifyResult.Rejected(e),
+    }
+}
+
+pub fn kbc_verify_bytes_with_source(bytes: Bytes, source: []u8, limits: DecodeLimits) -> VerifyResult {
+    let artifact = match kbc_decode_and_verify_with_meta(bytes, limits) {
+        Ok(a) => a,
+        Err(e) => { return VerifyResult.Rejected(e) },
+    }
+    if (source.len() as u64) != artifact.meta.source.source_length {
+        return VerifyResult.Rejected(verr("invalid_header", "source length does not match KBC1 SOURCE section", -1, -1))
+    }
+    if kbc_sha256_hex_slice(source) != artifact.meta.source.sha256_hex {
+        return VerifyResult.Rejected(verr("invalid_header", "source SHA-256 does not match KBC1 SOURCE section", -1, -1))
+    }
+    let KbcVerifiedArtifact { verified: v, meta: _m } = move artifact
+    return VerifyResult.Verified(move v)
+}
+
+fn kbc_encode_verified_inner(verified: VerifiedModule, has_meta: bool, meta_source: KbcSourceIdentity, meta_limits: KbcResourceLimits, meta_layouts: []KbcFuncLayout) -> EncodeResult {
+    if !verified.features.is_v1_0_supported() {
+        return EncodeResult.Rejected(verr("v1_1_deferred", "module uses features deferred to KBC1 v1.1 (closures/generators/async/disposal/ESM)", -1, -1))
+    }
+    if verified.module.is_module || verified.module.imports.len() > 0 || verified.module.exports.len() > 0 {
+        return EncodeResult.Rejected(verr("v1_1_deferred", "ESM module metadata is deferred to KBC1 v1.1", -1, -1))
+    }
+    if verified.module.total_ic_slots > 0 {
+        return EncodeResult.Rejected(verr("v1_1_deferred", "inline-cache metadata is deferred to KBC1 v1.1", -1, -1))
+    }
+    let funcs = verified.module.funcs.as_slice()
+    if funcs.len() == 0 {
+        return EncodeResult.Rejected(verr("invalid_function", "cannot encode empty module with zero functions", -1, -1))
+    }
+
+    // Never silently drop executable instantiate_func or reorder entry_func incorrectly.
+    let mut skip_inst_idx: i64 = -1
+    if let Some(iv) = verified.module.instantiate_func {
+        let inst_i = iv as i64
+        if inst_i < 0 || inst_i >= funcs.len() {
+            return EncodeResult.Rejected(verr("invalid_entry_point", "instantiate_func out of range", -1, -1))
+        }
+        if funcs[inst_i].code.len() > 0 {
+            return EncodeResult.Rejected(verr("v1_1_deferred", "non-empty instantiate_func cannot be represented in KBC1 v1.0", inst_i, -1))
+        }
+        if inst_i != (verified.module.entry_func as i64) {
+            if funcs.len() == 2 {
+                skip_inst_idx = inst_i
+            } else {
+                return EncodeResult.Rejected(verr("v1_1_deferred", "multi-function module with instantiate_func cannot be remapped in KBC1 v1.0", inst_i, -1))
+            }
+        } else {
+            return EncodeResult.Rejected(verr("invalid_function", "entry_func is empty", inst_i, -1))
+        }
+    } else if verified.module.entry_func != 0 {
+        return EncodeResult.Rejected(verr("v1_1_deferred", "non-zero entry_func cannot be represented in KBC1 v1.0", verified.module.entry_func as i64, -1))
+    }
+
+    let consts = verified.module.constants.as_slice()
+    let mut wconsts = Vec[KbcWireConstant].with_capacity(consts.len())
+    let mut ci = 0
+    while ci < consts.len() {
+        let v = consts[ci]
+        if v.tag == TAG_UNDEFINED {
+            wconsts.push(KbcWireConstant.Undefined)
+        } else if v.tag == TAG_NULL {
+            wconsts.push(KbcWireConstant.Null)
+        } else if v.tag == TAG_BOOL {
+            wconsts.push(KbcWireConstant.Bool(v.payload != 0))
+        } else if v.tag == TAG_INT {
+            wconsts.push(KbcWireConstant.Int(v.payload))
+        } else if v.tag == TAG_FLOAT {
+            let bits = builtin.bitcast[u64](v.payload)
+            if !kbc_is_canonical_float_bits(bits) {
+                return EncodeResult.Rejected(verr("invalid_constant", "cannot encode non-canonical NaN", -1, -1))
+            }
+            wconsts.push(KbcWireConstant.FloatBits(bits))
+        } else if v.tag == TAG_STRING {
+            let text = verified.module.atoms.resolve(v.atom_id())
+            if !kbc_valid_const_text(text, KBC_MAX_CONST_STR_BYTES) {
+                return EncodeResult.Rejected(verr("invalid_constant", "string constant contains NUL or exceeds 4 MiB", -1, -1))
+            }
+            wconsts.push(KbcWireConstant.Text(text))
+        } else {
+            return EncodeResult.Rejected(verr("v1_1_deferred", "constant tag not representable in KBC1 v1.0", -1, -1))
+        }
+        ci += 1
+    }
+
+    let mut wfuncs = Vec[KbcWireFunction].with_capacity(funcs.len())
+    let mut total_insns: i64 = 0
+    let mut max_stack: u32 = 1
+    let mut max_locals: u32 = 0
+    let mut fi = 0
+    let mut out_fi = 0
+    while fi < funcs.len() {
+        if fi == skip_inst_idx {
+            fi += 1
+            continue
+        }
+        if funcs[fi].is_arrow || funcs[fi].is_async || funcs[fi].is_generator || funcs[fi].is_constructor ||
+            funcs[fi].is_derived_ctor || funcs[fi].uses_arguments || funcs[fi].upvals.len() > 0 || funcs[fi].ic_count > 0 {
+            return EncodeResult.Rejected(verr("v1_1_deferred", "function metadata (closures/async/gen/ctor/upvals/IC) is deferred to KBC1 v1.1", fi, -1))
+        }
+        let code = funcs[fi].code.as_slice()
+        let mut wcode = Vec[KbcWireInstr].with_capacity(code.len())
+        let mut ii = 0
+        while ii < code.len() {
+            let ins = code[ii]
+            let desc = match opcode_desc(ins.op) {
+                Some(d) => d,
+                None => {
+                    return EncodeResult.Rejected(verr("reserved_opcode", "cannot encode unknown/gap opcode", fi, ii))
+                },
+            }
+            if !desc.kbc_v1_0 {
+                return EncodeResult.Rejected(verr("v1_1_deferred", "opcode " + desc.name + " is deferred to KBC1 v1.1", fi, ii))
+            }
+            wcode.push(KbcWireInstr { op: ins.op, flags: ins.flags, a: ins.a, b: ins.b, c: ins.c, imm: ins.imm })
+            ii += 1
+        }
+        total_insns += code.len()
+        let rc = funcs[fi].reg_count as u32
+        let mut fname = "fn" + fmt_i64(fi)
+        let mut param_count = funcs[fi].param_count as u32
+        let mut local_count = rc
+        let mut fn_max_stack: u32 = 0
+        if has_meta && out_fi < meta_layouts.len() &&
+            ((meta_layouts[out_fi].local_count as i64) + (meta_layouts[out_fi].max_stack as i64)) == (rc as i64) &&
+            meta_layouts[out_fi].param_count == param_count {
+            fname = "" + meta_layouts[out_fi].name
+            local_count = meta_layouts[out_fi].local_count
+            fn_max_stack = meta_layouts[out_fi].max_stack
+        } else {
+            let raw_name = verified.module.atoms.resolve(funcs[fi].name_atom)
+            if byte_len(raw_name) > 0 && kbc_valid_name(raw_name) {
+                fname = raw_name
+            }
+        }
+        if fn_max_stack > max_stack { max_stack = fn_max_stack }
+        if local_count > max_locals { max_locals = local_count }
+        wfuncs.push(KbcWireFunction {
+            name: fname,
+            flags: 0,
+            param_count: param_count,
+            local_count: local_count,
+            max_stack: fn_max_stack,
+            code: wcode,
+        })
+        out_fi += 1
+        fi += 1
+    }
+
+    let source = if has_meta {
+        KbcSourceIdentity {
+            uri: "" + meta_source.uri,
+            sha256_hex: "" + meta_source.sha256_hex,
+            source_length: meta_source.source_length,
+        }
+    } else {
+        let uri = if kbc_valid_uri(verified.module.name) {
+            "" + verified.module.name
+        } else {
+            "kbc1://module"
+        }
+        KbcSourceIdentity.zero(uri)
+    }
+    let lim = if has_meta {
+        meta_limits
+    } else {
+        KbcResourceLimits {
+            max_stack: if max_stack == 0 { 1 } else { max_stack },
+            max_locals: max_locals,
+            max_constants: if (consts.len() as u32) == 0 { 1 } else { consts.len() as u32 },
+            max_instructions: if (total_insns as u32) == 0 { 1 } else { total_insns as u32 },
+            max_recursion: 64,
+            max_memory_bytes: 1024 * 1024,
+        }
+    }
+    let wire_mod = KbcWireModule {
+        source: source,
+        limits: lim,
+        constants: wconsts,
+        functions: wfuncs,
+    }
+    return match kbc_encode_wire(wire_mod) {
+        Ok(bytes) => EncodeResult.Encoded(bytes),
+        Err(e) => EncodeResult.Rejected(e),
+    }
+}
+
+pub fn kbc_encode_verified_with_meta(verified: VerifiedModule, meta: KbcWireMeta) -> EncodeResult {
+    return kbc_encode_verified_inner(verified, true, meta.source, meta.limits, meta.func_layouts.as_slice())
+}
+
+pub fn kbc_encode_verified_module(verified: VerifiedModule) -> EncodeResult {
+    let empty_layouts = Vec[KbcFuncLayout].new()
+    let zero_lim = KbcResourceLimits {
+        max_stack: 1,
+        max_locals: 0,
+        max_constants: 1,
+        max_instructions: 1,
+        max_recursion: 64,
+        max_memory_bytes: 1024 * 1024,
+    }
+    return kbc_encode_verified_inner(verified, false, KbcSourceIdentity.zero("kbc1://module"), zero_lim, empty_layouts.as_slice())
+}

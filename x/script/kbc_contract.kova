@@ -6,44 +6,24 @@
 package x.script
 
 import heap
+import kbc_verify
 import m1_module_types
+import module_loader_kbc
 import opcode
 import std.bytes.{Bytes}
 
 pub fn kbc_encode_impl(module: VerifiedModule) -> EncodeResult {
-    if module.instruction_count() < 0 {
-        return EncodeResult.Rejected(ModuleVerifyError.make("invalid_module", "negative instruction count"))
-    }
-    return EncodeResult.Rejected(ModuleVerifyError.make(
-        "not_implemented_m1c",
-        "KBC1 encoder seam is fail-closed until M1-C integration",
-    ))
+    return kbc_encode_verified_module(module)
 }
 
 pub fn kbc_decode_and_verify_impl(bytes: Bytes, limits: DecodeLimits) -> VerifyResult {
-    let _ = limits
-    if bytes.len() < 0 {
-        return VerifyResult.Rejected(ModuleVerifyError.make("invalid_input", "negative byte length"))
-    }
-    return VerifyResult.Rejected(ModuleVerifyError.make(
-        "not_implemented_m1c",
-        "KBC1 decoder/verifier seam is fail-closed until M1-C integration",
-    ))
+    return kbc_decode_and_verify(bytes, limits)
 }
 
 pub fn kbc_verify_script_module_impl(move module: ScriptModule, limits: VerifyLimits) -> VerifyResult {
-    let _ = module
-    let _ = limits
-    return VerifyResult.Rejected(ModuleVerifyError.make(
-        "not_implemented_m1c",
-        "script module verifier seam is fail-closed until M1-C integration",
-    ))
+    return kbc_verify_script_module(move module, limits)
 }
 
 pub fn kbc_install_module_impl(mut realm: Realm, move module: VerifiedModule) -> InstallResult {
-    let VerifiedModule { module: inner, features: _f, instruction_count: _ic, max_frame_slots: _mf } = move module
-    return match realm.register_module_owned(move inner, true) {
-        Ok(id) => InstallResult.Installed(id),
-        Err(err) => InstallResult.Rejected(err),
-    }
+    return kbc_install_verified_module(mut realm, move module)
 }
