@@ -61,18 +61,22 @@ fn bigint_parse_decimal(s: String) -> Result[i64, ScriptError] {
     }
     let mut i = 0
     let mut neg = false
+    let mut has_sign = false
     let first = unsafe { keel_str_byte_at(s, 0) }
     if first == 45 { // '-'
         neg = true
+        has_sign = true
         i = 1
     } else if first == 43 { // '+'
+        has_sign = true
         i = 1
     }
     if i >= n {
         return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Cannot convert " + s + " to a BigInt"))
     }
     let mut base: i64 = 10
-    if i + 1 < n && unsafe { keel_str_byte_at(s, i) } == 48 {
+    // Per ES StringToBigInt, non-decimal prefixes (0x/0o/0b) are ONLY allowed without a leading sign.
+    if !has_sign && i + 1 < n && unsafe { keel_str_byte_at(s, i) } == 48 {
         let p = unsafe { keel_str_byte_at(s, i + 1) }
         if p == 120 || p == 88 { base = 16; i += 2 }
         else if p == 111 || p == 79 { base = 8; i += 2 }
@@ -1198,6 +1202,15 @@ impl LangSemantics for TsSemantics {
         let src = "" + src_ref[0]
         if is_json || ends_with(resolved, ".json") {
             let parsed_json = exec_json_parse(mut vm, src, ScriptValue.undefined())?
+            let _pin_json = vm.realm.pinned_roots.len()
+            if parsed_json.is_object() || parsed_json.is_heap_string() {
+                vm.realm.pinned_roots.push(parsed_json)
+            }
+            defer {
+                while vm.realm.pinned_roots.len() > _pin_json {
+                    let _ = vm.realm.pinned_roots.pop()
+                }
+            }
             let synth = compile_ts_module(resolved, "export default undefined;")?
             let midx = m1_verify_and_install_module(mut vm.realm, move synth)?
             let mi = midx as i64
@@ -3500,23 +3513,34 @@ fn dispatch_scalar_and_math_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i
         return Ok(ScriptValue.from_bool(sem.is_truthy(vm.realm, a0)))
     }
     if bid == BI_BIGINT_CTOR {
-        if a0.is_bigint() { return Ok(a0) }
-        if a0.is_int() { return Ok(ScriptValue.from_bigint(a0.payload)) }
-        if a0.is_bool() { return Ok(ScriptValue.from_bigint(a0.payload)) }
-        if a0.is_string() {
-            let s = trim(vm.realm.str_val(a0))
+        let prim = if a0.is_object() { js_to_primitive(vm, a0, false)? } else { a0 }
+        let _pin_bi = vm.realm.pinned_roots.len()
+        if prim.is_heap_string() { vm.realm.pinned_roots.push(prim) }
+        defer {
+            while vm.realm.pinned_roots.len() > _pin_bi {
+                let _ = vm.realm.pinned_roots.pop()
+            }
+        }
+        if prim.is_bigint() { return Ok(prim) }
+        if prim.is_int() { return Ok(ScriptValue.from_bigint(prim.payload)) }
+        if prim.is_bool() { return Ok(ScriptValue.from_bigint(prim.payload)) }
+        if prim.is_string() {
+            let s = trim(vm.realm.str_val(prim))
             let v = bigint_parse_decimal(s)?
             return Ok(ScriptValue.from_bigint(v))
         }
-        let nf = a0.as_f64()
-        if is_nan(nf) || is_inf(nf) || nf.floor() != nf {
-            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "The number cannot be converted to a BigInt because it is not an integer"))
+        if prim.is_number() {
+            let nf = prim.as_f64()
+            if is_nan(nf) || is_inf(nf) || nf.floor() != nf {
+                return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "The number cannot be converted to a BigInt because it is not an integer"))
+            }
+            let limit = 9223372036854775808.0
+            if nf >= limit || nf < -limit {
+                return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "BigInt out of i64 range"))
+            }
+            return Ok(ScriptValue.from_bigint(nf as i64))
         }
-        let limit = 9223372036854775808.0
-        if nf >= limit || nf < -limit {
-            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "BigInt out of i64 range"))
-        }
-        return Ok(ScriptValue.from_bigint(nf as i64))
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot convert value to a BigInt"))
     }
     if bid == BI_SYMBOL_CTOR {
         let desc = if a0.is_undefined() { "" } else { sem.to_string_val(vm, a0)? }

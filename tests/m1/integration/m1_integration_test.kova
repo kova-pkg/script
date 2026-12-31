@@ -13,6 +13,7 @@ import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.process.{exit}
 import x.script.{
+    ATOM_VALUE,
     BIN_ADD, BIN_LE, BIN_SUB,
     CallRequest, CallResult, CALL_KIND_ORDINARY,
     CompileOrExecErr, DecodeLimits, EncodeResult, GcResult, HostCallCtx,
@@ -21,6 +22,7 @@ import x.script.{
     OP_BINARY, OP_GET_GLOBAL, OP_JUMP, OP_JUMP_IF_FALSE, OP_LOAD_CONST,
     OP_LOAD_INT, OP_LOOP_BACKEDGE, OP_MOVE, OP_RETURN,
     Realm, SandboxLimits, ScriptErrKind, ScriptError, ScriptModule, ScriptValue,
+    TAG_HEAP_STR,
     VerifyResult, call_value, collect_garbage, gc_safepoint, is_interrupted, kbc_encode_wire,
     m1_decode_verify_and_install_kbc1, m1_gc_safepoint,
     m1_verify_and_encode_kbc1, m1_verify_and_install_module,
@@ -174,11 +176,8 @@ fn check_diff_case(label: String, src: String, expected: String) -> Result[void,
         Ok(b) => b,
         Err(ve) => return Err(label + " encode failed: " + ve.code + ": " + ve.message),
     }
-    let midx = m1_decode_verify_and_install_kbc1(mut rt_kbc.vm.realm, kbc_bytes) catch e {
-        return Err(label + " decode/verify/install failed: " + e.format())
-    }
-    let val = rt_kbc.vm.eval_module(midx) catch e {
-        return Err(label + " kbc eval failed: " + e.format())
+    let val = rt_kbc.eval_kbc1(kbc_bytes) catch e {
+        return Err(label + " eval_kbc1 failed: " + e.format())
     }
     let lang = rt_kbc.vm.lang
     let kbc_out = lang.to_string_val(mut rt_kbc.vm, val) catch e {
@@ -403,6 +402,155 @@ fn test_deep_recursion_native_reentry_fuel_interrupt_under_gc() -> Result[void, 
     return Ok(void)
 }
 
+fn arm_gc_pending(mut realm: Realm) -> void {
+    let mut i = 0
+    while i < 4200 {
+        realm.gc_driver.record_logical_alloc()
+        i += 1
+    }
+}
+
+fn host_arm_gc(ctx: HostCallCtx, mut realm: Realm, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let _ = ctx
+    let _ = args.len()
+    arm_gc_pending(mut realm)
+    return Ok(ScriptValue.undefined())
+}
+
+fn test_r1_review_regressions() -> Result[void, String] {
+    // 1) P0 #1 + P1 #8: Public eval_kbc1 & eval_named keep returned heap string & object alive across exit GC.
+    {
+        let mut rt = TsRuntime.create() catch e { return Err(e.format()) }
+        defer { rt.destroy() }
+        let _ = rt.register_fn("armGc", host_arm_gc) catch e { return Err(e.format()) }
+        let c_before = rt.vm.realm.gc_stats_snapshot().collections
+        let compiled_str = compile_ts_module("kbc_str.js", "'alpha_' + 'beta_kbc'") catch e { return Err(e.format()) }
+        let kbc_str = match m1_verify_and_encode_kbc1(move compiled_str) {
+            Ok(b) => b,
+            Err(ve) => return Err("kbc_str encode: " + ve.code + ": " + ve.message),
+        }
+        let s_val = rt.eval_kbc1(kbc_str) catch e { return Err("kbc_str eval_kbc1: " + e.format()) }
+        assert_true(rt.vm.realm.str_val(s_val) == "alpha_beta_kbc", "eval_kbc1 heap string result corrupted")?
+
+        // Return freshly allocated heap string with GC deterministically pending at module exit.
+        let hs_res = rt.eval("const tmp = 'live_' + 'exit_' + 'str'; armGc(); tmp;") catch e { return Err(e.format()) }
+        let c_after_str = rt.vm.realm.gc_stats_snapshot().collections
+        assert_true(c_after_str > c_before, "exit safepoint GC must run when armed (heap string)")?
+        assert_true(rt.vm.realm.str_val(hs_res) == "live_exit_str", "returned heap string must survive exit GC")?
+
+        // Return freshly allocated object with GC deterministically pending at module exit.
+        let obj_res = rt.eval("const o = { marker: 'ok_' + 'obj', n: 42 }; armGc(); o;") catch e { return Err(e.format()) }
+        let c_after_obj = rt.vm.realm.gc_stats_snapshot().collections
+        assert_true(c_after_obj > c_after_str, "exit safepoint GC must run when armed (object)")?
+        assert_true(obj_res.is_object() && rt.vm.realm.is_object_alive(obj_res.obj_id()), "returned object must survive exit GC")?
+    }
+
+    // 2) P0 #2: Verified KBC1 backward OP_JUMP loop MUST exhaust finite fuel.
+    {
+        let mut rt = TsRuntime.with_limits(SandboxLimits { fuel: 500, max_call_depth: 64, max_objects: 8192 }, 8 * 1024 * 1024) catch e {
+            return Err(e.format())
+        }
+        defer { rt.destroy() }
+        let mut lcode = Vec[KbcWireInstr].with_capacity(2)
+        lcode.push(KbcWireInstr { op: OP_LOAD_INT, flags: 0, a: 0, b: 0, c: 0, imm: 1 })
+        lcode.push(KbcWireInstr { op: OP_JUMP, flags: 0, a: 0, b: 0, c: 0, imm: 0 })
+        let mut funcs = Vec[KbcWireFunction].with_capacity(1)
+        funcs.push(KbcWireFunction {
+            name: "spin",
+            flags: 0,
+            param_count: 0,
+            local_count: 1,
+            max_stack: 1,
+            code: move lcode,
+        })
+        let wm = KbcWireModule {
+            source: KbcSourceIdentity.zero("kbc1://integration/spin.js"),
+            limits: KbcResourceLimits {
+                max_stack: 8, max_locals: 8, max_constants: 8,
+                max_instructions: 16, max_recursion: 16, max_memory_bytes: 1024 * 1024,
+            },
+            constants: Vec[KbcWireConstant].new(),
+            functions: move funcs,
+        }
+        let spin_bytes = match kbc_encode_wire(wm) {
+            Ok(b) => b,
+            Err(ve) => return Err("spin encode failed: " + ve.code + ": " + ve.message),
+        }
+        match rt.eval_kbc1(spin_bytes) {
+            Ok(_) => return Err("backward OP_JUMP KBC1 loop bypassed fuel limit!"),
+            Err(err) => {
+                assert_true(err.kind == ScriptErrKind.FuelExhausted, "expected FuelExhausted on backward OP_JUMP loop, got " + err.format())?
+            },
+        }
+    }
+
+    // 3) P0 #3: JSON import keeps parsed object rooted across namespace alloc & GC.
+    {
+        let mut rt = TsRuntime.create() catch e { return Err(e.format()) }
+        defer { rt.destroy() }
+        rt.add_module("./data.json", "{\"title\":\"rooted_json\",\"items\":[1,2,3]}")
+        arm_gc_pending(mut rt.vm.realm)
+        let out = rt.eval_to_string("import cfg from './data.json'; cfg.title + ':' + cfg.items.length;") catch e {
+            return Err("json import under GC failed: " + e.format())
+        }
+        assert_true(out == "rooted_json:3", "JSON import object corrupted across GC: " + out)?
+    }
+
+    // 4) P1 #5: Realm.concat_heap_strs keeps unpinned local operands alive across pending GC.
+    {
+        let mut rt = TsRuntime.create() catch e { return Err(e.format()) }
+        defer { rt.destroy() }
+        let s1 = rt.vm.realm.alloc_heap_str("unpinned_left_") catch e { return Err(e.format()) }
+        let s2 = rt.vm.realm.alloc_heap_str("unpinned_right") catch e { return Err(e.format()) }
+        let c0 = rt.vm.realm.gc_stats_snapshot().collections
+        arm_gc_pending(mut rt.vm.realm)
+        let joined = rt.vm.realm.concat_heap_strs(s1, s2) catch e { return Err("concat_heap_strs failed: " + e.format()) }
+        let c1 = rt.vm.realm.gc_stats_snapshot().collections
+        assert_true(c1 > c0, "concat_heap_strs must trigger pending GC")?
+        assert_true(rt.vm.realm.str_val(joined) == "unpinned_left_unpinned_right", "concat_heap_strs lost operand bytes across GC")?
+    }
+
+    // 5) P1 #6 & #7: BigInt rejects signed radix-prefixed strings and handles nonnumeric inputs per ES spec.
+    {
+        let mut rt = TsRuntime.create() catch e { return Err(e.format()) }
+        defer { rt.destroy() }
+        let bi_src =
+            "function throws(fn, cls) { try { fn(); return false; } catch (e) { return e instanceof cls; } }\n" +
+            "const badPrefixes = ['+0x10', '-0x10', '+0o10', '-0o10', '+0b10', '-0b10'];\n" +
+            "for (const s of badPrefixes) {\n" +
+            "  if (!throws(() => BigInt(s), SyntaxError)) throw new Error('expected SyntaxError for ' + s);\n" +
+            "  if (16n == s || -16n == s || 8n == s || -8n == s || 2n == s || -2n == s) throw new Error('loose == accepted ' + s);\n" +
+            "}\n" +
+            "if (!throws(() => BigInt(null), TypeError)) throw new Error('BigInt(null) must throw TypeError');\n" +
+            "if (!throws(() => BigInt(undefined), TypeError)) throw new Error('BigInt(undefined) must throw TypeError');\n" +
+            "if (!throws(() => BigInt(Symbol('s')), TypeError)) throw new Error('BigInt(Symbol) must throw TypeError');\n" +
+            "if (BigInt({ valueOf() { return 42; } }) !== 42n) throw new Error('BigInt object valueOf failed');\n" +
+            "if (BigInt({ toString() { return '0xff'; } }) !== 255n) throw new Error('BigInt object toString failed');\n" +
+            "'ok';"
+        let bi_out = rt.eval_to_string(bi_src) catch e { return Err("BigInt R1 regression failed: " + e.format()) }
+        assert_true(bi_out == "ok", "BigInt R1 regression mismatch: " + bi_out)?
+    }
+
+    // 6) P1 #4: Reentrant getter dispatch preserves interrupt polling ticks.
+    {
+        let mut rt = TsRuntime.create() catch e { return Err(e.format()) }
+        defer { rt.destroy() }
+        let ih = InterruptHandle.create() catch e { return Err(e.format()) }
+        defer { let _ = ih.destroy() }
+        rt.vm.set_interrupt(Some(ih))
+        let _ = rt.eval("const g = { get v() { return 1; } };") catch e { return Err(e.format()) }
+        ih.request() catch e { return Err(e.format()) }
+        match rt.eval("let acc = 0; for (let i = 0; i < 2000; i++) { acc += g.v; } acc;") {
+            Ok(_) => return Err("expected interrupt inside getter loop"),
+            Err(err) => { assert_true(is_interrupted(err), "expected Interrupted, got " + err.format())? },
+        }
+        rt.vm.set_interrupt(None)
+    }
+
+    println("PASS test_r1_review_regressions (all 6 R1 groups)")
+    return Ok(void)
+}
+
 fn main() -> void {
     let b0 = unsafe { keel_rt_audit_live_bytes() }
     let h0 = unsafe { keel_rt_audit_live_handles() }
@@ -411,6 +559,7 @@ fn main() -> void {
     test_differential_source_vs_kbc1() catch e { println("FAIL: " + e); exit(1) }
     test_malformed_kbc1_fail_closed() catch e { println("FAIL: " + e); exit(1) }
     test_deep_recursion_native_reentry_fuel_interrupt_under_gc() catch e { println("FAIL: " + e); exit(1) }
+    test_r1_review_regressions() catch e { println("FAIL: " + e); exit(1) }
     test_10k_safepoint_gc_plateau() catch e { println("FAIL: " + e); exit(1) }
 
     let b1 = unsafe { keel_rt_audit_live_bytes() }

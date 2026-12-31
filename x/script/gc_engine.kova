@@ -197,22 +197,40 @@ impl Realm {
     }
 
     /// Copy raw UTF-8/WTF-8 bytes of a string value into a heap `Bytes` buffer
-    /// (never allocates inside `string_arena`).
+    /// (never silently substitutes empty bytes on invalid/collected handles).
     @no_suspend
-    fn str_bytes_copy(self, val: ScriptValue) -> Bytes {
+    fn str_bytes_copy(self, val: ScriptValue) -> Result[Bytes, ScriptError] {
         if val.tag == TAG_STRING {
             let s = self.atoms.resolve(val.atom_id())
-            return Bytes.from_str(s) catch { Bytes.new() }
+            let b = Bytes.from_str(s) catch {
+                return Err(make_gc_oom_error("failed to copy atom string bytes"))
+            }
+            return Ok(b)
         }
         if val.tag == TAG_HEAP_STR {
-            return self.heap_strings.view_bytes(StringId.new(val.heap_str_id()), |src| Bytes.from_slice(src)) ?? Bytes.new()
+            return match self.heap_strings.view_bytes(StringId.new(val.heap_str_id()), |src| Bytes.from_slice(src)) {
+                Some(b) => Ok(b),
+                None => Err(ScriptError.runtime(ScriptErrKind.HostError, "InternalError", "invalid heap string handle during concat")),
+            }
         }
-        return Bytes.new()
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "expected string operand in concat_heap_strs"))
     }
 
-    /// Concatenate two JS string values directly into a `TAG_HEAP_STR` without
-    /// allocating intermediate copies inside `string_arena`.
+    /// Concatenate two JS string values directly into a `TAG_HEAP_STR` while
+    /// rooting both operands across any adaptive or emergency GC cycle.
     pub fn concat_heap_strs(mut self, a: ScriptValue, b: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        let pin_base = self.pinned_roots.len()
+        if a.is_heap_string() || a.is_object() {
+            self.pinned_roots.push(a)
+        }
+        if b.is_heap_string() || b.is_object() {
+            self.pinned_roots.push(b)
+        }
+        defer {
+            while self.pinned_roots.len() > pin_base {
+                let _ = self.pinned_roots.pop()
+            }
+        }
         let la = self.str_byte_len(a)
         let lb = self.str_byte_len(b)
         let total = la.checked_add(lb) ?? {
@@ -230,8 +248,8 @@ impl Realm {
             let mut empty = Vec[ScriptValue].new()
             let _ = self.collect_gc_via_x_gc(empty, empty, false, reason)
         }
-        let ba = self.str_bytes_copy(a)
-        let bb = self.str_bytes_copy(b)
+        let ba = self.str_bytes_copy(a)?
+        let bb = self.str_bytes_copy(b)?
         let sa = ba.as_slice()
         let sb = bb.as_slice()
         let mut buf = Bytes.with_capacity(total)

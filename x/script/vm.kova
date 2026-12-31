@@ -2984,6 +2984,9 @@ impl RegisterVm {
         let mut dispose_base: i64 = 0
         let mut code_len: i64 = 0
         while self.realm.exec_state.frames.len() > floor {
+            if reload_frame {
+                ticks = self.dispatch_ticks.iter_get(0)
+            }
             ticks += 1
             if ticks >= INTERRUPT_POLL_INTERVAL {
                 ticks = 0
@@ -3004,6 +3007,7 @@ impl RegisterVm {
             }
 
             if reload_frame {
+                ticks = self.dispatch_ticks.iter_get(0)
                 top_idx = self.realm.exec_state.frames.len() - 1
                 if self.frame_meta.as_slice()[top_idx].has_disposal {
                     let _ = self.dispatch_ticks.set(0, ticks)
@@ -3452,6 +3456,18 @@ impl RegisterVm {
             if op == OP_JUMP_IF_FALSE {
                 let cond = self.realm.exec_state.reg_stack.iter_get(ra)
                 if !lang.is_truthy(self.realm, cond) {
+                    if ins.imm < pc {
+                        let fuel = self.realm.counters.iter_get(CNT_FUEL)
+                        if fuel < 1 {
+                            self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = pc
+                            let _ = self.dispatch_ticks.set(0, ticks)
+                            let _ = self.realm.counters.set(CNT_FUEL, 0)
+                            self.set_frame_pending_err(top_idx, ScriptError.runtime(ScriptErrKind.FuelExhausted, "RangeError", "script execution fuel limit exceeded"))
+                            reload_frame = true
+                            continue
+                        }
+                        let _ = self.realm.counters.set(CNT_FUEL, fuel - 1)
+                    }
                     pc = ins.imm
                 }
                 continue
@@ -3459,11 +3475,35 @@ impl RegisterVm {
             if op == OP_JUMP_IF_TRUE {
                 let cond = self.realm.exec_state.reg_stack.iter_get(ra)
                 if lang.is_truthy(self.realm, cond) {
+                    if ins.imm < pc {
+                        let fuel = self.realm.counters.iter_get(CNT_FUEL)
+                        if fuel < 1 {
+                            self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = pc
+                            let _ = self.dispatch_ticks.set(0, ticks)
+                            let _ = self.realm.counters.set(CNT_FUEL, 0)
+                            self.set_frame_pending_err(top_idx, ScriptError.runtime(ScriptErrKind.FuelExhausted, "RangeError", "script execution fuel limit exceeded"))
+                            reload_frame = true
+                            continue
+                        }
+                        let _ = self.realm.counters.set(CNT_FUEL, fuel - 1)
+                    }
                     pc = ins.imm
                 }
                 continue
             }
             if op == OP_JUMP {
+                if ins.imm < pc {
+                    let fuel = self.realm.counters.iter_get(CNT_FUEL)
+                    if fuel < 1 {
+                        self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = pc
+                        let _ = self.dispatch_ticks.set(0, ticks)
+                        let _ = self.realm.counters.set(CNT_FUEL, 0)
+                        self.set_frame_pending_err(top_idx, ScriptError.runtime(ScriptErrKind.FuelExhausted, "RangeError", "script execution fuel limit exceeded"))
+                        reload_frame = true
+                        continue
+                    }
+                    let _ = self.realm.counters.set(CNT_FUEL, fuel - 1)
+                }
                 pc = ins.imm
                 continue
             }
@@ -3526,7 +3566,15 @@ impl RegisterVm {
                 let mv = self.realm.exec_state.reg_stack.iter_get(rb)
                 let _ = self.realm.exec_state.reg_stack.set(ra, mv)
             } else if op == OP_JUMP {
-                self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = ins.imm
+                if ins.imm < pc {
+                    if let Err(e) = self.realm.consume_fuel(1) {
+                        self.set_frame_pending_err(top_idx, e.clone())
+                    } else {
+                        self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = ins.imm
+                    }
+                } else {
+                    self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = ins.imm
+                }
             } else if op == OP_LOOP_BACKEDGE {
                 if let Err(e) = self.realm.consume_fuel(1) {
                     self.set_frame_pending_err(top_idx, e.clone())
@@ -3536,22 +3584,54 @@ impl RegisterVm {
             } else if op == OP_JUMP_IF_TRUE {
                 let cond = self.realm.exec_state.reg_stack.iter_get(ra)
                 if lang.is_truthy(self.realm, cond) {
-                    self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = ins.imm
+                    if ins.imm < pc {
+                        if let Err(e) = self.realm.consume_fuel(1) {
+                            self.set_frame_pending_err(top_idx, e.clone())
+                        } else {
+                            self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = ins.imm
+                        }
+                    } else {
+                        self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = ins.imm
+                    }
                 }
             } else if op == OP_JUMP_IF_FALSE {
                 let cond = self.realm.exec_state.reg_stack.iter_get(ra)
                 if !lang.is_truthy(self.realm, cond) {
-                    self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = ins.imm
+                    if ins.imm < pc {
+                        if let Err(e) = self.realm.consume_fuel(1) {
+                            self.set_frame_pending_err(top_idx, e.clone())
+                        } else {
+                            self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = ins.imm
+                        }
+                    } else {
+                        self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = ins.imm
+                    }
                 }
             } else if op == OP_JUMP_IF_NULLISH {
                 let cond = self.realm.exec_state.reg_stack.iter_get(ra)
                 if cond.is_nullish() {
-                    self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = ins.imm
+                    if ins.imm < pc {
+                        if let Err(e) = self.realm.consume_fuel(1) {
+                            self.set_frame_pending_err(top_idx, e.clone())
+                        } else {
+                            self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = ins.imm
+                        }
+                    } else {
+                        self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = ins.imm
+                    }
                 }
             } else if op == OP_JUMP_IF_NOT_UNDEF {
                 let cond = self.realm.exec_state.reg_stack.iter_get(ra)
                 if !cond.is_undefined() {
-                    self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = ins.imm
+                    if ins.imm < pc {
+                        if let Err(e) = self.realm.consume_fuel(1) {
+                            self.set_frame_pending_err(top_idx, e.clone())
+                        } else {
+                            self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = ins.imm
+                        }
+                    } else {
+                        self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = ins.imm
+                    }
                 }
             } else if op == OP_CHECK_TDZ {
                 let v = self.realm.exec_state.reg_stack.iter_get(ra)
@@ -4539,6 +4619,12 @@ impl RegisterVm {
                 })
                 self.handler_errors.push(HandlerErrMeta { has_err: false, err: empty_script_error() })
             } else if op == OP_JUMP_UNWIND {
+                if ins.imm < pc {
+                    if let Err(e) = self.realm.consume_fuel(1) {
+                        self.set_frame_pending_err(top_idx, e.clone())
+                        continue
+                    }
+                }
                 let jump = UnwindJump {
                     pc: ins.imm, try_depth: ins.a as i64, dispose_depth: ins.b as i64, close_reg: ins.c,
                 }

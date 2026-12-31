@@ -103,20 +103,47 @@ impl TsRuntime {
         return self.eval_named("<eval.ts>", code)
     }
 
+    fn eval_module_with_safepoint(mut self, midx: u32) -> Result[ScriptValue, ScriptError] {
+        match self.vm.eval_module(midx) {
+            Ok(value) => {
+                let base = self.vm.realm.pinned_roots.len()
+                if value.is_object() || value.is_heap_string() {
+                    self.vm.realm.pinned_roots.push(value)
+                }
+                defer {
+                    while self.vm.realm.pinned_roots.len() > base {
+                        let _ = self.vm.realm.pinned_roots.pop()
+                    }
+                }
+                let _ = m1_gc_safepoint(mut self.vm.realm)
+                return Ok(value)
+            },
+            Err(err) => {
+                let base = self.vm.realm.pinned_roots.len()
+                if err.thrown.is_object() || err.thrown.is_heap_string() {
+                    self.vm.realm.pinned_roots.push(err.thrown)
+                }
+                defer {
+                    while self.vm.realm.pinned_roots.len() > base {
+                        let _ = self.vm.realm.pinned_roots.pop()
+                    }
+                }
+                let _ = m1_gc_safepoint(mut self.vm.realm)
+                return Err(err)
+            },
+        }
+    }
+
     fn run_module(mut self, move module: ScriptModule) -> Result[ScriptValue, ScriptError] {
         let midx = m1_verify_and_install_module(mut self.vm.realm, move module)?
-        let res = self.vm.eval_module(midx)
-        let _ = m1_gc_safepoint(mut self.vm.realm)
-        return res
+        return self.eval_module_with_safepoint(midx)
     }
 
     pub fn eval_kbc1(mut self, bytes: Bytes) -> Result[ScriptValue, ScriptError] {
         let arena = self.string_arena
         let result = with (mem: arena) {
             let midx = m1_decode_verify_and_install_kbc1(mut self.vm.realm, bytes)?
-            let res = self.vm.eval_module(midx)
-            let _ = m1_gc_safepoint(mut self.vm.realm)
-            res
+            self.eval_module_with_safepoint(midx)
         }
         return match result {
             Ok(value) => Ok(value),
@@ -142,6 +169,15 @@ impl TsRuntime {
 
     fn evaluate_string(mut self, code: String) -> Result[String, ScriptError] {
         let v = self.compile_and_run("<eval.ts>", code)?
+        let base = self.vm.realm.pinned_roots.len()
+        if v.is_object() || v.is_heap_string() {
+            self.vm.realm.pinned_roots.push(v)
+        }
+        defer {
+            while self.vm.realm.pinned_roots.len() > base {
+                let _ = self.vm.realm.pinned_roots.pop()
+            }
+        }
         let lang = self.vm.lang
         return lang.to_string_val(mut self.vm, v)
     }
