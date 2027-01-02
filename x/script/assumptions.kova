@@ -104,6 +104,8 @@ pub struct AssumptionRegistry {
     pub global_binding_epoch: u64,
     pub builtin_epoch: u64,
     pub array_epoch: u64,
+    pub last_shape_proto_epoch: u64,
+    pub last_shape_mut_epoch: u64,
     pub total_invalidations: i64,
     pub cells: Vec[AssumptionCell],
     pub dependents: Vec[AssumptionDependent],
@@ -120,6 +122,8 @@ impl AssumptionRegistry {
             global_binding_epoch: 1,
             builtin_epoch: 1,
             array_epoch: 1,
+            last_shape_proto_epoch: 1,
+            last_shape_mut_epoch: 1,
             total_invalidations: 0,
             cells: Vec[AssumptionCell].with_capacity(0),
             dependents: Vec[AssumptionDependent].with_capacity(0),
@@ -329,6 +333,11 @@ impl AssumptionRegistry {
         return self.invalidate_matching(ASSUMP_GLOBAL_BINDING, atom_id as i64)
     }
 
+    /// Hook: wildcard global mutation (e.g. `Object.assign(globalThis, ...)` or host callback).
+    pub fn on_all_globals_mutated(mut self) -> u32 {
+        return self.invalidate_matching(ASSUMP_GLOBAL_BINDING, -1)
+    }
+
     /// Hook: prototype chain link or prototype object property mutated.
     pub fn on_prototype_mutated(mut self, proto_obj_id: i64) -> u32 {
         return self.invalidate_matching(ASSUMP_PROTOTYPE_CHAIN, proto_obj_id)
@@ -349,21 +358,18 @@ impl AssumptionRegistry {
         return self.invalidate_matching(ASSUMP_ARRAY_REPR, arr_obj_id)
     }
 
-    /// Synchronize with `ShapeTable` mutation/prototype epochs (catches mutations
-    /// initiated inside `heap.kova` or `semantics.kova`).
+    /// Synchronize with `ShapeTable` mutation/prototype epochs via dedicated
+    /// watermarks so local `on_object_assumption_mutated` bumps never mask
+    /// `ShapeTable` `fork_with_proto` / `fork_update_attrs` / `fork_remove_prop`.
     pub fn sync_shape_table_epochs(mut self, shape_proto_epoch: u64, shape_mut_epoch: u64) -> u32 {
         let mut notified: u32 = 0
-        if shape_proto_epoch > self.prototype_epoch {
+        if shape_proto_epoch > self.last_shape_proto_epoch {
+            self.last_shape_proto_epoch = shape_proto_epoch
             notified += self.invalidate_matching(ASSUMP_PROTOTYPE_CHAIN, -1)
-            if shape_proto_epoch > self.prototype_epoch {
-                self.prototype_epoch = shape_proto_epoch
-            }
         }
-        if shape_mut_epoch > self.shape_epoch {
+        if shape_mut_epoch > self.last_shape_mut_epoch {
+            self.last_shape_mut_epoch = shape_mut_epoch
             notified += self.invalidate_matching(ASSUMP_SHAPE_LAYOUT, -1)
-            if shape_mut_epoch > self.shape_epoch {
-                self.shape_epoch = shape_mut_epoch
-            }
         }
         return notified
     }

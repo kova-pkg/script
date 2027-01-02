@@ -117,6 +117,29 @@ impl ShapePic {
         return -1
     }
 
+    /// Defense-in-depth writable own-data lookup for polymorphic store ICs.
+    @no_suspend
+    pub fn lookup_own_writable(self, shape_id: u32) -> i32 {
+        let sid = shape_id as i32
+        let cnt = self.count
+        if cnt == 0 || self.state == PIC_STATE_MEGA {
+            return -1
+        }
+        if self.e0.shape_id == sid && self.e0.kind == PIC_KIND_OWN_DATA && (self.e0.attrs & PROP_WRITABLE) != 0 {
+            return self.e0.slot
+        }
+        if cnt >= 2 && self.e1.shape_id == sid && self.e1.kind == PIC_KIND_OWN_DATA && (self.e1.attrs & PROP_WRITABLE) != 0 {
+            return self.e1.slot
+        }
+        if cnt >= 3 && self.e2.shape_id == sid && self.e2.kind == PIC_KIND_OWN_DATA && (self.e2.attrs & PROP_WRITABLE) != 0 {
+            return self.e2.slot
+        }
+        if cnt >= 4 && self.e3.shape_id == sid && self.e3.kind == PIC_KIND_OWN_DATA && (self.e3.attrs & PROP_WRITABLE) != 0 {
+            return self.e3.slot
+        }
+        return -1
+    }
+
     /// Lookup any matching PIC entry (own or prototype-guarded) for `shape_id`.
     @no_suspend
     pub fn lookup_entry(self, shape_id: u32) -> Option[PicEntry] {
@@ -271,7 +294,8 @@ impl MegamorphicPropCache {
         }
         let idx = mega_hash(shape_id, key, is_store)
         let e = self.entries.iter_get(idx)
-        if e.shape_id == (shape_id as i32) && e.key == key && e.is_store == is_store && e.slot >= 0 {
+        if e.shape_id == (shape_id as i32) && e.key == key && e.is_store == is_store && e.slot >= 0 &&
+           (!is_store || (e.attrs & PROP_WRITABLE) != 0) {
             self.hits += 1
             return e.slot
         }

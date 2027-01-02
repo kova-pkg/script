@@ -499,6 +499,7 @@ impl FeedbackManager {
     }
 
     /// Ensure O(1) slot table capacity for `mod_idx` with `func_count` functions.
+    /// Relocates module `mi`'s slice cleanly if `func_count` grows beyond current capacity.
     pub fn ensure_module_slots(mut self, mod_idx: u32, func_count: i64) -> void {
         let mi = mod_idx as i64
         if mi < 0 || func_count <= 0 { return }
@@ -506,7 +507,26 @@ impl FeedbackManager {
             self.mod_unit_base.push(-1)
             self.mod_func_count.push(0)
         }
-        if self.mod_unit_base.iter_get(mi) >= 0 {
+        let cur_base = self.mod_unit_base.iter_get(mi)
+        let cur_cnt = self.mod_func_count.iter_get(mi) as i64
+        if cur_base >= 0 {
+            if func_count <= cur_cnt {
+                return
+            }
+            let new_base = self.func_to_unit.len() as i32
+            self.func_to_unit.reserve(func_count)
+            let mut i = 0
+            while i < cur_cnt {
+                let prev_u = self.func_to_unit.iter_get((cur_base as i64) + i)
+                let _ = self.func_to_unit.push_reserved(prev_u)
+                i += 1
+            }
+            while i < func_count {
+                let _ = self.func_to_unit.push_reserved(-1)
+                i += 1
+            }
+            let _ = self.mod_unit_base.set(mi, new_base)
+            let _ = self.mod_func_count.set(mi, func_count as i32)
             return
         }
         let base = self.func_to_unit.len() as i32
@@ -580,6 +600,42 @@ impl FeedbackManager {
         return self.units.as_slice()[unit_idx].should_promote_to_profile(policy)
     }
 
+    /// Reserve bytes against the shared Realm feedback/quickening budget (Guardrail G8).
+    @no_suspend
+    pub fn try_reserve_bytes(mut self, bytes: i64) -> bool {
+        if bytes <= 0 { return true }
+        if self.used_bytes + bytes > self.budget_bytes {
+            return false
+        }
+        self.used_bytes += bytes
+        return true
+    }
+
+    /// Release previously reserved bytes when a DispatchPlan is invalidated/reclaimed.
+    @no_suspend
+    pub fn release_bytes(mut self, bytes: i64) -> void {
+        if bytes <= 0 { return }
+        if bytes >= self.used_bytes {
+            self.used_bytes = 0
+        } else {
+            self.used_bytes -= bytes
+        }
+    }
+
+    /// Conservative pre-allocation byte estimate for a FeedbackVector without allocating.
+    @no_suspend
+    pub fn estimate_vector_bytes(code_len: i64) -> i64 {
+        return (code_len * 8) + 128
+    }
+
+    /// Mark a unit as budget-exhausted so rejected units fail closed in O(1) without retry storms.
+    @no_suspend
+    pub fn mark_budget_exhausted(mut self, unit_idx: i64) -> void {
+        if unit_idx >= 0 && unit_idx < self.units.len() {
+            self.units.as_mut_slice()[unit_idx].budget_exhausted = true
+        }
+    }
+
     /// Install a pre-built `FeedbackVector` for `unit_idx` (enforcing `budget_bytes`).
     /// Returns the new `fb_idx`, or `-1` if policy/budget rejects it.
     pub fn try_install_vector(mut self, unit_idx: i64, move vec: FeedbackVector, policy: TierPolicy) -> i64 {
@@ -593,8 +649,12 @@ impl FeedbackManager {
         if cur.feedback_idx >= 0 {
             return cur.feedback_idx
         }
+        if cur.budget_exhausted {
+            return -1
+        }
         let need = vec.estimated_bytes
         if self.used_bytes + need > self.budget_bytes {
+            self.units.as_mut_slice()[unit_idx].budget_exhausted = true
             return -1
         }
         let fb_idx = self.vectors.len()
@@ -617,6 +677,13 @@ impl FeedbackManager {
         let cur = self.units.iter_get(unit_idx)
         if cur.feedback_idx >= 0 {
             return cur.feedback_idx
+        }
+        if cur.budget_exhausted {
+            return -1
+        }
+        if self.used_bytes + FeedbackManager.estimate_vector_bytes(code.len()) > self.budget_bytes {
+            self.units.as_mut_slice()[unit_idx].budget_exhausted = true
+            return -1
         }
         let vec = FeedbackVector.build_for_code(cur.mod_idx, cur.func_idx, code, ic_base)
         return self.try_install_vector(unit_idx, move vec, policy)

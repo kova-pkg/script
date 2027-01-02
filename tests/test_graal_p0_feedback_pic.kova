@@ -17,8 +17,9 @@ import x.script.{
     COOLDOWN_INITIAL_EVENTS, COOLDOWN_MAX_STRIKES,
     CNT_IC_HITS,
     DeoptReason, DispatchPlan, ExecutionTier, FeedbackManager, FrameStateDesc,
-    Instr, NativeExitKind,
+    Instr, MegamorphicPropCache, NativeExitKind,
     PIC_STATE_MEGA, PIC_STATE_MONO, PIC_STATE_POLY, PIC_STATE_UNINIT,
+    PROP_DEFAULT, PROP_ENUMERABLE,
     QOP_ADD_F64, QOP_ADD_I32, QOP_ADD_STR, QOP_GENERIC, QOP_GET_PROP_CHAIN,
     ScriptError, ScriptValue, ShapePic, TierPolicy, UnitExecMetadata,
     WARM_ENTRY_THRESHOLD,
@@ -433,17 +434,251 @@ fn test_assumption_registry_invalidation() -> void {
     assert_msg(!rt.vm.quickening.plans.as_slice()[plan_idx as i64].valid, "dependent DispatchPlan must be invalidated")
     assert_msg(!rt.vm.assumptions.register_dependent(gcell, 0, 0, plan_idx), "cannot register dependent on invalidated cell")
 
-    // Register PrototypeChainStable assumption & verify invalidation on `Object.setPrototypeOf`!
+    // Register PrototypeChainStable assumption & verify IMMEDIATE invalidation on `Object.setPrototypeOf`
+    // WITHOUT any manual `sync_assumptions()` call!
     let proto_cell = rt.vm.assumptions.get_or_create_prototype(-1)
     let p_epoch0 = rt.vm.realm.shapes.proto_epoch()
     assert_msg(rt.vm.assumptions.is_valid(proto_cell), "prototype assumption starts valid")
     let v_after = must_eval(mut rt, "Object.setPrototypeOf(inst, protoB); work();", "mutate prototype")
-    let _ = rt.vm.sync_assumptions()
     assert_msg(rt.vm.realm.shapes.proto_epoch() > p_epoch0, "ShapeTable.proto_epoch must advance on setPrototypeOf")
-    assert_msg(!rt.vm.assumptions.is_valid(proto_cell), "prototype mutation must invalidate PrototypeChainStable cell")
+    assert_msg(!rt.vm.assumptions.is_valid(proto_cell), "prototype mutation must immediately invalidate PrototypeChainStable cell")
     // work() result = sum(0..99)=4950 + gToken(42) + inst.tag(2) = 4994
     assert_msg(v_after.is_int() && v_after.payload == 4994, "work() after global + proto mutation == 4994")
     println("PASS test_assumption_registry_invalidation")
+}
+
+// R1 Regression 1 (P0-1): Property mutations while assumptions.cell_count() > 0 MUST NOT
+// desync ShapeTable epoch watermarks and mask a subsequent Object.setPrototypeOf!
+fn test_r1_p0_1_epoch_watermark_no_desync() -> void {
+    let mut rt = TsRuntime.create() catch err {
+        assert_msg(false, "TsRuntime.create failed: " + err.format())
+        return
+    }
+    defer { rt.destroy() }
+
+    let _ = must_eval(
+        mut rt,
+        "const dummy = { a: 0 };\n" +
+        "const p1 = { v: 1 };\n" +
+        "const p2 = { v: 2 };\n" +
+        "const target = Object.create(p1);\n" +
+        "function bumpDummy() { for (let i = 0; i < 20; i++) dummy.a = i; }\n",
+        "p0-1 setup",
+    )
+    let proto_cell = rt.vm.assumptions.get_or_create_prototype(-1)
+    assert_msg(rt.vm.assumptions.is_valid(proto_cell), "proto_cell starts valid")
+
+    // Perform 20+ property writes on `dummy` while cell_count() > 0 (bumps internal
+    // prototype_epoch / shape_epoch far ahead of ShapeTable's proto_epoch!).
+    let _ = must_eval(mut rt, "bumpDummy();", "p0-1 dummy mutations")
+
+    // Re-create a fresh prototype assumption cell now that internal epochs are >> ShapeTable epochs.
+    let proto_cell2 = rt.vm.assumptions.get_or_create_prototype(-1)
+    assert_msg(rt.vm.assumptions.is_valid(proto_cell2), "fresh proto_cell2 starts valid")
+
+    // Now invoke Object.setPrototypeOf -> ShapeTable.proto_epoch increments by 1 (still < internal prototype_epoch!).
+    // Watermark tracking MUST detect this immediately without manual sync_assumptions()!
+    let res = must_eval(mut rt, "Object.setPrototypeOf(target, p2); target.v;", "p0-1 setPrototypeOf")
+    assert_msg(res.is_int() && res.payload == 2, "target.v == 2 after setPrototypeOf")
+    assert_msg(!rt.vm.assumptions.is_valid(proto_cell2), "P0-1: Object.setPrototypeOf must invalidate proto_cell2 even after prior property writes")
+    println("PASS test_r1_p0_1_epoch_watermark_no_desync")
+}
+
+// R1 Regression 2 (P0-2): Immediate invalidation (NO manual sync_assumptions()) after
+// Object.setPrototypeOf, Object.defineProperty(globalThis, ...), delete globalThis.x,
+// and QOP_SET_GLOBAL_LEX invalidating its own plan!
+fn test_r1_p0_2_immediate_builtin_and_delete_invalidation() -> void {
+    let mut rt = TsRuntime.create() catch err {
+        assert_msg(false, "TsRuntime.create failed: " + err.format())
+        return
+    }
+    defer { rt.destroy() }
+
+    let _ = must_eval(
+        mut rt,
+        "globalThis.gDefProp = 10;\n" +
+        "globalThis.gDelProp = 20;\n" +
+        "let gLexVar = 1;\n" +
+        "const baseP = { k: 100 };\n" +
+        "const nextP = { k: 200 };\n" +
+        "const obj = Object.create(baseP);\n" +
+        "function mutateLex() { for (let i = 0; i < 80; i++) gLexVar = i; return gLexVar; }\n" +
+        "mutateLex();\n",
+        "p0-2 setup",
+    )
+
+    // 1. Object.defineProperty(globalThis, "gDefProp", { value: 777 }) -> immediate invalidation!
+    let def_atom = rt.vm.realm.atoms.intern("gDefProp")
+    let def_cell = rt.vm.assumptions.get_or_create_global(def_atom)
+    assert_msg(rt.vm.assumptions.is_valid(def_cell), "def_cell starts valid")
+    let v_def = must_eval(
+        mut rt,
+        "Object.defineProperty(globalThis, 'gDefProp', { value: 777, writable: true, configurable: true }); globalThis.gDefProp;",
+        "p0-2 defineProperty globalThis",
+    )
+    assert_msg(v_def.is_int() && v_def.payload == 777, "gDefProp updated to 777")
+    assert_msg(!rt.vm.assumptions.is_valid(def_cell), "P0-2: Object.defineProperty(globalThis) must immediately invalidate global cell")
+
+    // 2. delete globalThis.gDelProp -> immediate invalidation!
+    let del_atom = rt.vm.realm.atoms.intern("gDelProp")
+    let del_cell = rt.vm.assumptions.get_or_create_global(del_atom)
+    assert_msg(rt.vm.assumptions.is_valid(del_cell), "del_cell starts valid")
+    let v_del = must_eval(mut rt, "delete globalThis.gDelProp ? 1 : 0;", "p0-2 delete globalThis.gDelProp")
+    assert_msg(v_del.is_int() && v_del.payload == 1, "delete globalThis.gDelProp returned true")
+    assert_msg(!rt.vm.assumptions.is_valid(del_cell), "P0-2: delete globalThis.gDelProp must immediately invalidate global cell")
+
+    // 3. Object.setPrototypeOf -> immediate invalidation (no manual sync_assumptions)!
+    let p_cell = rt.vm.assumptions.get_or_create_prototype(-1)
+    assert_msg(rt.vm.assumptions.is_valid(p_cell), "p_cell starts valid")
+    let v_p = must_eval(mut rt, "Object.setPrototypeOf(obj, nextP); obj.k;", "p0-2 setPrototypeOf")
+    assert_msg(v_p.is_int() && v_p.payload == 200, "obj.k == 200")
+    assert_msg(!rt.vm.assumptions.is_valid(p_cell), "P0-2: Object.setPrototypeOf must immediately invalidate prototype cell")
+
+    // 4. QOP_SET_GLOBAL_LEX invalidating a dependent plan mid-loop without stale plan_idx crash!
+    assert_msg(rt.vm.dispatch_plan_count() >= 1, "mutateLex has a DispatchPlan")
+    let lex_plan_idx = (rt.vm.dispatch_plan_count() - 1) as i32
+    let lex_atom = rt.vm.realm.atoms.intern("gLexVar")
+    let lex_cell = rt.vm.assumptions.get_or_create_global(lex_atom)
+    assert_msg(rt.vm.assumptions.register_dependent(lex_cell, 0, 1, lex_plan_idx), "attach dependent plan to gLexVar")
+    let v_lex = must_eval(mut rt, "mutateLex();", "p0-2 QOP_SET_GLOBAL_LEX self-invalidation")
+    assert_msg(v_lex.is_int() && v_lex.payload == 79, "mutateLex() == 79 after self-invalidation")
+    assert_msg(!rt.vm.assumptions.is_valid(lex_cell), "P0-2: QOP_SET_GLOBAL_LEX must invalidate lex_cell")
+    println("PASS test_r1_p0_2_immediate_builtin_and_delete_invalidation")
+}
+
+// R1 Regression 3 (P0-3): `(-1 >>> 0) * (-1 >>> 0)` under quickened QOP_MUL_I32
+// must produce exact IEEE-754 float `18446744065119617024` (zero signed i64 overflow!).
+fn test_r1_p0_3_no_i64_overflow_in_quickened_i32_ops() -> void {
+    let mut rt = TsRuntime.create() catch err {
+        assert_msg(false, "TsRuntime.create failed: " + err.format())
+        return
+    }
+    defer { rt.destroy() }
+
+    let res_mul = must_eval(
+        mut rt,
+        "function mul(a, b) { return a * b; }\n" +
+        "for (let i = 0; i < 20; i++) mul(i, 3);\n" +
+        "const u = -1 >>> 0;\n" +
+        "mul(u, u);",
+        "p0-3 u32*u32",
+    )
+    assert_msg(res_mul.is_float(), "(-1 >>> 0) * (-1 >>> 0) must be TAG_FLOAT")
+    assert_msg(res_mul.as_f64() == 18446744065119617024.0, "(-1 >>> 0) * (-1 >>> 0) == 18446744065119617024")
+
+    let res_add = must_eval(
+        mut rt,
+        "function add(a, b) { return a + b; }\n" +
+        "for (let i = 0; i < 20; i++) add(i, 1);\n" +
+        "const u = -1 >>> 0;\n" +
+        "add(u, u);",
+        "p0-3 u32+u32",
+    )
+    assert_msg(res_add.is_float() && res_add.as_f64() == 8589934590.0, "(-1 >>> 0) + (-1 >>> 0) == 8589934590")
+    println("PASS test_r1_p0_3_no_i64_overflow_in_quickened_i32_ops")
+}
+
+// R1 Regression 4 (P0-4): Tight FeedbackManager budget caps BOTH FeedbackVector
+// and DispatchPlan with sticky budget_exhausted (zero alloc storm on hot loops!).
+fn test_r1_p0_4_tight_budget_caps_dispatch_plan_no_storm() -> void {
+    let mut rt = TsRuntime.create() catch err {
+        assert_msg(false, "TsRuntime.create failed: " + err.format())
+        return
+    }
+    defer { rt.destroy() }
+
+    // Set a tight budget (256 bytes) that cannot fit a loop's FeedbackVector + DispatchPlan.
+    rt.vm.feedback.budget_bytes = 256
+    let res = must_eval(
+        mut rt,
+        "function hot(n) { let s = 0; for (let i = 1; i <= n; i++) s += i; return s; }\n" +
+        "let t = 0;\n" +
+        "for (let k = 0; k < 10; k++) t += hot(200);\n" +
+        "t;",
+        "p0-4 tight budget loop",
+    )
+    assert_msg(res.is_int() && res.payload == 201000, "tight budget loop exact result == 201000")
+    assert_eq(rt.vm.dispatch_plan_count(), 0)
+    assert_msg(rt.vm.feedback.used_bytes <= rt.vm.feedback.budget_bytes, "used_bytes must never exceed budget_bytes")
+    // Verify sticky budget_exhausted was latched on rejected warm units!
+    let mut saw_exhausted = false
+    let mut ui = 0
+    while ui < rt.vm.feedback.units.len() {
+        if rt.vm.feedback.units.as_slice()[ui].budget_exhausted {
+            saw_exhausted = true
+            break
+        }
+        ui += 1
+    }
+    assert_msg(saw_exhausted, "rejected unit must latch budget_exhausted=true to prevent alloc storm")
+    println("PASS test_r1_p0_4_tight_budget_caps_dispatch_plan_no_storm")
+}
+
+// R1 Regression 5 (P1-1, P1-2, P1-3):
+// - InterpreterOnly & cold eval with property get/set allocate 0 pics & 0 mega_cache!
+// - FeedbackManager.ensure_module_slots safely relocates when func_count grows!
+// - ShapePic.lookup_own_writable & MegamorphicPropCache enforce PROP_WRITABLE on stores!
+fn test_r1_p1_cold_pic_zero_alloc_relocation_and_writable_guards() -> void {
+    // P1-1a: Cold eval with property get & set allocates 0 pics and 0 mega_cache!
+    let mut rt_cold = TsRuntime.create() catch err {
+        assert_msg(false, "TsRuntime.create cold failed: " + err.format())
+        return
+    }
+    let vc = must_eval(mut rt_cold, "const o = { x: 1, y: 2 }; o.x = 10; o.x + o.y;", "p1-1 cold prop get/set")
+    assert_msg(vc.is_int() && vc.payload == 12, "cold prop get/set == 12")
+    assert_eq(rt_cold.vm.feedback_vector_count(), 0)
+    assert_eq(rt_cold.vm.dispatch_plan_count(), 0)
+    assert_eq(rt_cold.vm.pics.len(), 0)
+    assert_eq(rt_cold.vm.mega_cache.entries.len(), 0)
+    rt_cold.destroy()
+
+    // P1-1b: InterpreterOnly with hot 5-shape polymorphic property get/set allocates 0 pics & 0 mega_cache!
+    let mut rt_interp = TsRuntime.create() catch err {
+        assert_msg(false, "TsRuntime.create interp failed: " + err.format())
+        return
+    }
+    rt_interp.vm.set_tier_policy(TierPolicy.InterpreterOnly)
+    let vi = must_eval(
+        mut rt_interp,
+        "const arr = [{x:1},{a:0,x:2},{a:0,b:0,x:3},{a:0,b:0,c:0,x:4},{a:0,b:0,c:0,d:0,x:5}];\n" +
+        "let s = 0;\n" +
+        "for (let i = 0; i < 150; i++) { const o = arr[i % 5]; o.x = o.x + 1; s += o.x; }\n" +
+        "s;",
+        "p1-1 interp poly prop get/set",
+    )
+    assert_msg(vi.is_int() && vi.payload > 0, "interp poly prop loop succeeded")
+    assert_eq(rt_interp.vm.pics.len(), 0)
+    assert_eq(rt_interp.vm.mega_cache.entries.len(), 0)
+    assert_eq(rt_interp.vm.feedback_vector_count(), 0)
+    assert_eq(rt_interp.vm.dispatch_plan_count(), 0)
+    rt_interp.destroy()
+
+    // P1-2: FeedbackManager.get_or_create_unit relocation across interleaved modules!
+    let mut fm = FeedbackManager.create(4096)
+    let u_m0_f0 = fm.get_or_create_unit(0, 0, 10, 1)
+    let u_m1_f0 = fm.get_or_create_unit(1, 0, 10, 1)
+    let u_m0_f3 = fm.get_or_create_unit(0, 3, 12, 1)
+    assert_eq(fm.find_unit_idx(0, 0), u_m0_f0)
+    assert_eq(fm.find_unit_idx(1, 0), u_m1_f0)
+    assert_eq(fm.find_unit_idx(0, 3), u_m0_f3)
+    assert_eq(fm.find_unit_idx(0, 1), -1)
+    assert_eq(fm.find_unit_idx(1, 1), -1)
+
+    // P1-3: Defense-in-depth writable checks on ShapePic & MegamorphicPropCache!
+    let mut pic = ShapePic.uninitialized()
+    let _ = pic.record_own_data(10, 0, PROP_DEFAULT)
+    let _ = pic.record_own_data(11, 1, PROP_ENUMERABLE) // read-only!
+    assert_eq(pic.lookup_own(10) as i64, 0)
+    assert_eq(pic.lookup_own(11) as i64, 1)
+    assert_eq(pic.lookup_own_writable(10) as i64, 0)
+    assert_eq(pic.lookup_own_writable(11) as i64, -1)
+
+    let mut mc = MegamorphicPropCache.create()
+    mc.insert(11, 42, 1, true, PROP_ENUMERABLE)
+    assert_eq(mc.lookup(11, 42, true) as i64, -1)
+    mc.insert(12, 42, 2, true, PROP_DEFAULT)
+    assert_eq(mc.lookup(12, 42, true) as i64, 2)
+    println("PASS test_r1_p1_cold_pic_zero_alloc_relocation_and_writable_guards")
 }
 
 fn check_diff_case(src: String, label: String) -> void {
@@ -482,6 +717,11 @@ fn run_all_tests() -> void {
     test_4way_pic_transitions_and_exotic_safety()
     test_quickening_despec_soundness_type_flip()
     test_assumption_registry_invalidation()
+    test_r1_p0_1_epoch_watermark_no_desync()
+    test_r1_p0_2_immediate_builtin_and_delete_invalidation()
+    test_r1_p0_3_no_i64_overflow_in_quickened_i32_ops()
+    test_r1_p0_4_tight_budget_caps_dispatch_plan_no_storm()
+    test_r1_p1_cold_pic_zero_alloc_relocation_and_writable_guards()
     test_differential_parity_interpreter_only_vs_adaptive()
 }
 

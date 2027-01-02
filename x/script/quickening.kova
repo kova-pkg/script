@@ -115,11 +115,17 @@ pub struct DispatchPlan {
     pub valid: bool,
     pub epoch: u64,
     pub proto_epoch: u64,
+    pub estimated_bytes: i64,
     pub quickened_count: i64,
     pub fused_count: i64,
     pub despec_count: i64,
     pub ops: Vec[QuickOp],
     pub jump_targets: Vec[u8],
+}
+
+@no_suspend
+fn fits_i32(v: i64) -> bool {
+    return v >= -2147483648 && v <= 2147483647
 }
 
 fn mark_jump_target(mut targets: Vec[u8], pc: i64) -> void {
@@ -211,6 +217,11 @@ fn compute_reg_read_counts(code: []Instr, reg_count: i64) -> Vec[u16] {
 }
 
 impl DispatchPlan {
+    @no_suspend
+    pub fn estimate_bytes(code_len: i64) -> i64 {
+        return (code_len * 48) + code_len + 64
+    }
+
     /// Build a side-table `DispatchPlan` over immutable `code` using safe jump-target
     /// analysis and register liveness. Original `code` is NEVER modified.
     pub fn build(
@@ -260,7 +271,7 @@ impl DispatchPlan {
             let op = ins.op
 
             // Pattern 0a (5-op): LOAD_INT r_k, imm ; MOVE r_m, r_x ; UNARY r_u, r_m, UN_POS ; BINARY r_t, r_u, r_k, ADD/SUB ; MOVE r_dst, r_t
-            if op == OP_LOAD_INT && pc + 4 < n &&
+            if op == OP_LOAD_INT && fits_i32(ins.imm) && pc + 4 < n &&
                jump_targets.iter_get(pc + 1) == 0 && jump_targets.iter_get(pc + 2) == 0 &&
                jump_targets.iter_get(pc + 3) == 0 && jump_targets.iter_get(pc + 4) == 0 {
                 let ins1 = code[pc + 1]
@@ -418,7 +429,7 @@ impl DispatchPlan {
                     }
                 }
                 // Pattern B (3-op): LOAD_INT r_k, imm ; BINARY r_t, r_x, r_k, ADD/SUB ; MOVE r_dst, r_t
-                if ins1.op == OP_BINARY && ins2.op == OP_MOVE && ins2.b == ins1.a {
+                if fits_i32(ins.imm) && ins1.op == OP_BINARY && ins2.op == OP_MOVE && ins2.b == ins1.a {
                     let bop = ins1.imm as u16
                     if (bop == BIN_ADD || bop == BIN_SUB) && (ins1.c == ins.a || (bop == BIN_ADD && ins1.b == ins.a)) && ins1.b != ins1.c {
                         let k_dead = (ins.a as i64) < reads.len() && reads.iter_get(ins.a as i64) == 1
@@ -452,7 +463,7 @@ impl DispatchPlan {
             }
 
             // Pattern C (2-op): LOAD_INT r_k, imm ; BINARY r_dst, r_x, r_k, ADD/SUB
-            if op == OP_LOAD_INT && pc + 1 < n && jump_targets.iter_get(pc + 1) == 0 {
+            if op == OP_LOAD_INT && fits_i32(ins.imm) && pc + 1 < n && jump_targets.iter_get(pc + 1) == 0 {
                 let ins1 = code[pc + 1]
                 if ins1.op == OP_BINARY {
                     let bop = ins1.imm as u16
@@ -594,6 +605,7 @@ impl DispatchPlan {
             valid: true,
             epoch: epoch,
             proto_epoch: proto_epoch,
+            estimated_bytes: DispatchPlan.estimate_bytes(n),
             quickened_count: quickened_count,
             fused_count: fused_count,
             despec_count: 0,
@@ -805,17 +817,16 @@ impl DispatchPlan {
         self.despec_count += 1
     }
 
-    /// Invalidate the entire plan (e.g. due to assumption invalidation); every
-    /// PC falls back cleanly to original immutable KBC.
-    pub fn invalidate(mut self) -> void {
+    /// Invalidate the entire plan (e.g. due to assumption invalidation); releases
+    /// side-table storage and returns reclaimed bytes for budget accounting.
+    pub fn invalidate(mut self) -> i64 {
+        let reclaimed = self.estimated_bytes
         self.valid = false
-        let n = self.ops.len()
-        let mut i = 0
-        while i < n {
-            let _ = self.ops.set(i, QuickOp.generic())
-            i += 1
-        }
+        self.estimated_bytes = 0
+        self.ops = Vec[QuickOp].with_capacity(0)
+        self.jump_targets = Vec[u8].with_capacity(0)
         self.despec_count += 1
+        return reclaimed
     }
 }
 
@@ -846,9 +857,10 @@ impl QuickeningTable {
         return idx
     }
 
-    pub fn invalidate_plan(mut self, plan_idx: i64) -> void {
+    pub fn invalidate_plan(mut self, plan_idx: i64) -> i64 {
         if plan_idx >= 0 && plan_idx < self.plans.len() {
-            self.plans.as_mut_slice()[plan_idx].invalidate()
+            return self.plans.as_mut_slice()[plan_idx].invalidate()
         }
+        return 0
     }
 }

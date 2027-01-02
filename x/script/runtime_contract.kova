@@ -329,6 +329,7 @@ pub struct UnitExecMetadata {
     pub kbc_version: u32,
     pub tier_tag: u8,
     pub t2_disabled: bool,
+    pub budget_exhausted: bool,
     pub entry_count: i64,
     pub backedge_count: i64,
     pub feedback_idx: i64,
@@ -349,6 +350,7 @@ impl UnitExecMetadata {
             kbc_version: 1,
             tier_tag: ExecutionTier.Cold.to_u8(),
             t2_disabled: false,
+            budget_exhausted: false,
             entry_count: 0,
             backedge_count: 0,
             feedback_idx: -1,
@@ -387,7 +389,7 @@ impl UnitExecMetadata {
 
     @no_suspend
     pub fn should_promote_to_profile(self, policy: TierPolicy) -> bool {
-        if !policy.allows_profiling() {
+        if !policy.allows_profiling() || self.budget_exhausted {
             return false
         }
         if !self.is_cold() {
