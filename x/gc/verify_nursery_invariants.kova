@@ -1,0 +1,618 @@
+//! Formal Mode-A Z3 Verification Kernel for `x.gc` P3b Generational Nursery GC
+//! Safety Invariants (Track FV-3).
+//!
+//! Formally proves the exact generational GC invariants from `x/gc/barrier.kova`,
+//! `x/gc/driver.kova`, `x/gc/nursery.kova`, `x/gc/remembered_set.kova`,
+//! `x/gc/controller.kova`, and `x/script/gc_engine.kova`:
+//!   1. Per-slot 8-bit state-bit orthogonality (`SLOT_ALIVE`, `SLOT_YOUNG`, `SLOT_AGE`,
+//!      `SLOT_REMEMBERED`) and in-place promotion/aging safety.
+//!   2. Post-write barrier & weak-write barrier soundness: every Old -> Young store
+//!      either leaves the Old owner recorded in the bounded RememberedSet or latches
+//!      overflow for Major GC escalation (zero missed Old -> Young edges).
+//!   3. Promotion-created Old -> Young edge soundness (SJ3 P0-1): promoting a Young
+//!      parent (`age + 1 >= tenure_age`) that references a Young child staying Young
+//!      (`child_age + 1 < tenure_age`) inserts the promoted owner into RememberedSet
+//!      (with keep-flag set) or latches Major GC overflow escalation.
+//!   4. WeakMap `(young_key, primitive_val)` retention (SJ3 P0-3): an Old or promoting
+//!      WeakMap/WeakSet referencing a Young key that stays Young remains in RememberedSet
+//!      even when the associated value is primitive.
+//!   5. Pipelined `next_trace()` multi-ticket safety (SJ3 P0-5): overlapping trace
+//!      tickets conservatively latch `remset_keep_all` / `SLOT_REMEMBERED` so Minor GC
+//!      compaction drops zero live remembered entries.
+//!   6. Minor GC mode toggle safety (SJ3 P1-1): re-enabling minor GC (`false -> true`)
+//!      after `major_runs > 0 || promoted_objects > 0` latches RememberedSet overflow so
+//!      the first collection escalates to a clean Major baseline.
+
+package x.gc.verify_nursery_invariants
+
+pub const SLOT_ALIVE: u8 = 1
+pub const SLOT_MARKED: u8 = 2
+pub const SLOT_IN_FLIGHT: u8 = 4
+pub const SLOT_YOUNG: u8 = 8
+pub const SLOT_AGE_SHIFT: u8 = 4
+pub const SLOT_AGE_MASK: u8 = 0x70
+pub const SLOT_REMEMBERED: u8 = 0x80
+
+pub const MAX_TENURE_AGE: u8 = 7
+
+pub const BARRIER_NOOP: i64 = 0
+pub const BARRIER_RECORDED: i64 = 1
+pub const BARRIER_OVERFLOWED: i64 = 2
+
+pub struct BarrierOutcome {
+    pub code: i64,
+    pub next_parent_st: u8,
+    pub next_remset_len: u32,
+    pub parent_remembered: bool,
+    pub overflow_forces_major: bool,
+}
+
+pub struct PromotionOutcome {
+    pub parent_is_old: bool,
+    pub child_stays_young: bool,
+    pub next_parent_age: u8,
+    pub promotion_inserts_remset: bool,
+    pub remset_entry_kept: bool,
+    pub parent_slot_remembered: bool,
+    pub next_remset_len: u32,
+    pub overflow_forces_major: bool,
+}
+
+pub struct WeakMapRetainOutcome {
+    pub retain_old_remset: bool,
+    pub mark_promoting_remset: bool,
+    pub retain_weakmap_remset: bool,
+}
+
+pub struct PipelinedTraceOutcome {
+    pub next_outstanding: u32,
+    pub next_remset_keep_all: bool,
+    pub prev_promoting_remembered: bool,
+    pub cur_slot_remembered: bool,
+    pub next_has_active_remset: bool,
+    pub next_has_active_promoting: bool,
+}
+
+pub struct ModeToggleOutcome {
+    pub next_enabled: bool,
+    pub overflow_latched: bool,
+    pub first_collection_must_be_major: bool,
+}
+
+pub struct NurseryAllocStep {
+    pub fast_ok: bool,
+    pub next_young_bytes: u64,
+    pub next_young_slots: u64,
+}
+
+// ============================================================================
+// Spec Predicates (mirroring `x/gc/nursery.kova` & `x/gc/driver.kova`)
+// ============================================================================
+
+@spec
+fn st_is_alive(st: u8) -> bool {
+    return (st & 1u8) != 0
+}
+
+@spec
+fn st_is_young(st: u8) -> bool {
+    return (st & 1u8) != 0 && (st & 8u8) != 0
+}
+
+@spec
+fn st_is_old(st: u8) -> bool {
+    return (st & 1u8) != 0 && (st & 8u8) == 0
+}
+
+@spec
+fn st_is_remembered(st: u8) -> bool {
+    return (st & 128u8) != 0
+}
+
+@spec
+fn st_age(st: u8) -> u8 {
+    return (st & 112u8) >> 4
+}
+
+@spec
+fn valid_tenure(tenure_age: u8) -> bool {
+    return tenure_age >= 1 && tenure_age <= 7
+}
+
+@spec
+fn nursery_headroom_spec(used: u64, cap: u64) -> u64 {
+    return if used >= cap { 0u64 } else { cap - used }
+}
+
+// ============================================================================
+// 1. Per-slot State Bit Layout & In-Place Promotion/Aging Invariants
+// ============================================================================
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == st_is_young(st))
+@ensures(!(result && st_is_old(st)))
+pub fn slot_is_young_checked(st: u8) -> bool {
+    return (st & SLOT_ALIVE) != 0 && (st & SLOT_YOUNG) != 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == st_is_old(st))
+@ensures(!(result && st_is_young(st)))
+pub fn slot_is_old_checked(st: u8) -> bool {
+    return (st & SLOT_ALIVE) != 0 && (st & SLOT_YOUNG) == 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(st_is_young(st))
+@ensures(st_is_old(result))
+@ensures(!st_is_young(result))
+@ensures(st_age(result) == 0)
+@ensures(!st_is_remembered(result))
+@ensures((result & 2u8) == 0)
+pub fn slot_promote_to_old_clean(st: u8) -> u8 {
+    return st & ~(SLOT_YOUNG | SLOT_AGE_MASK | SLOT_MARKED | SLOT_REMEMBERED)
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(st_is_young(st))
+@requires(next_age <= 7)
+@ensures(st_is_young(result))
+@ensures(!st_is_old(result))
+@ensures(st_age(result) == next_age)
+@ensures(!st_is_remembered(result))
+@ensures((result & 2u8) == 0)
+pub fn slot_age_young_clean(st: u8, next_age: u8) -> u8 {
+    let cleared = st & ~(SLOT_AGE_MASK | SLOT_MARKED | SLOT_REMEMBERED)
+    return cleared | ((next_age << SLOT_AGE_SHIFT) & SLOT_AGE_MASK)
+}
+
+// ============================================================================
+// 2. Write-Barrier & Weak-Write-Barrier Soundness
+// ============================================================================
+
+/// Core write-barrier trigger predicate: records iff `parent` is Old and `child` is Young.
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == (parent_old && child_young))
+@ensures(!(parent_old && child_young) || result)
+@ensures(parent_old || !result)
+@ensures(child_young || !result)
+pub fn barrier_records_remset(parent_old: bool, child_young: bool) -> bool {
+    if !parent_old || !child_young {
+        return false
+    }
+    return true
+}
+
+/// Exact state-transition model of `gc_write_barrier_slow` + `record_old_to_young_owner`.
+/// Proves that for ANY Old -> Young store, either the Old owner ends up remembered in
+/// the bounded RememberedSet (`remset_len <= remset_cap`) OR overflow is latched to
+/// force Major GC escalation (zero missed Old -> Young edges!).
+@pure
+@no_alloc
+@no_suspend
+@requires(remset_len <= remset_cap)
+@ensures(result.next_remset_len <= remset_cap)
+@ensures(result.next_remset_len >= remset_len)
+@ensures(!overflowed || result.overflow_forces_major)
+@ensures(!(st_is_old(parent_st) && st_is_young(child_st)) || (result.parent_remembered || result.overflow_forces_major))
+@ensures(!(st_is_old(parent_st) && st_is_young(child_st) && !st_is_remembered(parent_st) && remset_len < remset_cap) || (result.code == 1 && result.parent_remembered && st_is_remembered(result.next_parent_st) && result.next_remset_len == remset_len + 1))
+@ensures(!(st_is_old(parent_st) && st_is_young(child_st) && !st_is_remembered(parent_st) && remset_len == remset_cap) || (result.code == 2 && result.overflow_forces_major && result.next_remset_len == remset_len))
+@ensures((st_is_old(parent_st) && st_is_young(child_st)) || (result.code == 0 && result.next_remset_len == remset_len && result.next_parent_st == parent_st))
+pub fn eval_write_barrier(
+    parent_st: u8,
+    child_st: u8,
+    remset_len: u32,
+    remset_cap: u32,
+    overflowed: bool,
+) -> BarrierOutcome {
+    let parent_old = (parent_st & SLOT_ALIVE) != 0 && (parent_st & SLOT_YOUNG) == 0
+    let child_young = (child_st & SLOT_ALIVE) != 0 && (child_st & SLOT_YOUNG) != 0
+    if !barrier_records_remset(parent_old, child_young) {
+        return BarrierOutcome {
+            code: BARRIER_NOOP,
+            next_parent_st: parent_st,
+            next_remset_len: remset_len,
+            parent_remembered: (parent_st & SLOT_REMEMBERED) != 0,
+            overflow_forces_major: overflowed,
+        }
+    }
+    if (parent_st & SLOT_REMEMBERED) != 0 {
+        return BarrierOutcome {
+            code: BARRIER_NOOP,
+            next_parent_st: parent_st,
+            next_remset_len: remset_len,
+            parent_remembered: true,
+            overflow_forces_major: overflowed,
+        }
+    }
+    if remset_len >= remset_cap {
+        return BarrierOutcome {
+            code: BARRIER_OVERFLOWED,
+            next_parent_st: parent_st,
+            next_remset_len: remset_len,
+            parent_remembered: false,
+            overflow_forces_major: true,
+        }
+    }
+    let next_st = parent_st | SLOT_REMEMBERED
+    return BarrierOutcome {
+        code: BARRIER_RECORDED,
+        next_parent_st: next_st,
+        next_remset_len: remset_len + 1,
+        parent_remembered: true,
+        overflow_forces_major: overflowed,
+    }
+}
+
+/// Exact state-transition model of `gc_weak_write_barrier` (`x/gc/barrier.kova:75`).
+/// Records an Old WeakMap/WeakSet owner whenever EITHER `key` OR `value` is Young.
+@pure
+@no_alloc
+@no_suspend
+@requires(remset_len <= remset_cap)
+@ensures(result.next_remset_len <= remset_cap)
+@ensures(!overflowed || result.overflow_forces_major)
+@ensures(!(st_is_old(owner_st) && (st_is_young(key_st) || st_is_young(val_st))) || (result.parent_remembered || result.overflow_forces_major))
+@ensures((st_is_old(owner_st) && (st_is_young(key_st) || st_is_young(val_st))) || (result.code == 0 && result.next_remset_len == remset_len))
+pub fn eval_weak_write_barrier(
+    owner_st: u8,
+    key_st: u8,
+    val_st: u8,
+    remset_len: u32,
+    remset_cap: u32,
+    overflowed: bool,
+) -> BarrierOutcome {
+    let owner_old = (owner_st & SLOT_ALIVE) != 0 && (owner_st & SLOT_YOUNG) == 0
+    let key_young = (key_st & SLOT_ALIVE) != 0 && (key_st & SLOT_YOUNG) != 0
+    let val_young = (val_st & SLOT_ALIVE) != 0 && (val_st & SLOT_YOUNG) != 0
+    if !owner_old || (!key_young && !val_young) {
+        return BarrierOutcome {
+            code: BARRIER_NOOP,
+            next_parent_st: owner_st,
+            next_remset_len: remset_len,
+            parent_remembered: (owner_st & SLOT_REMEMBERED) != 0,
+            overflow_forces_major: overflowed,
+        }
+    }
+    if (owner_st & SLOT_REMEMBERED) != 0 {
+        return BarrierOutcome {
+            code: BARRIER_NOOP,
+            next_parent_st: owner_st,
+            next_remset_len: remset_len,
+            parent_remembered: true,
+            overflow_forces_major: overflowed,
+        }
+    }
+    if remset_len >= remset_cap {
+        return BarrierOutcome {
+            code: BARRIER_OVERFLOWED,
+            next_parent_st: owner_st,
+            next_remset_len: remset_len,
+            parent_remembered: false,
+            overflow_forces_major: true,
+        }
+    }
+    return BarrierOutcome {
+        code: BARRIER_RECORDED,
+        next_parent_st: owner_st | SLOT_REMEMBERED,
+        next_remset_len: remset_len + 1,
+        parent_remembered: true,
+        overflow_forces_major: overflowed,
+    }
+}
+
+// ============================================================================
+// 3. Promotion-Created Old -> Young Edge Soundness (SJ3 P0-1)
+// ============================================================================
+
+/// Exact predicate from `GcDriver.note_minor_parent_references_target` + `finish_table_sweep`:
+/// a promoting Young parent (`parent_age + 1 >= tenure_age`) referencing a Young child
+/// that stays Young (`child_age + 1 < tenure_age`) creates a brand-new Old -> Young edge
+/// during Minor GC promotion and MUST be inserted into RememberedSet.
+@pure
+@no_alloc
+@no_suspend
+@requires(valid_tenure(tenure_age))
+@requires(parent_age <= 7 && child_age <= 7)
+@ensures(result == (parent_young && child_young && parent_age + 1 >= tenure_age && child_age + 1 < tenure_age))
+pub fn promotion_creates_old_to_young(
+    parent_young: bool,
+    parent_age: u8,
+    child_young: bool,
+    child_age: u8,
+    tenure_age: u8,
+) -> bool {
+    if !parent_young || !child_young {
+        return false
+    }
+    let parent_promotes = parent_age + 1 >= tenure_age
+    let child_stays_young = child_age + 1 < tenure_age
+    return parent_promotes && child_stays_young
+}
+
+/// Complete Minor GC promotion & sweep transition for a surviving Young parent referencing
+/// a surviving Young child. Proves that whenever promotion creates an Old -> Young edge,
+/// EITHER `promotion_inserts_remset && remset_entry_kept && parent_slot_remembered` holds
+/// OR `overflow_forces_major` is latched — so NO live Young survivor can be lost across
+/// subsequent Minor GCs!
+@pure
+@no_alloc
+@no_suspend
+@requires(valid_tenure(tenure_age))
+@requires(parent_age <= 7 && child_age <= 7)
+@requires(remset_len <= remset_cap)
+@ensures(result.next_remset_len <= remset_cap)
+@ensures(result.next_remset_len >= remset_len)
+@ensures(!overflowed || result.overflow_forces_major)
+@ensures(result.parent_is_old == (parent_age + 1 >= tenure_age))
+@ensures(result.child_stays_young == (child_age + 1 < tenure_age))
+@ensures(!(result.parent_is_old && result.child_stays_young) || (result.promotion_inserts_remset || result.overflow_forces_major))
+@ensures(!(result.parent_is_old && result.child_stays_young && remset_len < remset_cap) || (result.promotion_inserts_remset && result.remset_entry_kept && result.parent_slot_remembered && result.next_remset_len == remset_len + 1))
+@ensures(!(result.parent_is_old && result.child_stays_young && remset_len == remset_cap) || (!result.promotion_inserts_remset && result.overflow_forces_major && result.next_remset_len == remset_len))
+@ensures(result.parent_is_old || (result.next_parent_age == parent_age + 1 && !result.promotion_inserts_remset))
+pub fn promotion_inserts_remset(
+    parent_age: u8,
+    child_age: u8,
+    tenure_age: u8,
+    remset_len: u32,
+    remset_cap: u32,
+    overflowed: bool,
+) -> PromotionOutcome {
+    let next_p_age = parent_age + 1
+    let parent_promotes = next_p_age >= tenure_age
+    let child_stays = child_age + 1 < tenure_age
+    let needs_remset = parent_promotes && child_stays
+    let can_insert = needs_remset && remset_len < remset_cap
+    let hit_overflow = needs_remset && remset_len >= remset_cap
+    let next_len = if can_insert { remset_len + 1 } else { remset_len }
+    let out_age = if parent_promotes { 0u8 } else { next_p_age }
+    return PromotionOutcome {
+        parent_is_old: parent_promotes,
+        child_stays_young: child_stays,
+        next_parent_age: out_age,
+        promotion_inserts_remset: can_insert,
+        remset_entry_kept: can_insert,
+        parent_slot_remembered: can_insert,
+        next_remset_len: next_len,
+        overflow_forces_major: overflowed || hit_overflow,
+    }
+}
+
+// ============================================================================
+// 4. WeakMap (young_key, primitive_val) Retention (SJ3 P0-3)
+// ============================================================================
+
+/// Exact model of `gc_engine.kova:1257` (`retain_remembered_if_young(kref)`) +
+/// `driver.kova:1545` (`defer_ephemeron(kref, vref)`):
+/// Proves that an Old or promoting WeakMap/WeakSet holding a Young object key that
+/// stays Young MUST retain its RememberedSet entry EVEN WHEN the mapped value is
+/// primitive (`!val_is_object`), ensuring Minor GC weak cleanup always visits it.
+@pure
+@no_alloc
+@no_suspend
+@requires(valid_tenure(tenure_age))
+@requires(key_age <= 7 && val_age <= 7)
+@ensures(!((owner_old || owner_promoting) && key_is_object && key_young && key_age + 1 < tenure_age) || result.retain_weakmap_remset)
+@ensures(!(owner_old && key_is_object && key_young && key_age + 1 < tenure_age && !val_is_object) || (result.retain_old_remset && result.retain_weakmap_remset))
+@ensures(!(owner_promoting && key_is_object && key_young && key_age + 1 < tenure_age && !val_is_object) || (result.mark_promoting_remset && result.retain_weakmap_remset))
+@ensures(!((owner_old || owner_promoting) && val_is_object && val_young && val_age + 1 < tenure_age) || result.retain_weakmap_remset)
+@ensures((owner_old || owner_promoting) || !result.retain_weakmap_remset)
+pub fn retain_weakmap_remset(
+    owner_old: bool,
+    owner_promoting: bool,
+    key_is_object: bool,
+    key_young: bool,
+    key_age: u8,
+    val_is_object: bool,
+    val_young: bool,
+    val_age: u8,
+    tenure_age: u8,
+) -> WeakMapRetainOutcome {
+    let key_stays_young = key_is_object && key_young && (key_age + 1 < tenure_age)
+    let val_stays_young = val_is_object && val_young && (val_age + 1 < tenure_age)
+    let needs_retain = key_stays_young || val_stays_young
+    let retain_old = owner_old && needs_retain
+    let mark_prom = owner_promoting && needs_retain
+    return WeakMapRetainOutcome {
+        retain_old_remset: retain_old,
+        mark_promoting_remset: mark_prom,
+        retain_weakmap_remset: retain_old || mark_prom,
+    }
+}
+
+// ============================================================================
+// 5. Pipelined `next_trace()` Multi-Ticket Safety (SJ3 P0-5)
+// ============================================================================
+
+/// Models `GcDriver.next_trace()` pulling a RememberedSet Old owner during Minor GC
+/// when `outstanding_traces` tickets may already be in flight (`driver.kova:1572-1589`).
+/// Proves that overlapping tickets conservatively latch `remset_keep_all` AND mark any
+/// previous promoting parent with `SLOT_REMEMBERED`.
+@pure
+@no_alloc
+@no_suspend
+@requires(outstanding_traces < 4294967295)
+@ensures(result.next_outstanding == outstanding_traces + 1)
+@ensures(!remset_keep_all || result.next_remset_keep_all)
+@ensures(!(outstanding_traces > 0) || result.next_remset_keep_all)
+@ensures(!(outstanding_traces > 0 && has_active_promoting) || result.prev_promoting_remembered)
+@ensures(result.next_has_active_remset && !result.next_has_active_promoting)
+pub fn next_trace_remset_owner(
+    outstanding_traces: u32,
+    remset_keep_all: bool,
+    has_active_promoting: bool,
+) -> PipelinedTraceOutcome {
+    let overlap = outstanding_traces > 0
+    let next_keep_all = remset_keep_all || overlap
+    let prev_prom_rem = overlap && has_active_promoting
+    return PipelinedTraceOutcome {
+        next_outstanding: outstanding_traces + 1,
+        next_remset_keep_all: next_keep_all,
+        prev_promoting_remembered: prev_prom_rem,
+        cur_slot_remembered: false,
+        next_has_active_remset: true,
+        next_has_active_promoting: false,
+    }
+}
+
+/// Models `GcDriver.next_trace()` popping a worklist slot during Minor GC when
+/// `outstanding_traces` tickets may already be in flight (`driver.kova:1596-1621`).
+/// Proves that overlapping tickets preserve BOTH previous RemSet entries (`remset_keep_all`)
+/// and previous/current promoting parents (`SLOT_REMEMBERED`).
+@pure
+@no_alloc
+@no_suspend
+@requires(outstanding_traces < 4294967295)
+@ensures(result.next_outstanding == outstanding_traces + 1)
+@ensures(!remset_keep_all || result.next_remset_keep_all)
+@ensures(!(outstanding_traces > 0 && has_active_remset) || result.next_remset_keep_all)
+@ensures(!(outstanding_traces > 0 && has_active_promoting) || result.prev_promoting_remembered)
+@ensures(!(outstanding_traces > 0 && cur_is_promoting) || result.cur_slot_remembered)
+@ensures(!result.next_has_active_remset && result.next_has_active_promoting == cur_is_promoting)
+pub fn next_trace_worklist_slot(
+    outstanding_traces: u32,
+    remset_keep_all: bool,
+    has_active_remset: bool,
+    has_active_promoting: bool,
+    cur_is_promoting: bool,
+) -> PipelinedTraceOutcome {
+    let overlap = outstanding_traces > 0
+    let next_keep_all = remset_keep_all || (overlap && has_active_remset)
+    let prev_prom_rem = overlap && has_active_promoting
+    let cur_rem = overlap && cur_is_promoting
+    return PipelinedTraceOutcome {
+        next_outstanding: outstanding_traces + 1,
+        next_remset_keep_all: next_keep_all,
+        prev_promoting_remembered: prev_prom_rem,
+        cur_slot_remembered: cur_rem,
+        next_has_active_remset: false,
+        next_has_active_promoting: cur_is_promoting,
+    }
+}
+
+/// Models `GcDriver.advance_sweeping` RememberedSet compaction (`driver.kova:1994`).
+/// Proves zero live Old remembered entries are dropped when `remset_keep_all` is latched.
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == ((remset_keep_all || entry_kept) && owner_is_old))
+@ensures(!(remset_keep_all && owner_is_old) || result)
+@ensures(owner_is_old || !result)
+pub fn remset_compaction_keeps(
+    remset_keep_all: bool,
+    entry_kept: bool,
+    owner_is_old: bool,
+) -> bool {
+    return (remset_keep_all || entry_kept) && owner_is_old
+}
+
+// ============================================================================
+// 6. Minor GC Disabled / Mode Toggle Safety (SJ3 P1-1)
+// ============================================================================
+
+/// Exact model of `GcDriver.set_minor_gc_enabled` & `configure_nursery` (`driver.kova:239-270`).
+/// Proves that toggling `false -> true` when Old objects may already exist
+/// (`major_runs > 0 || promoted_objects > 0`) latches RememberedSet overflow so
+/// the very first collection escalates to a clean Major baseline.
+@pure
+@no_alloc
+@no_suspend
+@ensures(!prev_overflowed || result.overflow_latched)
+@ensures(in_idle || (result.next_enabled == was_enabled && result.overflow_latched == prev_overflowed))
+@ensures(!(in_idle && !was_enabled && new_enabled && (major_runs > 0 || promoted_objects > 0)) || (result.overflow_latched && result.first_collection_must_be_major))
+@ensures(!result.overflow_latched || result.first_collection_must_be_major)
+pub fn toggle_minor_gc_mode(
+    in_idle: bool,
+    was_enabled: bool,
+    new_enabled: bool,
+    major_runs: u64,
+    promoted_objects: u64,
+    prev_overflowed: bool,
+) -> ModeToggleOutcome {
+    if !in_idle {
+        return ModeToggleOutcome {
+            next_enabled: was_enabled,
+            overflow_latched: prev_overflowed,
+            first_collection_must_be_major: prev_overflowed || !was_enabled,
+        }
+    }
+    let latch = prev_overflowed || (!was_enabled && new_enabled && (major_runs > 0 || promoted_objects > 0))
+    return ModeToggleOutcome {
+        next_enabled: new_enabled,
+        overflow_latched: latch,
+        first_collection_must_be_major: latch || !new_enabled,
+    }
+}
+
+/// Exact model of `GcDriver.begin_adaptive_collection` / `GcBudgetController.should_collect_kind`:
+/// Returns `true` when Major GC is mandatory, `false` when Minor GC is safe.
+@pure
+@no_alloc
+@no_suspend
+@ensures(!remset_overflowed || result)
+@ensures(nursery_enabled || result)
+@ensures(!must_major_reason || result)
+@ensures(result == (remset_overflowed || !nursery_enabled || must_major_reason || young_slots == 0))
+pub fn collection_must_be_major(
+    nursery_enabled: bool,
+    remset_overflowed: bool,
+    must_major_reason: bool,
+    young_slots: u32,
+) -> bool {
+    if remset_overflowed || !nursery_enabled || must_major_reason {
+        return true
+    }
+    return young_slots == 0
+}
+
+/// Exact overflow-free nursery fastpath allocation budget check (`x/gc/nursery.kova:456`,
+/// `x/gc/driver.kova:977`). Proves zero `u64` wraparound and strict boundedness inside
+/// `max_bytes` / `max_slots` (and rejects whenever `remset_overflowed` or `!enabled`).
+@pure
+@no_alloc
+@no_suspend
+@requires(young_bytes <= max_bytes && young_slots <= max_slots)
+@ensures(result.next_young_bytes <= max_bytes && result.next_young_bytes >= young_bytes)
+@ensures(result.next_young_slots <= max_slots && result.next_young_slots >= young_slots)
+@ensures(!result.fast_ok || (enabled && !remset_overflowed && need_bytes <= nursery_headroom_spec(young_bytes, max_bytes) && young_slots < max_slots))
+@ensures(!result.fast_ok || (result.next_young_bytes == young_bytes + need_bytes && result.next_young_slots == young_slots + 1))
+@ensures(result.fast_ok || (result.next_young_bytes == young_bytes && result.next_young_slots == young_slots))
+pub fn nursery_fast_alloc_budget(
+    enabled: bool,
+    remset_overflowed: bool,
+    young_bytes: u64,
+    need_bytes: u64,
+    max_bytes: u64,
+    young_slots: u64,
+    max_slots: u64,
+) -> NurseryAllocStep {
+    if !enabled || remset_overflowed {
+        return NurseryAllocStep {
+            fast_ok: false,
+            next_young_bytes: young_bytes,
+            next_young_slots: young_slots,
+        }
+    }
+    if young_slots >= max_slots || need_bytes > max_bytes - young_bytes {
+        return NurseryAllocStep {
+            fast_ok: false,
+            next_young_bytes: young_bytes,
+            next_young_slots: young_slots,
+        }
+    }
+    return NurseryAllocStep {
+        fast_ok: true,
+        next_young_bytes: young_bytes + need_bytes,
+        next_young_slots: young_slots + 1,
+    }
+}
