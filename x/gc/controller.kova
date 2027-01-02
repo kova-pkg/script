@@ -1,4 +1,5 @@
-//! Single authoritative memory budget controller with transactional reservations (G7, G8, G10).
+//! Single authoritative memory budget controller with transactional reservations (G7, G8, G10)
+//! and adaptive Minor vs Major generational GC trigger selection (P3b).
 
 package x.gc
 
@@ -14,6 +15,7 @@ pub enum BudgetCategory {
     Metadata,
     Ephemeron,
     RootStack,
+    RememberedSet,
     Auxiliary,
 }
 
@@ -84,12 +86,23 @@ pub struct GcBudgetController {
     worklist_bytes: u64,
     ephemeron_bytes: u64,
     root_stack_bytes: u64,
+    remembered_set_bytes: u64,
     aux_bytes: u64,
     allocation_count: u64,
     allocs_since_gc: u64,
     collections: u64,
+    minor_runs: u64,
+    major_runs: u64,
     emergency_collections: u64,
     out_of_budget_count: u64,
+    promoted_objects: u64,
+    promoted_since_major: u64,
+    major_promotion_trigger: u64,
+    minor_reclaimed: u64,
+    remembered_set_entries: u32,
+    remembered_set_overflows: u64,
+    nursery_young_slots: u32,
+    nursery_young_bytes: u64,
     last_marked_slots: u32,
     last_reclaimed_slots: u32,
     last_reclaimed_payload_bytes: u64,
@@ -109,6 +122,11 @@ impl GcBudgetController {
     pub fn new(config: GcConfig, label_id: u64) -> GcBudgetController {
         let unique_id = next_collector_domain_id()
         let initial_threshold = config.min_gc_bytes
+        let promo_trigger = if config.allocation_trigger > 1024 {
+            config.allocation_trigger
+        } else {
+            1024
+        }
         return GcBudgetController {
             controller_id: unique_id,
             label_id: label_id,
@@ -124,12 +142,23 @@ impl GcBudgetController {
             worklist_bytes: 0,
             ephemeron_bytes: 0,
             root_stack_bytes: 0,
+            remembered_set_bytes: 0,
             aux_bytes: 0,
             allocation_count: 0,
             allocs_since_gc: 0,
             collections: 0,
+            minor_runs: 0,
+            major_runs: 0,
             emergency_collections: 0,
             out_of_budget_count: 0,
+            promoted_objects: 0,
+            promoted_since_major: 0,
+            major_promotion_trigger: promo_trigger,
+            minor_reclaimed: 0,
+            remembered_set_entries: 0,
+            remembered_set_overflows: 0,
+            nursery_young_slots: 0,
+            nursery_young_bytes: 0,
             last_marked_slots: 0,
             last_reclaimed_slots: 0,
             last_reclaimed_payload_bytes: 0,
@@ -174,6 +203,33 @@ impl GcBudgetController {
 
     pub fn hard_limit_bytes(self) -> u64 {
         return self.config.hard_limit_bytes
+    }
+
+    /// Advances the initial adaptive GC threshold above fixed collector bootstrap
+    /// structures (such as the pre-allocated RememberedSet) so bootstrap alone
+    /// does not trigger a spurious GC before user allocations begin.
+    pub fn set_initial_threshold_baseline(mut self) -> void {
+        self.next_gc_threshold = saturating_add_u64(self.retained_bytes, self.config.min_gc_bytes)
+        self.allocs_since_gc = 0
+    }
+
+    pub fn set_major_promotion_trigger(mut self, trigger: u64) -> void {
+        self.major_promotion_trigger = if trigger > 0 { trigger } else { 1024 }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn update_generational_snapshot(
+        mut self,
+        young_slots: u32,
+        young_bytes: u64,
+        remset_entries: u32,
+        remset_overflows: u64,
+    ) -> void {
+        self.nursery_young_slots = young_slots
+        self.nursery_young_bytes = young_bytes
+        self.remembered_set_entries = remset_entries
+        self.remembered_set_overflows = remset_overflows
     }
 
     pub fn try_reserve(mut self, bytes: u64) -> ReservationDecision {
@@ -419,6 +475,8 @@ impl GcBudgetController {
         return Ok(void)
     }
 
+    @no_alloc
+    @no_suspend
     pub fn record_logical_alloc(mut self) -> void {
         self.allocation_count = saturating_add_u64(self.allocation_count, 1)
         self.allocs_since_gc = saturating_add_u64(self.allocs_since_gc, 1)
@@ -441,6 +499,72 @@ impl GcBudgetController {
         return None
     }
 
+    /// Adaptive Minor vs Major GC trigger selection (P3b).
+    /// - Escalates to Major GC on RememberedSet overflow, hard-limit pressure,
+    ///   old-gen promotion threshold, or when generational nursery is disabled.
+    /// - Selects Minor GC when the nursery budget fills while old-gen is healthy.
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn should_collect_kind(
+        self,
+        nursery_enabled: bool,
+        nursery_full: bool,
+        young_slots: u32,
+        remset_overflowed: bool,
+    ) -> Option[CollectionTrigger] {
+        if remset_overflowed {
+            return Some(CollectionTrigger {
+                kind: CollectionKind.Major,
+                reason: GcReason.Pressure,
+            })
+        }
+        if self.pressure_pending {
+            return Some(CollectionTrigger {
+                kind: CollectionKind.Major,
+                reason: GcReason.Pressure,
+            })
+        }
+        if !nursery_enabled {
+            return match self.should_collect() {
+                Some(r) => Some(CollectionTrigger { kind: CollectionKind.Major, reason: r }),
+                None => None,
+            }
+        }
+        if self.major_promotion_trigger > 0 && self.promoted_since_major >= self.major_promotion_trigger {
+            return Some(CollectionTrigger {
+                kind: CollectionKind.Major,
+                reason: GcReason.AdaptiveThreshold,
+            })
+        }
+        if nursery_full {
+            return Some(CollectionTrigger {
+                kind: CollectionKind.Minor,
+                reason: GcReason.AllocationCount,
+            })
+        }
+        if self.config.allocation_trigger > 0 && self.allocs_since_gc >= self.config.allocation_trigger {
+            let kind = if young_slots > 0 { CollectionKind.Minor } else { CollectionKind.Major }
+            return Some(CollectionTrigger {
+                kind: kind,
+                reason: GcReason.AllocationCount,
+            })
+        }
+        if self.next_gc_threshold > 0 && self.retained_bytes >= self.next_gc_threshold {
+            if young_slots > 0 && self.promoted_since_major == 0 {
+                return Some(CollectionTrigger {
+                    kind: CollectionKind.Minor,
+                    reason: GcReason.AdaptiveThreshold,
+                })
+            }
+            return Some(CollectionTrigger {
+                kind: CollectionKind.Major,
+                reason: GcReason.AdaptiveThreshold,
+            })
+        }
+        return None
+    }
+
     pub fn clear_pressure_pending(mut self) -> void {
         self.pressure_pending = false
     }
@@ -458,20 +582,33 @@ impl GcBudgetController {
         self.last_released_capacity_bytes = cycle.released_capacity_bytes
         self.last_ephemeron_rounds = cycle.ephemeron_rounds
         self.last_weak_entries_cleared = cycle.weak_entries_cleared
+        self.promoted_objects = saturating_add_u64(self.promoted_objects, cycle.promoted_objects as u64)
+        self.remembered_set_entries = cycle.remembered_set_entries
         let half_live = cycle.live_bytes / 2
         let allowance = if self.config.min_gc_bytes > half_live {
             self.config.min_gc_bytes
         } else {
             half_live
         }
-        self.next_gc_threshold = saturating_add_u64(self.retained_bytes, allowance)
-        self.pressure_pending = false
-        if !is_at_or_above_pressure(
-            self.retained_bytes,
-            self.config.hard_limit_bytes,
-            self.config.normalized_pressure_percent(),
-        ) {
-            self.pressure_armed = true
+        if cycle.is_minor {
+            self.minor_runs = saturating_add_u64(self.minor_runs, 1)
+            self.minor_reclaimed = saturating_add_u64(self.minor_reclaimed, cycle.reclaimed_slots as u64)
+            self.promoted_since_major = saturating_add_u64(self.promoted_since_major, cycle.promoted_objects as u64)
+            if self.retained_bytes >= self.next_gc_threshold {
+                self.next_gc_threshold = saturating_add_u64(self.retained_bytes, allowance)
+            }
+        } else {
+            self.major_runs = saturating_add_u64(self.major_runs, 1)
+            self.promoted_since_major = 0
+            self.next_gc_threshold = saturating_add_u64(self.retained_bytes, allowance)
+            self.pressure_pending = false
+            if !is_at_or_above_pressure(
+                self.retained_bytes,
+                self.config.hard_limit_bytes,
+                self.config.normalized_pressure_percent(),
+            ) {
+                self.pressure_armed = true
+            }
         }
     }
 
@@ -488,11 +625,20 @@ impl GcBudgetController {
             worklist_bytes: self.worklist_bytes,
             ephemeron_bytes: self.ephemeron_bytes,
             root_stack_bytes: self.root_stack_bytes,
+            remembered_set_bytes: self.remembered_set_bytes,
             aux_bytes: self.aux_bytes,
             allocation_count: self.allocation_count,
             collections: self.collections,
+            minor_runs: self.minor_runs,
+            major_runs: self.major_runs,
             emergency_collections: self.emergency_collections,
             out_of_budget_count: self.out_of_budget_count,
+            promoted_objects: self.promoted_objects,
+            minor_reclaimed: self.minor_reclaimed,
+            remembered_set_entries: self.remembered_set_entries,
+            remembered_set_overflows: self.remembered_set_overflows,
+            nursery_young_slots: self.nursery_young_slots,
+            nursery_young_bytes: self.nursery_young_bytes,
             last_marked_slots: self.last_marked_slots,
             last_reclaimed_slots: self.last_reclaimed_slots,
             last_reclaimed_payload_bytes: self.last_reclaimed_payload_bytes,
@@ -527,6 +673,7 @@ impl GcBudgetController {
             BudgetCategory.Metadata => { self.metadata_bytes = saturating_add_u64(self.metadata_bytes, bytes) },
             BudgetCategory.Ephemeron => { self.ephemeron_bytes = saturating_add_u64(self.ephemeron_bytes, bytes) },
             BudgetCategory.RootStack => { self.root_stack_bytes = saturating_add_u64(self.root_stack_bytes, bytes) },
+            BudgetCategory.RememberedSet => { self.remembered_set_bytes = saturating_add_u64(self.remembered_set_bytes, bytes) },
             BudgetCategory.Auxiliary => { self.aux_bytes = saturating_add_u64(self.aux_bytes, bytes) },
         }
     }
@@ -553,6 +700,9 @@ impl GcBudgetController {
             },
             BudgetCategory.RootStack => {
                 self.root_stack_bytes = if bytes > self.root_stack_bytes { 0 } else { self.root_stack_bytes - bytes }
+            },
+            BudgetCategory.RememberedSet => {
+                self.remembered_set_bytes = if bytes > self.remembered_set_bytes { 0 } else { self.remembered_set_bytes - bytes }
             },
             BudgetCategory.Auxiliary => {
                 self.aux_bytes = if bytes > self.aux_bytes { 0 } else { self.aux_bytes - bytes }

@@ -1,0 +1,272 @@
+//! Unified Root Visitor protocol for `x.gc` (P3b, §2.17).
+//!
+//! Decouples `x.gc` 100% from any language runtime (`x.script`) while providing
+//! zero-allocation root enumeration for BOTH:
+//! - Interpreter lexical `RootStack[V]` roots, and
+//! - Tier-1 / Tier-2 JIT `JitStackMapRoots` frame safepoint roots.
+
+package x.gc
+
+import identity
+import driver
+import root_stack
+import std.collections.{Vec}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum RootOrigin {
+    InterpreterStack,
+    RootStackScope,
+    JitStackMap,
+    PinnedHandle,
+    HostExternal,
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum StackMapSlotKind {
+    LiveRef,
+    DerivedRef,
+    RegisterRef,
+}
+
+@derive(BitwiseCopy)
+pub struct StackMapEntry {
+    pub frame_slot: u16,
+    pub kind: StackMapSlotKind,
+    pub reference: GcRef,
+}
+
+@derive(BitwiseCopy)
+pub struct StackMapFrameSpan {
+    pub frame_id: u32,
+    pub pc_offset: u32,
+    pub start_idx: u32,
+    pub count: u32,
+}
+
+/// Flat, pre-reservable table of active JIT safepoint frame GC roots.
+/// Supports LIFO frame push/pop and zero-allocation root enumeration during GC.
+pub struct JitStackMapRoots {
+    frames: Vec[StackMapFrameSpan],
+    entries: Vec[StackMapEntry],
+}
+
+impl JitStackMapRoots {
+    pub fn new() -> JitStackMapRoots {
+        return JitStackMapRoots {
+            frames: Vec[StackMapFrameSpan].new(),
+            entries: Vec[StackMapEntry].new(),
+        }
+    }
+
+    pub fn with_capacity(max_frames: i64, max_entries: i64) -> JitStackMapRoots {
+        return JitStackMapRoots {
+            frames: Vec[StackMapFrameSpan].with_capacity(max_frames),
+            entries: Vec[StackMapEntry].with_capacity(max_entries),
+        }
+    }
+
+    pub fn frame_count(self) -> u32 {
+        return self.frames.len() as u32
+    }
+
+    pub fn root_count(self) -> u32 {
+        return self.entries.len() as u32
+    }
+
+    pub fn push_frame(mut self, frame_id: u32, pc_offset: u32) -> u32 {
+        let start = self.entries.len() as u32
+        self.frames.push(StackMapFrameSpan {
+            frame_id: frame_id,
+            pc_offset: pc_offset,
+            start_idx: start,
+            count: 0,
+        })
+        return (self.frames.len() - 1) as u32
+    }
+
+    pub fn push_root(
+        mut self,
+        frame_slot: u16,
+        kind: StackMapSlotKind,
+        reference: GcRef,
+    ) -> Result[void, GcError] {
+        let flen = self.frames.len()
+        if flen == 0 {
+            return Err(GcError.InvalidPhase)
+        }
+        self.entries.push(StackMapEntry {
+            frame_slot: frame_slot,
+            kind: kind,
+            reference: reference,
+        })
+        self.frames.as_mut_slice()[flen - 1].count += 1
+        return Ok(void)
+    }
+
+    pub fn pop_frame(mut self) -> void {
+        if let Some(span) = self.frames.pop() {
+            self.entries.truncate(span.start_idx as i64)
+        }
+    }
+
+    pub fn clear(mut self) -> void {
+        self.frames.clear()
+        self.entries.clear()
+    }
+
+    pub fn entries_slice(self) -> []StackMapEntry {
+        return self.entries.as_slice()
+    }
+
+    pub fn frames_slice(self) -> []StackMapFrameSpan {
+        return self.frames.as_slice()
+    }
+}
+
+@derive(BitwiseCopy)
+pub struct RootVisitStats {
+    pub visited_roots: u32,
+    pub marked_roots: u32,
+    pub interpreter_roots: u32,
+    pub root_stack_roots: u32,
+    pub jit_stackmap_roots: u32,
+    pub pinned_roots: u32,
+    pub host_roots: u32,
+}
+
+impl RootVisitStats {
+    pub fn empty() -> RootVisitStats {
+        return RootVisitStats {
+            visited_roots: 0,
+            marked_roots: 0,
+            interpreter_roots: 0,
+            root_stack_roots: 0,
+            jit_stackmap_roots: 0,
+            pinned_roots: 0,
+            host_roots: 0,
+        }
+    }
+}
+
+/// Unified, zero-allocation GC root visitor bridging interpreter `RootStack`s,
+/// JIT `JitStackMapRoots`, and host/pinned root sets into `GcDriver.mark`.
+pub struct RootVisitor {
+    stats: RootVisitStats,
+}
+
+impl RootVisitor {
+    pub fn new() -> RootVisitor {
+        return RootVisitor {
+            stats: RootVisitStats.empty(),
+        }
+    }
+
+    pub fn stats(self) -> RootVisitStats {
+        return self.stats
+    }
+
+    pub fn reset(mut self) -> void {
+        self.stats = RootVisitStats.empty()
+    }
+
+    @no_alloc
+    @no_suspend
+    fn record_origin(mut self, origin: RootOrigin) -> void {
+        self.stats.visited_roots = match checked_add_u32(self.stats.visited_roots, 1) {
+            Ok(v) => v,
+            Err(_) => MAX_U32,
+        }
+        match origin {
+            RootOrigin.InterpreterStack => { self.stats.interpreter_roots += 1 },
+            RootOrigin.RootStackScope => { self.stats.root_stack_roots += 1 },
+            RootOrigin.JitStackMap => { self.stats.jit_stackmap_roots += 1 },
+            RootOrigin.PinnedHandle => { self.stats.pinned_roots += 1 },
+            RootOrigin.HostExternal => { self.stats.host_roots += 1 },
+        }
+    }
+
+    /// Marks a single GC root from `origin`. Zero allocation during GC.
+    pub fn visit_ref(mut self, mut d: GcDriver, origin: RootOrigin, reference: GcRef) -> bool {
+        self.record_origin(origin)
+        let did_mark = d.mark(reference)
+        if did_mark {
+            self.stats.marked_roots = match checked_add_u32(self.stats.marked_roots, 1) {
+                Ok(v) => v,
+                Err(_) => MAX_U32,
+            }
+        }
+        return did_mark
+    }
+
+    /// Marks every `GcRef` in a contiguous slice.
+    pub fn visit_ref_slice(mut self, mut d: GcDriver, origin: RootOrigin, refs: []GcRef) -> u32 {
+        let mut marked: u32 = 0
+        let mut i = 0
+        while i < refs.len() {
+            if self.visit_ref(mut d, origin, refs[i]) {
+                marked += 1
+            }
+            i += 1
+        }
+        return marked
+    }
+
+    /// Marks all live `GcRef`s stored directly in a `RootStack[GcRef]` without allocating.
+    pub fn visit_gc_ref_root_stack(mut self, mut d: GcDriver, stack: RootStack[GcRef]) -> u32 {
+        let mut marked: u32 = 0
+        let n = stack.len()
+        let mut i: u32 = 0
+        while i < n {
+            if let Some(r) = stack.view_at(RootIndex { raw: i }, |v| v) {
+                if self.visit_ref(mut d, RootOrigin.RootStackScope, r) {
+                    marked += 1
+                }
+            }
+            i += 1
+        }
+        return marked
+    }
+
+    /// Marks all live GC references extracted from an arbitrary interpreter `RootStack[V]`
+    /// via a pure `@no_suspend` extractor without heap allocation.
+    @effects_of(extract)
+    pub fn visit_root_stack[V](
+        mut self,
+        mut d: GcDriver,
+        stack: RootStack[V],
+        extract: sync scoped @no_suspend fn(V) -> Option[GcRef],
+    ) -> u32 {
+        let mut marked: u32 = 0
+        let n = stack.len()
+        let mut i: u32 = 0
+        while i < n {
+            if let Some(opt_ref) = stack.view_at(RootIndex { raw: i }, |v| extract(v)) {
+                if let Some(r) = opt_ref {
+                    if self.visit_ref(mut d, RootOrigin.RootStackScope, r) {
+                        marked += 1
+                    }
+                }
+            }
+            i += 1
+        }
+        return marked
+    }
+
+    /// Marks all live GC references recorded across active JIT StackMap frames.
+    pub fn visit_jit_stackmap(mut self, mut d: GcDriver, stackmap: JitStackMapRoots) -> u32 {
+        return self.visit_jit_entries(mut d, stackmap.entries_slice())
+    }
+
+    /// Marks a slice of JIT StackMap entries directly.
+    pub fn visit_jit_entries(mut self, mut d: GcDriver, entries: []StackMapEntry) -> u32 {
+        let mut marked: u32 = 0
+        let mut i = 0
+        while i < entries.len() {
+            if self.visit_ref(mut d, RootOrigin.JitStackMap, entries[i].reference) {
+                marked += 1
+            }
+            i += 1
+        }
+        return marked
+    }
+}

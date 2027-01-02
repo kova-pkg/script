@@ -18,10 +18,12 @@ import value
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import x.gc.{
-    AllocError, BudgetCategory, GcAction, GcConfig, GcDriver, GcError, GcPhase,
-    GcReason, GcRef, GcSlotId, GcSlotTable, GcStats as XGcStats, GcStringPool,
-    GcTableId, GcWeakInternPool, InternId, RootStack, StringId, TraceTicket,
-    WeakCleanupTicket, WeakParticipantId,
+    AllocError, BudgetCategory, CollectionKind, GcAction, GcConfig, GcDriver,
+    GcError, GcPhase, GcReason, GcRef, GcSlotId, GcSlotTable,
+    GcStats as XGcStats, GcStringPool, GcTableId, GcWeakInternPool, InternId,
+    JitStackMapRoots, NurseryConfig, RootOrigin, RootStack, RootVisitor,
+    StringId, TraceTicket, WeakCleanupTicket, WeakParticipantId,
+    gc_weak_write_barrier, gc_write_barrier,
 }
 
 pub const DEFAULT_GC_HARD_LIMIT_BYTES: u64 = 67108864 // 64 MiB
@@ -139,11 +141,237 @@ pub fn gc_init_pinned_atoms_impl(mut realm: Realm) -> void {
         }
         i += 1
     }
+    // Default legacy Realm mode keeps automatic minor GC disabled until all
+    // interpreter mutation sites in vm.kova / heap.kova emit write barriers;
+    // barrier-instrumented callers & JIT paths enable it via
+    // `realm.gc_enable_generational_minor(true)`.
+    realm.gc_driver.set_minor_gc_enabled(false)
 }
 
 impl Realm {
     pub fn gc_stats_snapshot(self) -> XGcStats {
         return self.gc_driver.stats()
+    }
+
+    pub fn gc_enable_generational_minor(mut self, enabled: bool) -> void {
+        self.gc_driver.set_minor_gc_enabled(enabled)
+    }
+
+    pub fn gc_is_generational_minor_enabled(self) -> bool {
+        return self.gc_driver.is_minor_gc_enabled()
+    }
+
+    pub fn gc_configure_nursery(mut self, cfg: NurseryConfig) -> void {
+        self.gc_driver.configure_nursery(cfg)
+    }
+
+    pub fn gc_configure_remembered_set_limit(mut self, max_entries: u32) -> Result[void, ScriptError] {
+        self.gc_driver.configure_remembered_set_limit(max_entries) catch {
+            return Err(make_gc_oom_error("failed to configure GC remembered set limit"))
+        }
+        return Ok(void)
+    }
+
+    pub fn gc_is_object_young(self, obj_id: u32) -> bool {
+        return self.gc_driver.is_slot_young(GcRef.new(self.gc_tbl_objects, GcSlotId.new(obj_id)))
+    }
+
+    pub fn gc_is_object_old(self, obj_id: u32) -> bool {
+        return self.gc_driver.is_slot_old(GcRef.new(self.gc_tbl_objects, GcSlotId.new(obj_id)))
+    }
+
+    pub fn gc_object_age(self, obj_id: u32) -> u8 {
+        return self.gc_driver.slot_age(GcRef.new(self.gc_tbl_objects, GcSlotId.new(obj_id)))
+    }
+
+    pub fn gc_is_string_young(self, heap_str_id: u32) -> bool {
+        return self.gc_driver.is_slot_young(GcRef.new(self.heap_strings.table_id(), GcSlotId.new(heap_str_id)))
+    }
+
+    pub fn gc_is_string_old(self, heap_str_id: u32) -> bool {
+        return self.gc_driver.is_slot_old(GcRef.new(self.heap_strings.table_id(), GcSlotId.new(heap_str_id)))
+    }
+
+    /// Generational post-write barrier for object property/element/field mutations.
+    @no_alloc
+    @no_suspend
+    pub fn gc_write_barrier_val(mut self, parent_oid: u32, child: ScriptValue) -> void {
+        let parent_ref = GcRef.new(self.gc_tbl_objects, GcSlotId.new(parent_oid))
+        if child.tag == TAG_OBJECT {
+            let child_ref = GcRef.new(self.gc_tbl_objects, GcSlotId.new(child.obj_id()))
+            let _ = gc_write_barrier(mut self.gc_driver, parent_ref, child_ref)
+        } else if child.tag == TAG_HEAP_STR {
+            let child_ref = GcRef.new(self.heap_strings.table_id(), GcSlotId.new(child.heap_str_id()))
+            let _ = gc_write_barrier(mut self.gc_driver, parent_ref, child_ref)
+        }
+    }
+
+    /// Generational post-write barrier for WeakMap / WeakSet mutations.
+    @no_alloc
+    @no_suspend
+    pub fn gc_weak_write_barrier_val(mut self, map_oid: u32, key: ScriptValue, val: ScriptValue) -> void {
+        let owner_ref = GcRef.new(self.gc_tbl_objects, GcSlotId.new(map_oid))
+        let key_ref = if key.tag == TAG_OBJECT {
+            GcRef.new(self.gc_tbl_objects, GcSlotId.new(key.obj_id()))
+        } else {
+            GcRef.new(self.gc_tbl_objects, GcSlotId.new(4294967295))
+        }
+        let val_ref = if val.tag == TAG_OBJECT {
+            GcRef.new(self.gc_tbl_objects, GcSlotId.new(val.obj_id()))
+        } else if val.tag == TAG_HEAP_STR {
+            GcRef.new(self.heap_strings.table_id(), GcSlotId.new(val.heap_str_id()))
+        } else {
+            GcRef.new(self.gc_tbl_objects, GcSlotId.new(4294967295))
+        }
+        let _ = gc_weak_write_barrier(mut self.gc_driver, owner_ref, key_ref, val_ref)
+    }
+
+    /// Generational post-write barrier for closed upvalue mutations (Old upvalue -> Young value).
+    @no_alloc
+    @no_suspend
+    pub fn gc_upvalue_write_barrier_val(mut self, upv_id: u32, val: ScriptValue) -> void {
+        let parent_ref = GcRef.new(self.gc_tbl_upvalues, GcSlotId.new(upv_id))
+        if val.tag == TAG_OBJECT {
+            let child_ref = GcRef.new(self.gc_tbl_objects, GcSlotId.new(val.obj_id()))
+            let _ = gc_write_barrier(mut self.gc_driver, parent_ref, child_ref)
+        } else if val.tag == TAG_HEAP_STR {
+            let child_ref = GcRef.new(self.heap_strings.table_id(), GcSlotId.new(val.heap_str_id()))
+            let _ = gc_write_barrier(mut self.gc_driver, parent_ref, child_ref)
+        }
+    }
+
+    /// Barrier-instrumented object property write hook (covers value + weak-interned key).
+    pub fn gc_set_prop_with_barrier(
+        mut self,
+        obj_id: u32,
+        key: u32,
+        val: ScriptValue,
+        attrs: u8,
+    ) -> Result[void, ScriptError] {
+        self.define_own_prop(obj_id, key, val, attrs)?
+        self.gc_write_barrier_val(obj_id, val)
+        if is_weak_atom_key(key) {
+            let _ = gc_write_barrier(
+                mut self.gc_driver,
+                GcRef.new(self.gc_tbl_objects, GcSlotId.new(obj_id)),
+                GcRef.new(self.weak_atoms.table_id(), GcSlotId.new(key & 0x3fffffff)),
+            )
+        }
+        return Ok(void)
+    }
+
+    /// Barrier-instrumented dense element write hook.
+    pub fn gc_set_elem_with_barrier(
+        mut self,
+        obj_id: u32,
+        idx: i64,
+        val: ScriptValue,
+    ) -> Result[void, ScriptError] {
+        if !self.is_object_alive(obj_id) || idx < 0 {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid object or element index"))
+        }
+        let oidx = obj_id as i64
+        while self.objects.as_slice()[oidx].elements.len() <= idx {
+            self.objects.as_mut_slice()[oidx].elements.push(ScriptValue.undefined())
+        }
+        let _ = self.objects.as_mut_slice()[oidx].elements.set(idx, val)
+        self.gc_write_barrier_val(obj_id, val)
+        return Ok(void)
+    }
+
+    /// Barrier-instrumented WeakMap entry write hook.
+    pub fn gc_weak_map_set_with_barrier(
+        mut self,
+        map_oid: u32,
+        key: ScriptValue,
+        val: ScriptValue,
+    ) -> Result[void, ScriptError] {
+        if !self.is_object_alive(map_oid) {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid WeakMap handle"))
+        }
+        let oidx = map_oid as i64
+        if self.objects.as_slice()[oidx].exotic_kind != EXOTIC_MAP {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "expected WeakMap object"))
+        }
+        let eidx = self.objects.as_slice()[oidx].exotic_idx as i64
+        if eidx < 0 || eidx >= self.maps.len() || !self.maps.as_slice()[eidx].is_weak {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "expected WeakMap storage"))
+        }
+        let elen = self.maps.as_slice()[eidx].entries.len()
+        let mut ei = 0
+        let mut updated = false
+        while ei < elen {
+            let pair = self.maps.as_slice()[eidx].entries.iter_get(ei)
+            if pair.alive && self.val_same_value_zero(pair.key, key) {
+                let _ = self.maps.as_mut_slice()[eidx].entries.set(ei, MapPair {
+                    alive: true,
+                    key: key,
+                    val: val,
+                })
+                updated = true
+                break
+            }
+            ei += 1
+        }
+        if !updated {
+            self.maps.as_mut_slice()[eidx].entries.push(MapPair {
+                alive: true,
+                key: key,
+                val: val,
+            })
+            self.maps.as_mut_slice()[eidx].live_len += 1
+        }
+        self.gc_weak_write_barrier_val(map_oid, key, val)
+        return Ok(void)
+    }
+
+    pub fn gc_weak_map_get(self, map_oid: u32, key: ScriptValue) -> Option[ScriptValue] {
+        if !self.is_object_alive(map_oid) {
+            return None
+        }
+        let oidx = map_oid as i64
+        if self.objects.as_slice()[oidx].exotic_kind != EXOTIC_MAP {
+            return None
+        }
+        let eidx = self.objects.as_slice()[oidx].exotic_idx as i64
+        if eidx < 0 || eidx >= self.maps.len() || !self.maps.as_slice()[eidx].is_weak {
+            return None
+        }
+        let elen = self.maps.as_slice()[eidx].entries.len()
+        let mut ei = 0
+        while ei < elen {
+            let pair = self.maps.as_slice()[eidx].entries.iter_get(ei)
+            if pair.alive && self.val_same_value_zero(pair.key, key) {
+                return Some(pair.val)
+            }
+            ei += 1
+        }
+        return None
+    }
+
+    /// Nursery / JIT allocation fastpath for object slots (falls back seamlessly to `gc_alloc_obj_slot`).
+    pub fn gc_alloc_obj_slot_fast(mut self) -> Result[u32, ScriptError] {
+        if let Some(reason) = self.gc_driver.should_collect() {
+            let mut empty = Vec[ScriptValue].new()
+            let _ = self.collect_gc_via_x_gc(empty, empty, false, reason)
+        }
+        match self.gc_obj_slots.alloc_fast(mut self.gc_driver, 1, 64) {
+            Ok(sid) => return Ok(sid.raw),
+            Err(err) => {
+                if err.kind == GcError.NeedsEmergencyGc {
+                    let mut empty = Vec[ScriptValue].new()
+                    let _ = self.collect_gc_via_x_gc(empty, empty, false, GcReason.Emergency)
+                    let _ = self.gc_driver.begin_emergency_retry()
+                    let retry_res = self.gc_obj_slots.alloc_with_retry(mut self.gc_driver, 1, true)
+                    self.gc_driver.end_emergency_retry()
+                    match retry_res {
+                        Ok(sid) => return Ok(sid.raw),
+                        Err(_) => return Err(make_gc_oom_error("realm object heap budget exceeded")),
+                    }
+                }
+                return Err(make_gc_oom_error("realm object heap budget exceeded"))
+            },
+        }
     }
 
     pub fn gc_live_object_slots(self) -> u32 {
@@ -829,16 +1057,13 @@ impl Realm {
             return (false, false)
         }
         let mut needed: u32 = 0
-        let obj_len = self.objects.len()
-        let mut i = 0
-        while i < obj_len {
-            if self.objects.as_slice()[i].alive != 0 && self.objects.as_slice()[i].exotic_kind == EXOTIC_MAP {
-                let eidx = self.objects.as_slice()[i].exotic_idx as i64
-                if eidx >= 0 && eidx < self.maps.len() && self.maps.as_slice()[eidx].is_weak {
-                    needed += self.maps.as_slice()[eidx].entries.len() as u32
-                }
+        let map_len = self.maps.len()
+        let mut mi = 0
+        while mi < map_len {
+            if self.maps.as_slice()[mi].is_weak && self.maps.as_slice()[mi].live_len > 0 {
+                needed += self.maps.as_slice()[mi].entries.len() as u32
             }
-            i += 1
+            mi += 1
         }
         let cur_cap = self.gc_driver.ephemeron_capacity()
         if needed > cur_cap {
@@ -1009,11 +1234,14 @@ impl Realm {
                     } else if pair.key.is_symbol() {
                         self.gc_mark_val(pair.val)
                     } else if pair.key.is_object() {
+                        let kref = GcRef.new(self.gc_tbl_objects, GcSlotId.new(pair.key.obj_id()))
+                        // Always retain an Old or promoting-Young WeakMap/WeakSet owner when
+                        // a Young key stays Young, even if `pair.val` is primitive (P0-3).
+                        self.gc_driver.retain_remembered_if_young(kref)
                         if self.gc_ephemeron_conservative {
                             self.gc_mark_val(pair.key)
                             self.gc_mark_val(pair.val)
                         } else {
-                            let kref = GcRef.new(self.gc_tbl_objects, GcSlotId.new(pair.key.obj_id()))
                             if pair.val.tag == TAG_OBJECT {
                                 let vref = GcRef.new(self.gc_tbl_objects, GcSlotId.new(pair.val.obj_id()))
                                 if let Err(_) = self.gc_driver.defer_ephemeron(kref, vref) {
@@ -1266,6 +1494,22 @@ impl Realm {
             // to conservative marking; never drop live edges under budget pressure.
             return 0
         }
+        let map_len = self.maps.len()
+        if map_len == 0 {
+            return 0
+        }
+        let mut has_weak = false
+        let mut mi = 0
+        while mi < map_len {
+            if self.maps.as_slice()[mi].is_weak && self.maps.as_slice()[mi].live_len > 0 {
+                has_weak = true
+                break
+            }
+            mi += 1
+        }
+        if !has_weak {
+            return 0
+        }
         let mut cleared: u32 = 0
         let obj_len = self.objects.len()
         let mut i = 0
@@ -1298,12 +1542,51 @@ impl Realm {
         return cleared
     }
 
+    /// Runs a Minor GC cycle on `Realm` (gracefully escalating to Major GC if
+    /// `RememberedSet` has overflowed).
+    pub fn collect_minor_gc(mut self, extra_roots: Vec[ScriptValue]) -> GcStats {
+        let mut empty = Vec[ScriptValue].new()
+        let mut empty_jit = JitStackMapRoots.new()
+        return self.collect_gc_internal(extra_roots, empty, false, empty_jit, GcReason.AllocationCount, true, false)
+    }
+
+    /// Runs a GC cycle with unified `RootVisitor` marking of BOTH interpreter roots
+    /// and JIT StackMap frame roots (`JitStackMapRoots`).
+    pub fn collect_gc_with_jit_roots(
+        mut self,
+        extra_roots: Vec[ScriptValue],
+        jit_roots: JitStackMapRoots,
+        reason: GcReason,
+        allow_minor: bool,
+    ) -> GcStats {
+        let mut empty = Vec[ScriptValue].new()
+        return self.collect_gc_internal(extra_roots, empty, false, jit_roots, reason, allow_minor, !allow_minor)
+    }
+
     pub fn collect_gc_via_x_gc(
         mut self,
         extra_roots: Vec[ScriptValue],
         reg_stack: Vec[ScriptValue],
         has_regs: bool,
         reason: GcReason,
+    ) -> GcStats {
+        let mut empty_jit = JitStackMapRoots.new()
+        let force_major = reason == GcReason.Explicit
+            || reason == GcReason.Emergency
+            || reason == GcReason.Pressure
+            || !self.gc_driver.is_minor_gc_enabled()
+        return self.collect_gc_internal(extra_roots, reg_stack, has_regs, empty_jit, reason, false, force_major)
+    }
+
+    fn collect_gc_internal(
+        mut self,
+        extra_roots: Vec[ScriptValue],
+        reg_stack: Vec[ScriptValue],
+        has_regs: bool,
+        jit_roots: JitStackMapRoots,
+        reason: GcReason,
+        prefer_minor: bool,
+        force_major: bool,
     ) -> GcStats {
         if self.gc_driver.phase() != GcPhase.Idle {
             return GcStats.empty()
@@ -1323,10 +1606,42 @@ impl Realm {
             self.gc_dead_buf.try_reserve_total(need_dead) catch {}
         }
 
-        if let Err(_) = self.gc_driver.begin_collection(reason) {
+        let effective_force_major = force_major
+            || !self.gc_driver.is_minor_gc_enabled()
+            || self.gc_driver.remembered_set_is_overflowed()
+        let started_ok = if effective_force_major {
+            match self.gc_driver.begin_collection(reason) {
+                Ok(_) => true,
+                Err(_) => false,
+            }
+        } else if prefer_minor {
+            match self.gc_driver.begin_minor_collection(reason) {
+                Ok(_) => true,
+                Err(_) => {
+                    // RememberedSet overflow or disabled-minor fallback -> escalate cleanly to Major GC!
+                    match self.gc_driver.begin_collection(reason) {
+                        Ok(_) => true,
+                        Err(_) => false,
+                    }
+                },
+            }
+        } else {
+            match self.gc_driver.begin_adaptive_collection(reason) {
+                Ok(_) => true,
+                Err(_) => false,
+            }
+        }
+        if !started_ok {
             return GcStats.empty()
         }
         self.gc_mark_all_roots(extra_roots, reg_stack, has_regs)
+        if jit_roots.root_count() > 0 {
+            let mut visitor = RootVisitor.new()
+            let _ = visitor.visit_jit_stackmap(mut self.gc_driver, jit_roots)
+        }
+        if self.gc_ephemeron_conservative {
+            self.gc_mark_all_weak_map_entries_conservative()
+        }
         let _ = self.gc_driver.finish_roots()
 
         let mut reclaimed_objs: i64 = 0

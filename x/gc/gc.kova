@@ -1,9 +1,15 @@
-//! Public surface of `x.gc` — pure-Kova, pull-driven, indexed mark-sweep GC.
+//! Public surface of `x.gc` — pure-Kova, pull-driven, non-moving generational
+//! nursery + mark-sweep GC with exact write barriers, bounded RememberedSet,
+//! Ephemeron fixpoint, and unified RootVisitor (P3b).
 
 package x.gc
 
 import identity
 import stats
+import nursery
+import remembered_set
+import barrier
+import root_visitor
 import controller
 import worklist
 import ephemeron

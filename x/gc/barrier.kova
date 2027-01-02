@@ -1,0 +1,115 @@
+//! Exact post-write barriers and JIT-callable nursery allocation fastpath hooks (P3b).
+//!
+//! All barrier and fast-alloc paths are strictly `@no_alloc` and `@no_suspend`
+//! so Tier-1/Tier-2 JIT code and interpreter mutators can invoke them inline
+//! or via packed C-ABI runtime helpers without allocation or suspension risk.
+
+package x.gc
+
+import identity
+import nursery
+import driver
+import slot_table
+
+pub const BARRIER_NOOP: i64 = 0
+pub const BARRIER_RECORDED: i64 = 1
+pub const BARRIER_OVERFLOWED: i64 = 2
+
+/// Packs a `GcRef` (`table_id`, `slot_id`) into a single 64-bit register word
+/// for compact JIT runtime ABI calls.
+@pure
+@no_alloc
+@no_suspend
+pub fn gc_pack_ref(reference: GcRef) -> u64 {
+    return ((reference.table_id.raw as u64) << 32) | (reference.slot_id.raw as u64)
+}
+
+/// Unpacks a 64-bit register word produced by `gc_pack_ref` back into a `GcRef`.
+@pure
+@no_alloc
+@no_suspend
+pub fn gc_unpack_ref(packed: u64) -> GcRef {
+    let tid = ((packed >> 32) & 0xffffffff) as u32
+    let sid = (packed & 0xffffffff) as u32
+    return GcRef.new(GcTableId.new(tid), GcSlotId.new(sid))
+}
+
+/// Slowpath write barrier invoked after the inline generation check detects an
+/// Old -> Young reference edge. Deduplicates in O(1) via `SLOT_REMEMBERED` and
+/// gracefully latches overflow for Major GC escalation if the `RememberedSet`
+/// reaches its byte cap.
+@no_alloc
+@no_suspend
+pub fn gc_write_barrier_slow(mut d: GcDriver, parent: GcRef, child: GcRef) -> i64 {
+    if !d.is_slot_old(parent) || !d.is_slot_young(child) {
+        return BARRIER_NOOP
+    }
+    return d.record_old_to_young_owner(parent)
+}
+
+/// Exact generational post-write barrier: records `parent` into the bounded
+/// deduplicated `RememberedSet` iff `parent` is Old and `child` is Young.
+/// Returns `true` if `parent` was newly recorded or triggered overflow.
+@no_alloc
+@no_suspend
+pub fn gc_write_barrier(mut d: GcDriver, parent: GcRef, child: GcRef) -> bool {
+    if !d.is_slot_old(parent) || !d.is_slot_young(child) {
+        return false
+    }
+    return gc_write_barrier_slow(mut d, parent, child) != BARRIER_NOOP
+}
+
+/// Packed-u64 JIT/C-ABI post-write barrier entrypoint.
+/// Returns `BARRIER_NOOP` (0), `BARRIER_RECORDED` (1), or `BARRIER_OVERFLOWED` (2).
+@no_alloc
+@no_suspend
+pub fn gc_write_barrier_packed(mut d: GcDriver, parent_packed: u64, child_packed: u64) -> i64 {
+    let parent = gc_unpack_ref(parent_packed)
+    let child = gc_unpack_ref(child_packed)
+    return gc_write_barrier_slow(mut d, parent, child)
+}
+
+/// WeakMap / Ephemeron post-write barrier: records an Old WeakMap/WeakSet owner
+/// whenever EITHER `key` OR `value` resides in the Young generation so Minor GC
+/// solves cross-generation ephemerons AND cleans dead Young keys before slot reuse.
+@no_alloc
+@no_suspend
+pub fn gc_weak_write_barrier(mut d: GcDriver, owner: GcRef, key: GcRef, value: GcRef) -> bool {
+    if !d.is_slot_old(owner) {
+        return false
+    }
+    if d.is_slot_young(key) || d.is_slot_young(value) {
+        return d.record_old_to_young_owner(owner) != BARRIER_NOOP
+    }
+    return false
+}
+
+/// JIT-callable zero-allocation nursery allocation fastpath (§2.16).
+/// Routes directly through `GcSlotTable[T].try_alloc_fast` so `GcDriver` metadata
+/// and `table.slots` remain in strict lockstep (zero `CorruptTable` desync).
+@no_alloc
+@no_suspend
+pub fn gc_nursery_try_alloc_fast[T](
+    mut d: GcDriver,
+    mut table: GcSlotTable[T],
+    move value: T,
+    approx_bytes: u64,
+) -> Result[GcSlotId, AllocError[T]] {
+    return table.try_alloc_fast(mut d, move value, approx_bytes)
+}
+
+/// Raw-integer JIT/C-ABI nursery allocation fastpath wrapper for handle tables
+/// (such as `Realm.gc_obj_slots: GcSlotTable[u8]`).
+/// Returns allocated `slot_id.raw as i64` (>= 0) on fastpath hit, or `-1` on slowpath fallback.
+@no_alloc
+@no_suspend
+pub fn gc_nursery_try_alloc_fast_raw(
+    mut d: GcDriver,
+    mut table: GcSlotTable[u8],
+    approx_bytes: u64,
+) -> i64 {
+    return match table.try_alloc_fast(mut d, 1, approx_bytes) {
+        Ok(sid) => sid.raw as i64,
+        Err(_) => -1,
+    }
+}

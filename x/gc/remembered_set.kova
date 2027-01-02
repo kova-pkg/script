@@ -1,0 +1,342 @@
+//! Bounded, deduplicated Old -> Young Remembered Set with card bitmap and
+//! overflow fallback to Major GC (P3b).
+//!
+//! Guarantees:
+//! - Zero heap allocations on write-barrier recording (`@no_alloc`, `@no_suspend`).
+//! - Bounded strictly by `max_entries` (never exceeds its byte cap!).
+//! - Overflow sets `overflowed = true` and forces escalation to Major GC so
+//!   zero cross-generation references are ever lost.
+
+package x.gc
+
+import identity
+import std.collections.{Vec}
+
+pub const DEFAULT_REMSET_MAX_ENTRIES: u32 = 4096
+pub const REMSET_CARD_SHIFT: u32 = 4              // 16 slots per card
+pub const REMSET_CARD_WORDS: u32 = 64             // 64 * 64 = 4096 card bits (512 bytes)
+
+pub struct RememberedSetConfigResult {
+    pub actual_bytes: u64,
+    pub err: Option[GcError],
+}
+
+pub struct RememberedSet {
+    entries: Vec[GcRef],
+    keep_flags: Vec[u8],
+    card_bitmap: Vec[u64],
+    max_entries: u32,
+    reserved_bytes: u64,
+    overflowed: bool,
+    overflow_count: u64,
+}
+
+impl RememberedSet {
+    pub fn new() -> RememberedSet {
+        return RememberedSet {
+            entries: Vec[GcRef].new(),
+            keep_flags: Vec[u8].new(),
+            card_bitmap: Vec[u64].new(),
+            max_entries: 0,
+            reserved_bytes: 0,
+            overflowed: false,
+            overflow_count: 0,
+        }
+    }
+
+    pub fn entry_bytes() -> u64 {
+        let ref_sz = builtin.size_of[GcRef]()
+        let r = if ref_sz > 0 { ref_sz as u64 } else { 8 }
+        return r + 1 // GcRef + u8 keep flag
+    }
+
+    pub fn card_bitmap_bytes() -> u64 {
+        let w = builtin.size_of[u64]()
+        let ws = if w > 0 { w as u64 } else { 8 }
+        return (REMSET_CARD_WORDS as u64) * ws
+    }
+
+    pub fn default_cap_for_limit(hard_limit_bytes: u64) -> u32 {
+        if hard_limit_bytes >= 1048576 {
+            return DEFAULT_REMSET_MAX_ENTRIES
+        }
+        if hard_limit_bytes >= 65536 {
+            return 512
+        }
+        return 16
+    }
+
+    pub fn planned_bytes_for(self, max_entries: u32) -> Result[u64, GcError] {
+        let e_cap = planned_vec_growth(self.entries.capacity(), max_entries as i64)?
+        let k_cap = planned_vec_growth(self.keep_flags.capacity(), max_entries as i64)?
+        let ref_sz = builtin.size_of[GcRef]()
+        let r = if ref_sz > 0 { ref_sz as u64 } else { 8 }
+        let eb = checked_mul_u64(e_cap, r)?
+        let kb = k_cap
+        let cb = if self.card_bitmap.capacity() >= (REMSET_CARD_WORDS as i64) {
+            checked_mul_u64(self.card_bitmap.capacity() as u64, 8)?
+        } else {
+            let c_cap = planned_vec_growth(self.card_bitmap.capacity(), REMSET_CARD_WORDS as i64)?
+            checked_mul_u64(c_cap, 8)?
+        }
+        let ab = checked_add_u64(eb, kb)?
+        return checked_add_u64(ab, cb)
+    }
+
+    pub fn actual_bytes(self) -> Result[u64, GcError] {
+        let ref_sz = builtin.size_of[GcRef]()
+        let r = if ref_sz > 0 { ref_sz as u64 } else { 8 }
+        let eb = checked_mul_u64(self.entries.capacity() as u64, r)?
+        let kb = self.keep_flags.capacity() as u64
+        let cb = checked_mul_u64(self.card_bitmap.capacity() as u64, 8)?
+        let ab = checked_add_u64(eb, kb)?
+        return checked_add_u64(ab, cb)
+    }
+
+    /// Pre-reserves bounded storage for up to `max_entries` deduplicated Old owners.
+    /// Always refreshes `self.reserved_bytes` to the authoritative physical backing
+    /// capacity even on partial allocation failure (R2 P0-4 / P1-2).
+    pub fn try_configure_cap_tracked(mut self, max_entries: u32) -> RememberedSetConfigResult {
+        let target = max_entries as i64
+        let mut failure: Option[GcError] = None
+        if target > self.entries.capacity() {
+            self.entries.try_reserve_total(target) catch {
+                failure = Some(GcError.AllocationFailed)
+            }
+        }
+        if failure.is_none() && target > self.keep_flags.capacity() {
+            self.keep_flags.try_reserve_total(target) catch {
+                failure = Some(GcError.AllocationFailed)
+            }
+        }
+        if failure.is_none() && (REMSET_CARD_WORDS as i64) > self.card_bitmap.capacity() {
+            self.card_bitmap.try_reserve_total(REMSET_CARD_WORDS as i64) catch {
+                failure = Some(GcError.AllocationFailed)
+            }
+        }
+        if failure.is_none() {
+            while self.card_bitmap.len() < (REMSET_CARD_WORDS as i64) {
+                self.card_bitmap.push_reserved(0) catch {
+                    failure = Some(GcError.CapacityExceeded)
+                    break
+                }
+            }
+        }
+        if failure.is_none() {
+            self.max_entries = max_entries
+            if (self.entries.len() as u32) > max_entries {
+                self.overflowed = true
+            }
+        }
+        match self.actual_bytes() {
+            Ok(bytes) => {
+                self.reserved_bytes = bytes
+                return RememberedSetConfigResult { actual_bytes: bytes, err: failure }
+            },
+            Err(e) => {
+                return RememberedSetConfigResult { actual_bytes: self.reserved_bytes, err: Some(e) }
+            },
+        }
+    }
+
+    pub fn try_configure_cap(mut self, max_entries: u32) -> Result[u64, GcError] {
+        let res = self.try_configure_cap_tracked(max_entries)
+        if let Some(e) = res.err {
+            return Err(e)
+        }
+        return Ok(res.actual_bytes)
+    }
+
+    /// Latches overflow so the next collection escalates to a clean Major baseline.
+    @no_alloc
+    @no_suspend
+    pub fn latch_overflow(mut self) -> void {
+        self.overflowed = true
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn len(self) -> u32 {
+        return self.entries.len() as u32
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn max_entries(self) -> u32 {
+        return self.max_entries
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn reserved_bytes(self) -> u64 {
+        return self.reserved_bytes
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_overflowed(self) -> bool {
+        return self.overflowed
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn overflow_count(self) -> u64 {
+        return self.overflow_count
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    fn card_bit_coords(owner: GcRef) -> (i64, u64) {
+        let mixed = (owner.table_id.raw * 257) ^ (owner.slot_id.raw >> REMSET_CARD_SHIFT)
+        let bit_idx = mixed & ((REMSET_CARD_WORDS * 64) - 1)
+        let word_idx = (bit_idx >> 6) as i64
+        let mask: u64 = 1 << ((bit_idx & 63) as u64)
+        return (word_idx, mask)
+    }
+
+    @no_alloc
+    @no_suspend
+    fn mark_card(mut self, owner: GcRef) -> void {
+        if self.card_bitmap.len() < (REMSET_CARD_WORDS as i64) {
+            return
+        }
+        let (word_idx, mask) = RememberedSet.card_bit_coords(owner)
+        let cur = self.card_bitmap.as_slice()[word_idx]
+        self.card_bitmap.as_mut_slice()[word_idx] = cur | mask
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_card_dirty(self, owner: GcRef) -> bool {
+        if self.card_bitmap.len() < (REMSET_CARD_WORDS as i64) {
+            return false
+        }
+        let (word_idx, mask) = RememberedSet.card_bit_coords(owner)
+        return (self.card_bitmap.as_slice()[word_idx] & mask) != 0
+    }
+
+    /// Zero-allocation bounded insertion of a deduplicated Old owner into the
+    /// Remembered Set. On capacity exhaustion, latches `overflowed = true` and
+    /// returns `Err(GcError.CapacityExceeded)` so the controller escalates to Major GC.
+    @no_alloc
+    @no_suspend
+    pub fn try_insert_reserved(mut self, owner: GcRef) -> Result[void, GcError] {
+        let cur = self.entries.len() as u32
+        if cur >= self.max_entries {
+            self.overflowed = true
+            self.overflow_count = saturating_add_u64(self.overflow_count, 1)
+            return Err(GcError.CapacityExceeded)
+        }
+        self.entries.push_reserved(owner) catch {
+            self.overflowed = true
+            self.overflow_count = saturating_add_u64(self.overflow_count, 1)
+            return Err(GcError.CapacityExceeded)
+        }
+        self.keep_flags.push_reserved(0) catch {
+            let _ = self.entries.pop()
+            self.overflowed = true
+            self.overflow_count = saturating_add_u64(self.overflow_count, 1)
+            return Err(GcError.CapacityExceeded)
+        }
+        self.mark_card(owner)
+        return Ok(void)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn get(self, index: u32) -> Option[GcRef] {
+        let idx = index as i64
+        if idx < 0 || idx >= self.entries.len() {
+            return None
+        }
+        return Some(self.entries.as_slice()[idx])
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn reset_keep_flags(mut self) -> void {
+        let len = self.keep_flags.len()
+        let mut i = 0
+        while i < len {
+            self.keep_flags.as_mut_slice()[i] = 0
+            i += 1
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn mark_keep(mut self, index: u32) -> void {
+        let idx = index as i64
+        if idx >= 0 && idx < self.keep_flags.len() {
+            self.keep_flags.as_mut_slice()[idx] = 1
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_kept(self, index: u32) -> bool {
+        let idx = index as i64
+        if idx < 0 || idx >= self.keep_flags.len() {
+            return false
+        }
+        return self.keep_flags.as_slice()[idx] != 0
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn set_entry_at(mut self, index: u32, owner: GcRef) -> void {
+        let idx = index as i64
+        if idx >= 0 && idx < self.entries.len() {
+            let _ = self.entries.set(idx, owner)
+            self.keep_flags.as_mut_slice()[idx] = 0
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn truncate(mut self, new_len: u32) -> void {
+        self.entries.truncate(new_len as i64)
+        self.keep_flags.truncate(new_len as i64)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn rebuild_card_bitmap(mut self) -> void {
+        let clen = self.card_bitmap.len()
+        let mut ci = 0
+        while ci < clen {
+            self.card_bitmap.as_mut_slice()[ci] = 0
+            ci += 1
+        }
+        let elen = self.entries.len()
+        let mut i = 0
+        while i < elen {
+            let owner = self.entries.as_slice()[i]
+            self.mark_card(owner)
+            i += 1
+        }
+    }
+
+    /// Clears all entries, card bits, and overflow latch (called after Major GC).
+    @no_alloc
+    @no_suspend
+    pub fn clear(mut self) -> void {
+        self.entries.clear()
+        self.keep_flags.clear()
+        let clen = self.card_bitmap.len()
+        let mut i = 0
+        while i < clen {
+            self.card_bitmap.as_mut_slice()[i] = 0
+            i += 1
+        }
+        self.overflowed = false
+    }
+}

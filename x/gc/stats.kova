@@ -2,6 +2,20 @@
 
 package x.gc
 
+import identity
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum CollectionKind {
+    Minor,
+    Major,
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct CollectionTrigger {
+    pub kind: CollectionKind,
+    pub reason: GcReason,
+}
+
 @derive(BitwiseCopy)
 pub struct GcConfig {
     pub hard_limit_bytes: u64,
@@ -68,6 +82,9 @@ pub struct CycleStats {
     pub ephemeron_rounds: u32,
     pub weak_entries_cleared: u32,
     pub emergency: bool,
+    pub is_minor: bool,
+    pub promoted_objects: u32,
+    pub remembered_set_entries: u32,
 }
 
 impl CycleStats {
@@ -81,6 +98,9 @@ impl CycleStats {
             ephemeron_rounds: 0,
             weak_entries_cleared: 0,
             emergency: false,
+            is_minor: false,
+            promoted_objects: 0,
+            remembered_set_entries: 0,
         }
     }
 }
@@ -98,11 +118,20 @@ pub struct GcStats {
     pub worklist_bytes: u64,
     pub ephemeron_bytes: u64,
     pub root_stack_bytes: u64,
+    pub remembered_set_bytes: u64,
     pub aux_bytes: u64,
     pub allocation_count: u64,
     pub collections: u64,
+    pub minor_runs: u64,
+    pub major_runs: u64,
     pub emergency_collections: u64,
     pub out_of_budget_count: u64,
+    pub promoted_objects: u64,
+    pub minor_reclaimed: u64,
+    pub remembered_set_entries: u32,
+    pub remembered_set_overflows: u64,
+    pub nursery_young_slots: u32,
+    pub nursery_young_bytes: u64,
     pub last_marked_slots: u32,
     pub last_reclaimed_slots: u32,
     pub last_reclaimed_payload_bytes: u64,
