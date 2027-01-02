@@ -202,12 +202,20 @@ fn emit_mop(
     return cur_off + mop_encoded_size(arch, op)
 }
 
-fn scratch_gpr_loc(arch: u8) -> ValLoc {
+fn scratch_stage_gpr_loc(arch: u8) -> ValLoc {
     return if arch == ARCH_ARM64 { ValLoc.gpr(ARM64_SCRATCH_GPR) } else { ValLoc.gpr(X86_64_SCRATCH_GPR) }
 }
 
-fn scratch_fpr_loc(arch: u8) -> ValLoc {
+fn scratch_stage_fpr_loc(arch: u8) -> ValLoc {
     return if arch == ARCH_ARM64 { ValLoc.fpr(ARM64_SCRATCH_FPR) } else { ValLoc.fpr(X86_64_SCRATCH_FPR) }
+}
+
+fn scratch_cycle_gpr_loc(arch: u8) -> ValLoc {
+    return if arch == ARCH_ARM64 { ValLoc.gpr(ARM64_SCRATCH_CYCLE_GPR) } else { ValLoc.gpr(X86_64_SCRATCH_CYCLE_GPR) }
+}
+
+fn scratch_cycle_fpr_loc(arch: u8) -> ValLoc {
+    return if arch == ARCH_ARM64 { ValLoc.fpr(ARM64_SCRATCH_CYCLE_FPR) } else { ValLoc.fpr(X86_64_SCRATCH_CYCLE_FPR) }
 }
 
 fn is_imm_loc(loc: ValLoc) -> bool {
@@ -216,7 +224,8 @@ fn is_imm_loc(loc: ValLoc) -> bool {
 }
 
 /// Emit a single legal move `dst <- src`, automatically staging spill-to-spill or
-/// immediate-to-spill transfers through the architecture's reserved scratch register (P0-11).
+/// immediate-to-spill transfers through `SCRATCH_STAGE` (strictly disjoint from
+/// `SCRATCH_CYCLE`, R2-P0-6).
 fn emit_staged_move(
     arch: u8,
     dst: ValLoc,
@@ -230,8 +239,8 @@ fn emit_staged_move(
     if dst.same_storage(src) {
         return cur_off
     }
-    let sgpr = scratch_gpr_loc(arch)
-    let sfpr = scratch_fpr_loc(arch)
+    let sgpr = scratch_stage_gpr_loc(arch)
+    let sfpr = scratch_stage_fpr_loc(arch)
 
     if is_imm_loc(src) {
         let imm_op = if src.kind == LOC_CONST_F64 { MOP_FMOV_IMM } else { MOP_MOV_IMM }
@@ -340,7 +349,10 @@ pub fn schedule_parallel_copies(
             }
             if cyc_idx < 0 { break }
             let saved_src = pairs.as_slice()[cyc_idx].src
-            let scratch = if saved_src.kind == LOC_FPR { scratch_fpr_loc(arch) } else { scratch_gpr_loc(arch) }
+            // Use disjoint SCRATCH_CYCLE register (`x17`/`d30` on ARM64, `r11`/`xmm14` on x86_64)
+            // so subsequent `emit_staged_move` spill-to-spill staging (`x16`/`d31`, `r15`/`xmm15`)
+            // NEVER clobbers the live cycle-breaker register (R2-P0-6)!
+            let scratch = if saved_src.kind == LOC_FPR { scratch_cycle_fpr_loc(arch) } else { scratch_cycle_gpr_loc(arch) }
             cur_off = emit_staged_move(arch, scratch, saved_src, mut ops, mut pc_map, cur_off, pc)
             i = 0
             while i < n {
@@ -662,7 +674,7 @@ pub fn compile_kbc_t2(
     }
 
     let mut spec_stats = if opts.enable_specialize {
-        run_specialize(mut g, feedback)
+        run_specialize_ex(mut g, feedback, true)
     } else {
         SpecializeStats.zero()
     }
@@ -674,7 +686,8 @@ pub fn compile_kbc_t2(
     }
 
     if opts.enable_pea && opts.enable_specialize && pea_stats.allocs_analyzed > 0 {
-        let post_stats = run_specialize(mut g, feedback)
+        // Final post-PEA pass drops block exit_fs_id liveness preservation (R2-P0-5).
+        let post_stats = run_specialize_ex(mut g, feedback, false)
         spec_stats.ops_specialized_i32 += post_stats.ops_specialized_i32
         spec_stats.ops_specialized_f64 += post_stats.ops_specialized_f64
         spec_stats.phis_unboxed += post_stats.phis_unboxed

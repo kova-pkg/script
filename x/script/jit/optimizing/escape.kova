@@ -337,15 +337,15 @@ fn attach_virtual_objects_to_framestate(
     }
 }
 
-/// Two-phase cycle-safe materialization (P0-8, P1-1):
-/// 1. Clones a dedicated pre-materialization `FrameState` with `VirtualObjDesc`s attached
-///    WHILE `vobj_id` is STILL `is_virtual = true` (so `SSA_MATERIALIZE_OBJ` NEVER references
-///    its own uninitialized output `mat_id`!).
-/// 2. Allocates the `SSA_MATERIALIZE_OBJ` shell and IMMEDIATELY marks `is_virtual = false`,
-///    `materialized_node = mat_id` BEFORE recursing on child fields (breaks cycles like
-///    `a.self = a` or `a.b = b; b.a = a`!).
-/// 3. Recursively materializes child virtual objects and emits explicit `SSA_STORE_FIELD`
-///    instructions after `mat_id` for every field/back-edge!
+/// Iterative 2-phase cycle-safe materialization over the entire transitively
+/// reachable still-virtual subgraph of `vobj_id` (P0-8, R2-P0-3, P1-1):
+/// - Phase 1a: Collect ALL still-virtual reachable `vobj`s via BFS.
+/// - Phase 1b: Clone ONE pre-materialization `FrameState` with `VirtualObjDesc`s attached
+///   WHILE every subgraph object is STILL `is_virtual = true` (zero self-ref!).
+/// - Phase 1c: Emit ALL `SSA_MATERIALIZE_OBJ` shells before `anchor_node` (or terminator),
+///   marking every shell `!is_virtual` + `materialized_node` BEFORE emitting ANY field store!
+/// - Phase 2: Emit ALL `SSA_STORE_FIELD(mat_k, resolved_fv)` writes before `anchor_node`
+///   strictly AFTER all shells exist (zero use-before-def even for mutual cycles `a.b=b; b.a=a`!).
 fn ensure_materialized(
     mut g: SsaGraph,
     mut state: BlockEscapeState,
@@ -356,20 +356,39 @@ fn ensure_materialized(
     pc: i32,
     mut stats: PeaStats,
     mut materialized_vobjs: HashMap[i64, i64],
-    depth: i32,
+    _depth: i32,
 ) -> i32 {
     if g.bailed_out { return vobj_id }
-    let idx = state.find_obj_idx(vobj_id)
-    if idx < 0 { return vobj_id }
-    if !state.objs.as_slice()[idx].is_virtual {
-        return state.objs.as_slice()[idx].materialized_node
-    }
-    if depth > 32 {
-        return vobj_id
+    let root_idx = state.find_obj_idx(vobj_id)
+    if root_idx < 0 { return vobj_id }
+    if !state.objs.as_slice()[root_idx].is_virtual {
+        return state.objs.as_slice()[root_idx].materialized_node
     }
 
-    let shape_id = state.objs.as_slice()[idx].shape_id
-    let alloc_kind = state.objs.as_slice()[idx].alloc_kind
+    // Phase 1a: BFS collect ALL transitively reachable still-virtual objects.
+    let mut sub_vids = Vec[i32].new()
+    let mut in_sub = HashMap[i64, i64].new()
+    sub_vids.push(vobj_id)
+    let _ = in_sub.insert(vobj_id as i64, 1)
+
+    let mut head: i64 = 0
+    while head < sub_vids.len() {
+        let cur_vid = sub_vids.as_slice()[head]
+        head += 1
+        let cidx = state.find_obj_idx(cur_vid)
+        if cidx < 0 { continue }
+        let fvals = state.objs.as_slice()[cidx].field_vals.as_slice()
+        let mut fi = 0
+        while fi < fvals.len() {
+            let child_vid = state.resolve_vobj(fvals[fi])
+            if child_vid >= 0 && state.is_virtual_node(child_vid) && in_sub.get_copy(child_vid as i64) == None {
+                let _ = in_sub.insert(child_vid as i64, 1)
+                sub_vids.push(child_vid)
+            }
+            fi += 1
+        }
+    }
+
     let base_fs = if fs_id >= 0 {
         fs_id
     } else if g.blocks.as_slice()[block_id as i64].exit_fs_id >= 0 {
@@ -378,91 +397,177 @@ fn ensure_materialized(
         g.nodes.as_slice()[vobj_id as i64].fs_id
     }
 
-    // Clone a pre-materialization FrameState while `vobj_id` is STILL virtual (P0-8)!
-    let pre_mat_fs = if base_fs >= 0 { g.framestates.clone_state(base_fs) } else { base_fs }
+    // Phase 1b: Deep-clone ONE pre-materialization FrameState chain while ALL subgraph vobjs
+    // are still virtual so neither this frame nor any inlined caller frame self-references `mat_id`!
+    let pre_mat_fs = if base_fs >= 0 { g.framestates.clone_chain(base_fs) } else { base_fs }
     if pre_mat_fs >= 0 {
         attach_virtual_objects_to_framestate(mut g, state, pre_mat_fs, mut stats)
     }
 
-    // Phase 1: Allocate shell FIRST and flip state to `!is_virtual` BEFORE recursing (breaks cycles!).
-    let mat_id = if anchor_node >= 0 {
-        g.insert_before_node(anchor_node, SSA_MATERIALIZE_OBJ, TY_OBJ, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, shape_id, vobj_id as u32, alloc_kind as i64, pre_mat_fs, pc)
-    } else {
-        g.insert_before_terminator(block_id, SSA_MATERIALIZE_OBJ, TY_OBJ, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, shape_id, vobj_id as u32, alloc_kind as i64, pre_mat_fs, pc)
-    }
-    if mat_id < 0 || g.bailed_out {
-        return vobj_id
-    }
-
-    state.objs.as_mut_slice()[idx].is_virtual = false
-    state.objs.as_mut_slice()[idx].materialized_node = mat_id
-    let _ = materialized_vobjs.insert(vobj_id as i64, 1)
-    stats.materializations_inserted += 1
-
-    // Phase 2: Resolve all field values (recursing on child vobjs; self-cycles resolve to `mat_id`!)
-    // and emit explicit `SSA_STORE_FIELD` writes right after `mat_id` (P0-8)!
-    let fvals_copy = state.objs.as_slice()[idx].field_vals.clone()
-    let fslots_copy = state.objs.as_slice()[idx].field_slots.clone()
-    let fkeys_copy = state.objs.as_slice()[idx].field_keys.clone()
-
-    let mut store_anchor = mat_id
-    let mut fi = 0
-    while fi < fvals_copy.len() {
-        let fv = fvals_copy.as_slice()[fi]
-        let fslot = fslots_copy.as_slice()[fi]
-        let fkey = fkeys_copy.as_slice()[fi]
-        let child_vid = state.resolve_vobj(fv)
-        let resolved_fv = if child_vid >= 0 {
-            if child_vid == vobj_id {
-                mat_id
-            } else {
-                ensure_materialized(mut g, mut state, child_vid, block_id, mat_id, base_fs, pc, mut stats, mut materialized_vobjs, depth + 1)
-            }
+    // Phase 1c: Allocate ALL `SSA_MATERIALIZE_OBJ` shells BEFORE any field store!
+    let mut sub_mats = Vec[i32].with_capacity(sub_vids.len())
+    let mut si: i64 = 0
+    while si < sub_vids.len() {
+        let svid = sub_vids.as_slice()[si]
+        let sidx = state.find_obj_idx(svid)
+        let shape_id = state.objs.as_slice()[sidx].shape_id
+        let alloc_kind = state.objs.as_slice()[sidx].alloc_kind
+        let mat_id = if anchor_node >= 0 {
+            g.insert_before_node(anchor_node, SSA_MATERIALIZE_OBJ, TY_OBJ, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, shape_id, svid as u32, alloc_kind as i64, pre_mat_fs, pc)
         } else {
-            fv
+            g.insert_before_terminator(block_id, SSA_MATERIALIZE_OBJ, TY_OBJ, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, shape_id, svid as u32, alloc_kind as i64, pre_mat_fs, pc)
         }
-        // Attach non-cyclic fields as extra_inputs; emit explicit StoreField for every field (including cycles!).
-        if resolved_fv != mat_id {
-            g.add_extra_input(mat_id, resolved_fv)
+        if mat_id < 0 || g.bailed_out {
+            return vobj_id
         }
-        let st_id = g.insert_after_node(store_anchor, SSA_STORE_FIELD, TY_VOID, mat_id, resolved_fv, SSA_INVALID_NODE, fslot, fkey, shape_id as i64, pre_mat_fs, pc)
-        if st_id >= 0 {
-            store_anchor = st_id
-        }
-        fi += 1
+        state.objs.as_mut_slice()[sidx].is_virtual = false
+        state.objs.as_mut_slice()[sidx].materialized_node = mat_id
+        let _ = materialized_vobjs.insert(svid as i64, 1)
+        stats.materializations_inserted += 1
+        sub_mats.push(mat_id)
+        si += 1
     }
 
-    return mat_id
+    // Phase 2: Now that EVERY shell in `sub_vids` is allocated before `anchor_node`,
+    // emit ALL `SSA_STORE_FIELD` writes in sequence strictly AFTER all shells (R2-P0-3)!
+    si = 0
+    while si < sub_vids.len() {
+        let svid = sub_vids.as_slice()[si]
+        let mat_id = sub_mats.as_slice()[si]
+        let sidx = state.find_obj_idx(svid)
+        let shape_id = state.objs.as_slice()[sidx].shape_id
+        let fvals_copy = state.objs.as_slice()[sidx].field_vals.clone()
+        let fslots_copy = state.objs.as_slice()[sidx].field_slots.clone()
+        let fkeys_copy = state.objs.as_slice()[sidx].field_keys.clone()
+
+        let mut fi = 0
+        while fi < fvals_copy.len() {
+            let fv = fvals_copy.as_slice()[fi]
+            let fslot = fslots_copy.as_slice()[fi]
+            let fkey = fkeys_copy.as_slice()[fi]
+            let child_vid = state.resolve_vobj(fv)
+            let resolved_fv = if child_vid >= 0 {
+                let cm = state.materialized_for(child_vid)
+                if cm >= 0 { cm } else { fv }
+            } else {
+                fv
+            }
+            // Emit explicit StoreField strictly AFTER all shells and strictly BEFORE anchor_node!
+            let _ = if anchor_node >= 0 {
+                g.insert_before_node(anchor_node, SSA_STORE_FIELD, TY_VOID, mat_id, resolved_fv, SSA_INVALID_NODE, fslot, fkey, shape_id as i64, pre_mat_fs, pc)
+            } else {
+                g.insert_before_terminator(block_id, SSA_STORE_FIELD, TY_VOID, mat_id, resolved_fv, SSA_INVALID_NODE, fslot, fkey, shape_id as i64, pre_mat_fs, pc)
+            }
+            fi += 1
+        }
+        si += 1
+    }
+
+    return sub_mats.as_slice()[0]
 }
 
-/// Pre-scan: identify virtual allocations defined OUTSIDE a loop that are mutated
-/// (or escape) INSIDE a deeper loop, so we conservatively materialize them at loop
-/// entry instead of leaving stale pre-loop scalar field states (P0-7).
+fn trace_to_alloc_root(g: SsaGraph, start_nid: i32) -> i32 {
+    let mut cur = start_nid
+    let mut steps = 0
+    while cur >= 0 && steps < 16 {
+        steps += 1
+        let nv = g.node_view(cur)
+        if nv.dead { return SSA_INVALID_NODE }
+        if nv.op == SSA_ALLOC_VIRTUAL_OBJ || nv.op == SSA_ALLOC_CLOSURE {
+            return cur
+        }
+        if nv.op == SSA_GUARD_SHAPE || nv.op == SSA_LOAD_FIELD || nv.op == SSA_LOAD_SLOT {
+            cur = nv.in0
+            continue
+        }
+        break
+    }
+    return SSA_INVALID_NODE
+}
+
+fn mark_outer_if_deeper(g: SsaGraph, operand_nid: i32, use_blk: i32, mut marked: HashMap[i64, i64], mut work: Vec[i32]) -> void {
+    let root = trace_to_alloc_root(g, operand_nid)
+    if root < 0 { return }
+    let alloc_blk = g.nodes.as_slice()[root as i64].block_id
+    let alloc_depth = g.blocks.as_slice()[alloc_blk as i64].loop_depth
+    let use_depth = g.blocks.as_slice()[use_blk as i64].loop_depth
+    let alloc_hdr = g.blocks.as_slice()[alloc_blk as i64].loop_header_id
+    let use_hdr = g.blocks.as_slice()[use_blk as i64].loop_header_id
+    if use_depth > alloc_depth || (use_depth > 0 && alloc_hdr != use_hdr) {
+        if marked.get_copy(root as i64) == None {
+            let _ = marked.insert(root as i64, 1)
+            work.push(root)
+        }
+    }
+}
+
+/// Pre-scan (P0-7, R2-P0-4): identify ALL outer virtual allocations that are either
+/// mutated OR escaped (e.g. passed to a `Call`, stored into another object, returned,
+/// or flowing into a Phi) inside a deeper/different loop, plus transitively any virtual
+/// object stored into their fields!
 fn find_loop_mutated_outer_vobjs(g: SsaGraph) -> HashMap[i64, i64] {
-    let mut must_mat_in_loop = HashMap[i64, i64].new()
+    let mut marked = HashMap[i64, i64].new()
+    let mut work = Vec[i32].new()
     let nn = g.nodes.len()
     let mut i: i64 = 0
     while i < nn {
         let nv = g.node_view(i as i32)
-        if !nv.dead && (nv.op == SSA_STORE_FIELD || nv.op == SSA_STORE_SLOT) && nv.in0 >= 0 {
-            let mut root = nv.in0
-            if g.node_view(root).op == SSA_GUARD_SHAPE && g.node_view(root).in0 >= 0 {
-                root = g.node_view(root).in0
-            }
-            let rv = g.node_view(root)
-            if !rv.dead && (rv.op == SSA_ALLOC_VIRTUAL_OBJ || rv.op == SSA_ALLOC_CLOSURE) {
-                let alloc_depth = g.blocks.as_slice()[rv.block_id as i64].loop_depth
-                let store_depth = g.blocks.as_slice()[nv.block_id as i64].loop_depth
-                let alloc_hdr = g.blocks.as_slice()[rv.block_id as i64].loop_header_id
-                let store_hdr = g.blocks.as_slice()[nv.block_id as i64].loop_header_id
-                if store_depth > alloc_depth || (store_depth > 0 && alloc_hdr != store_hdr) {
-                    let _ = must_mat_in_loop.insert(root as i64, 1)
+        if !nv.dead && nv.block_id >= 0 && g.blocks.as_slice()[nv.block_id as i64].loop_depth > 0 {
+            let op = nv.op
+            // Pure non-mutating, non-escaping reads on `in0` do NOT force pre-loop materialization.
+            let is_pure_read = op == SSA_LOAD_FIELD || op == SSA_LOAD_SLOT || op == SSA_GUARD_SHAPE ||
+                op == SSA_NOP || op == SSA_CONST_I32 || op == SSA_CONST_F64 || op == SSA_CONST_BOOL ||
+                op == SSA_CONST_TAGGED || op == SSA_JUMP || op == SSA_SAFEPOINT_POLL
+            if !is_pure_read {
+                if nv.in0 >= 0 { mark_outer_if_deeper(g, nv.in0, nv.block_id, mut marked, mut work) }
+                if nv.in1 >= 0 { mark_outer_if_deeper(g, nv.in1, nv.block_id, mut marked, mut work) }
+                if nv.in2 >= 0 { mark_outer_if_deeper(g, nv.in2, nv.block_id, mut marked, mut work) }
+                let ex = g.nodes.as_slice()[i].extra_inputs.as_slice()
+                let mut ei = 0
+                while ei < ex.len() {
+                    if ex[ei] >= 0 { mark_outer_if_deeper(g, ex[ei], nv.block_id, mut marked, mut work) }
+                    ei += 1
                 }
             }
         }
         i += 1
     }
-    return must_mat_in_loop
+
+    // Transitively mark any virtual object stored into a marked outer object's fields
+    // or captured as an upvalue in a marked outer closure!
+    while work.len() > 0 {
+        let parent_root = work.pop() ?? SSA_INVALID_NODE
+        if parent_root < 0 { break }
+        let pnv = g.node_view(parent_root)
+        if !pnv.dead && pnv.op == SSA_ALLOC_CLOSURE {
+            let pex = g.nodes.as_slice()[parent_root as i64].extra_inputs.as_slice()
+            let mut pei = 0
+            while pei < pex.len() {
+                let cap_root = trace_to_alloc_root(g, pex[pei])
+                if cap_root >= 0 && marked.get_copy(cap_root as i64) == None {
+                    let _ = marked.insert(cap_root as i64, 1)
+                    work.push(cap_root)
+                }
+                pei += 1
+            }
+        }
+        i = 0
+        while i < nn {
+            let nv = g.node_view(i as i32)
+            if !nv.dead && (nv.op == SSA_STORE_FIELD || nv.op == SSA_STORE_SLOT) && nv.in0 >= 0 && nv.in1 >= 0 {
+                if trace_to_alloc_root(g, nv.in0) == parent_root {
+                    let child_root = trace_to_alloc_root(g, nv.in1)
+                    if child_root >= 0 && marked.get_copy(child_root as i64) == None {
+                        let _ = marked.insert(child_root as i64, 1)
+                        work.push(child_root)
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+
+    return marked
 }
 
 /// Merge predecessor `BlockEscapeState`s at CFG join `bid` (P0-7):
@@ -917,6 +1022,13 @@ pub fn run_partial_escape_analysis(mut g: SsaGraph) -> PeaStats {
             }
 
             ni += 1
+        }
+
+        // Update block's `exit_fs_id` before saving exit state so post-PEA hoisting/deopt
+        // NEVER sees a killed `AllocVirtualObj` inside `exit_fs_id` (R2-P0-5)!
+        let blk_exit_fs = g.blocks.as_slice()[bid as i64].exit_fs_id
+        if blk_exit_fs >= 0 {
+            attach_virtual_objects_to_framestate(mut g, st, blk_exit_fs, mut stats)
         }
 
         let _ = exit_states.set(bid as i64, move st)

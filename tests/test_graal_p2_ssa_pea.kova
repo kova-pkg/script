@@ -20,7 +20,7 @@ import x.script.{
     f64_to_bits,
 }
 import x.script.jit.optimizing.{
-    ARCH_ARM64, ARCH_X86_64, ARM64_SCRATCH_GPR,
+    ARCH_ARM64, ARCH_X86_64, ARM64_SCRATCH_CYCLE_GPR, ARM64_SCRATCH_GPR,
     ASSUMP_BUILTIN_IDENTITY_STABLE, ASSUMP_SHAPE_LAYOUT_STABLE,
     CALL_KIND_BUILTIN, CALL_KIND_CLOSURE, CALL_KIND_GENERIC, CALL_KIND_MONO_FUNC, CALL_KIND_POLY_FUNC,
     CalleeRegistry, DeoptMachineState, FB_F64, FB_I32, FeedbackProfile,
@@ -32,16 +32,19 @@ import x.script.jit.optimizing.{
     PE_BI_MATH_ABS, PE_BI_MATH_IMUL, PE_BI_MATH_MIN,
     PropFeedback, CallFeedback, RegAllocConfig,
     SSA_ADD_I32_OVF, SSA_ALLOC_CLOSURE, SSA_ALLOC_VIRTUAL_OBJ, SSA_ARRAY_LEN,
-    SSA_BOX_I32, SSA_CMP_CALLEE, SSA_GENERIC_BINARY, SSA_GET_GLOBAL, SSA_GET_THIS,
-    SSA_GET_UPVAL, SSA_GUARD_ASSUMPTION, SSA_GUARD_CALLEE, SSA_GUARD_RANGE,
-    SSA_GUARD_SHAPE, SSA_GUARD_TAG, SSA_IS_NOT_UNDEF, SSA_IS_NULLISH,
-    SSA_LOAD_FIELD, SSA_MATERIALIZE_OBJ, SSA_MATH_ABS_F64, SSA_MATH_IMUL_I32,
-    SSA_MATH_MIN_F64, SSA_MAX_NODES, SSA_PHI, SSA_STORE_FIELD, SSA_UNBOX_I32,
-    SsaGraph, T2CompileOptions, TY_ANY, TY_I32, TY_OBJ, TY_VOBJ,
+    SSA_BOX_I32, SSA_BRANCH, SSA_CALL, SSA_CMP_CALLEE, SSA_CONST_I32,
+    SSA_GENERIC_BINARY, SSA_GET_GLOBAL, SSA_GET_THIS, SSA_GET_UPVAL,
+    SSA_GUARD_ASSUMPTION, SSA_GUARD_CALLEE, SSA_GUARD_RANGE, SSA_GUARD_SHAPE,
+    SSA_GUARD_TAG, SSA_INVALID_FS, SSA_INVALID_NODE, SSA_IS_NOT_UNDEF, SSA_IS_NULLISH,
+    SSA_JUMP, SSA_LOAD_ELEM, SSA_LOAD_FIELD, SSA_MATERIALIZE_OBJ,
+    SSA_MATH_ABS_F64, SSA_MATH_IMUL_I32, SSA_MATH_MIN_F64, SSA_MAX_NODES,
+    SSA_PARAM, SSA_PHI, SSA_RETURN, SSA_STORE_ELEM, SSA_STORE_FIELD, SSA_UNBOX_I32,
+    SsaGraph, T2CompileOptions, TY_ANY, TY_BOOL, TY_I32, TY_OBJ, TY_VOBJ, TY_VOID,
     VOBJ_ARRAY, VOBJ_ITER_RESULT, VOBJ_ORDINARY, ValLoc, VirtualFieldRecipe, VirtualObjDesc,
+    X86_64_SCRATCH_CYCLE_GPR, X86_64_SCRATCH_GPR,
     build_ssa_from_kbc, compile_kbc_t2, is_callee_saved_gpr, lower_to_machine_ops,
-    recover_from_deopt, run_linear_scan_regalloc, run_partial_escape_analysis,
-    run_specialize, schedule_parallel_copies,
+    recover_from_deopt, run_inlining, run_linear_scan_regalloc, run_partial_escape_analysis,
+    run_specialize, run_specialize_ex, schedule_parallel_copies,
 }
 
 extern "C" fn keel_rt_audit_live_bytes() -> i64
@@ -1198,17 +1201,22 @@ fn test_r1_p0_11_parallel_phi_swap_and_critical_edges() -> void {
     assert_eq(regs.as_slice()[0], 20)
     assert_eq(regs.as_slice()[1], 10)
     assert_eq(spills.as_slice()[0], 99)
-    // Verify swap cycle actually used scratch register ARM64_SCRATCH_GPR (x16)!
-    let mut used_scratch = false
+    // Verify swap cycle used disjoint SCRATCH_CYCLE (x17) AND spill copy used SCRATCH_STAGE (x16)!
+    let mut used_cycle_scratch = false
+    let mut used_stage_scratch = false
     oi = 0
     while oi < ops.len() {
         let m = ops.as_slice()[oi]
+        if m.dst.kind == LOC_GPR && m.dst.reg_or_slot == ARM64_SCRATCH_CYCLE_GPR {
+            used_cycle_scratch = true
+        }
         if m.dst.kind == LOC_GPR && m.dst.reg_or_slot == ARM64_SCRATCH_GPR {
-            used_scratch = true
+            used_stage_scratch = true
         }
         oi += 1
     }
-    assert_msg(used_scratch, "parallel swap cycle must break via reserved scratch register x16")
+    assert_msg(used_cycle_scratch, "parallel swap cycle must break via reserved cycle scratch register x17")
+    assert_msg(used_stage_scratch, "spill-to-spill copy must stage via reserved stage scratch register x16")
     println("PASS test_r1_p0_11_parallel_phi_swap_and_critical_edges")
 }
 
@@ -1301,6 +1309,500 @@ fn test_r1_p1_1_bailout_no_panic() -> void {
     println("PASS test_r1_p1_1_bailout_no_panic")
 }
 
+/// Regression R2-P0-1: Diamond Shape-Guard merge MUST NOT replace post-merge
+/// `GuardShape` with non-dominating branch guard `g1`, AND `GuardShape` after
+/// `SSA_CALL(vobj)` MUST NOT bypass `cur_facts` via `SSA_ALLOC_VIRTUAL_OBJ`!
+fn test_r2_p0_1_diamond_shape_merge_and_post_call_alloc() -> void {
+    // 1a. Diamond CFG: B0 -> B1 (g1) / B2 (g2) -> B3 (g3)
+    let mut g = SsaGraph.new(201, 2, 2, Vec[ScriptValue].new())
+    let b0 = g.new_block(0)
+    let b1 = g.new_block(1)
+    let b2 = g.new_block(2)
+    let b3 = g.new_block(3)
+    let fs0 = g.framestates.add(FrameState.new(-1, 201, 0, false, 0))
+    let p0 = g.append_node(b0, SSA_PARAM, TY_OBJ, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, 0)
+    let c = g.append_node(b0, SSA_PARAM, TY_BOOL, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 1, 0, 0, SSA_INVALID_FS, 0)
+    let _ = g.append_node(b0, SSA_BRANCH, TY_VOID, c, SSA_INVALID_NODE, SSA_INVALID_NODE, b1 as u32, b2 as u32, 0, SSA_INVALID_FS, 0)
+    g.add_edge(b0, b1)
+    g.add_edge(b0, b2)
+
+    let _g1 = g.append_node(b1, SSA_GUARD_SHAPE, TY_OBJ, p0, SSA_INVALID_NODE, SSA_INVALID_NODE, 7, 0, 0, fs0, 1)
+    let _ = g.append_node(b1, SSA_JUMP, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, b3 as u32, 0, 0, SSA_INVALID_FS, 1)
+    g.add_edge(b1, b3)
+
+    let _g2 = g.append_node(b2, SSA_GUARD_SHAPE, TY_OBJ, p0, SSA_INVALID_NODE, SSA_INVALID_NODE, 7, 0, 0, fs0, 2)
+    let _ = g.append_node(b2, SSA_JUMP, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, b3 as u32, 0, 0, SSA_INVALID_FS, 2)
+    g.add_edge(b2, b3)
+
+    let g3 = g.append_node(b3, SSA_GUARD_SHAPE, TY_OBJ, p0, SSA_INVALID_NODE, SSA_INVALID_NODE, 7, 0, 0, fs0, 3)
+    let ld = g.append_node(b3, SSA_LOAD_FIELD, TY_ANY, g3, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 10, 7, fs0, 3)
+    let _ = g.append_node(b3, SSA_RETURN, TY_VOID, ld, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, 3)
+
+    let st = run_specialize(mut g, FeedbackProfile.new())
+    match g.verify() {
+        Ok(_) => {},
+        Err(e) => assert_msg(false, "diamond shape graph must verify cleanly: " + e),
+    }
+    assert_eq(st.shape_guards_eliminated, 0)
+    assert_msg(!g.nodes.as_slice()[g3 as i64].dead, "post-diamond GuardShape MUST NOT be eliminated by non-dominating g1")
+
+    // 1b. Post-call AllocVirtualObj bypass: alloc(shape=7) -> call(o) -> GuardShape(o, 7)
+    let mut g2 = SsaGraph.new(202, 1, 2, Vec[ScriptValue].new())
+    let bb0 = g2.new_block(0)
+    let fs2 = g2.framestates.add(FrameState.new(-1, 202, 0, false, 0))
+    let fn_p = g2.append_node(bb0, SSA_PARAM, TY_ANY, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, 0)
+    let vobj = g2.append_node(bb0, SSA_ALLOC_VIRTUAL_OBJ, TY_VOBJ, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 7, 0, VOBJ_ORDINARY as i64, fs2, 0)
+    let call_n = g2.append_node(bb0, SSA_CALL, TY_ANY, fn_p, SSA_INVALID_NODE, SSA_INVALID_NODE, 1, 0, 0, fs2, 1)
+    g2.add_extra_input(call_n, vobj)
+    let g_post = g2.append_node(bb0, SSA_GUARD_SHAPE, TY_OBJ, vobj, SSA_INVALID_NODE, SSA_INVALID_NODE, 7, 0, 0, fs2, 2)
+    let ld2 = g2.append_node(bb0, SSA_LOAD_FIELD, TY_ANY, g_post, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 10, 7, fs2, 2)
+    let _ = g2.append_node(bb0, SSA_RETURN, TY_VOID, ld2, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, 3)
+
+    let st2 = run_specialize(mut g2, FeedbackProfile.new())
+    assert_eq(st2.shape_guards_eliminated, 0)
+    assert_msg(!g2.nodes.as_slice()[g_post as i64].dead, "GuardShape after SSA_CALL(vobj) MUST NOT be eliminated")
+    println("PASS test_r2_p0_1_diamond_shape_merge_and_post_call_alloc")
+}
+
+/// Regression R2-P0-2: Diamond branch mutating array length (`if (c) arr.pop()`)
+/// MUST reject BCE on post-merge `GuardRange`, even though `B3.idom == B0`!
+fn test_r2_p0_2_diamond_pop_bce_rejection() -> void {
+    let mut g = SsaGraph.new(203, 3, 3, Vec[ScriptValue].new())
+    let b0 = g.new_block(0)
+    let b1 = g.new_block(1)
+    let b2 = g.new_block(2)
+    let b3 = g.new_block(3)
+    let fs0 = g.framestates.add(FrameState.new(-1, 203, 0, false, 0))
+    let arr = g.append_node(b0, SSA_PARAM, TY_OBJ, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, 0)
+    let idx = g.append_node(b0, SSA_PARAM, TY_I32, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 1, 0, 0, SSA_INVALID_FS, 0)
+    let cond = g.append_node(b0, SSA_PARAM, TY_BOOL, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 2, 0, 0, SSA_INVALID_FS, 0)
+    let alen = g.append_node(b0, SSA_ARRAY_LEN, TY_I32, arr, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, fs0, 0)
+    let _gr0 = g.append_node(b0, SSA_GUARD_RANGE, TY_I32, idx, alen, SSA_INVALID_NODE, 0, 0, 0, fs0, 0)
+    let _ = g.append_node(b0, SSA_BRANCH, TY_VOID, cond, SSA_INVALID_NODE, SSA_INVALID_NODE, b1 as u32, b2 as u32, 0, SSA_INVALID_FS, 0)
+    g.add_edge(b0, b1)
+    g.add_edge(b0, b2)
+
+    // B1 mutates array length (e.g., arr.pop() / StoreElem)!
+    let c1 = g.append_node(b1, SSA_CONST_I32, TY_I32, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 1, SSA_INVALID_FS, 1)
+    let _ = g.append_node(b1, SSA_STORE_ELEM, TY_VOID, arr, idx, c1, 0, 0, 0, fs0, 1)
+    let _ = g.append_node(b1, SSA_JUMP, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, b3 as u32, 0, 0, SSA_INVALID_FS, 1)
+    g.add_edge(b1, b3)
+
+    // B2 does nothing
+    let _ = g.append_node(b2, SSA_JUMP, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, b3 as u32, 0, 0, SSA_INVALID_FS, 2)
+    g.add_edge(b2, b3)
+
+    // B3: GuardRange(idx, alen) MUST NOT be eliminated because B1 could have mutated arr length!
+    let gr3 = g.append_node(b3, SSA_GUARD_RANGE, TY_I32, idx, alen, SSA_INVALID_NODE, 0, 0, 0, fs0, 3)
+    let el = g.append_node(b3, SSA_LOAD_ELEM, TY_ANY, arr, gr3, SSA_INVALID_NODE, 0, 0, 0, fs0, 3)
+    let _ = g.append_node(b3, SSA_RETURN, TY_VOID, el, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, 3)
+
+    let st = run_specialize(mut g, FeedbackProfile.new())
+    assert_eq(st.bounds_checks_eliminated, 0)
+    assert_msg(!g.nodes.as_slice()[gr3 as i64].dead, "post-diamond GuardRange after conditional array mutation MUST stay live")
+    println("PASS test_r2_p0_2_diamond_pop_bce_rejection")
+}
+
+/// Regression R2-P0-3: Mutual cyclic virtual objects (`a.b = b; b.a = a; return a;`)
+/// MUST allocate ALL `SSA_MATERIALIZE_OBJ` shells strictly BEFORE ALL `SSA_STORE_FIELD`
+/// writes (zero use-before-def)!
+fn test_r2_p0_3_mutual_cyclic_pea_schedule_order() -> void {
+    let mut code = Vec[Instr].new()
+    code.push(Instr.make(OP_NEW_OBJ, 0, 0, 0, 0, 0))        // pc 0: a = {}
+    code.push(Instr.make(OP_NEW_OBJ, 1, 0, 0, 0, 0))        // pc 1: b = {}
+    code.push(Instr.make(OP_SET_PROP_IC, 0, 1, 0, 100, 0))  // pc 2: a.b = b
+    code.push(Instr.make(OP_SET_PROP_IC, 1, 0, 1, 101, 0))  // pc 3: b.a = a
+    code.push(Instr.make(OP_RETURN, 0, 0, 0, 0, 0))         // pc 4: return a
+
+    let mut fb = FeedbackProfile.new()
+    fb.record_prop(PropFeedback { pc: 2, shape_id: 30, slot: 0, prop_key: 100, is_mono: true, is_poly: false, poly_shape2: 0, poly_slot2: 0, hit_count: 10 })
+    fb.record_prop(PropFeedback { pc: 3, shape_id: 31, slot: 0, prop_key: 101, is_mono: true, is_poly: false, poly_shape2: 0, poly_slot2: 0, hit_count: 10 })
+
+    let u = match compile_kbc_t2(make_func(0, 2, move code), Vec[ScriptValue].new(), 204, fb, CalleeRegistry.new(), T2CompileOptions.default_arm64()) {
+        Ok(move u) => move u,
+        Err(e) => { assert_msg(false, "mutual cyclic PEA compile failed: " + e); return },
+    }
+    match u.graph.verify() {
+        Ok(_) => {},
+        Err(e) => assert_msg(false, "mutual cyclic PEA graph verify failed: " + e),
+    }
+
+    let mut mat_count = 0
+    let mut store_count = 0
+    let mut bi: i64 = 0
+    while bi < u.graph.blocks.len() {
+        let bnodes = u.graph.blocks.as_slice()[bi].nodes.as_slice()
+        let mut max_mat_pos: i64 = -1
+        let mut min_store_pos: i64 = 100000
+        let mut b_mats = 0
+        let mut b_stores = 0
+        let mut i: i64 = 0
+        while i < bnodes.len() {
+            let nid = bnodes[i]
+            let nv = u.graph.node_view(nid)
+            if !nv.dead {
+                if nv.op == SSA_MATERIALIZE_OBJ {
+                    mat_count += 1
+                    b_mats += 1
+                    if i > max_mat_pos { max_mat_pos = i }
+                } else if nv.op == SSA_STORE_FIELD {
+                    store_count += 1
+                    b_stores += 1
+                    if i < min_store_pos { min_store_pos = i }
+                    // Both receiver (`in0`) and stored value (`in1`) MUST be defined strictly earlier!
+                    let p_in0 = u.graph.node_schedule_index(bi as i32, nv.in0)
+                    let p_in1 = u.graph.node_schedule_index(bi as i32, nv.in1)
+                    assert_msg(p_in0 >= 0 && (p_in0 as i64) < i, "StoreField receiver must precede store in schedule order")
+                    assert_msg(p_in1 >= 0 && (p_in1 as i64) < i, "StoreField value must precede store in schedule order")
+                }
+            }
+            i += 1
+        }
+        if b_mats > 0 && b_stores > 0 {
+            assert_msg(max_mat_pos < min_store_pos, "ALL SSA_MATERIALIZE_OBJ shells MUST precede ALL SSA_STORE_FIELD writes")
+        }
+        bi += 1
+    }
+    assert_eq(mat_count, 2)
+    assert_eq(store_count, 2)
+    println("PASS test_r2_p0_3_mutual_cyclic_pea_schedule_order")
+}
+
+/// Regression R2-P0-4: Outer virtual object escaping inside a loop via `SSA_CALL(o)`
+/// (with NO `StoreField` inside the loop!) MUST be materialized ONCE before loop entry,
+/// NEVER inside the loop!
+fn test_r2_p0_4_outer_vobj_escape_inside_loop_via_call() -> void {
+    // r0 = n, r1 = unknown_fn
+    // r2 = new_obj(); r2.x = 7; r3 = 0
+    // loop (pc=4): if !(r3 < r0) goto pc=9; r4 = r1(r2); r3 = r3 + 1; backedge pc=4
+    // pc=9: r5 = r2.x; return r5
+    let mut code = Vec[Instr].new()
+    code.push(Instr.make(OP_NEW_OBJ, 2, 0, 0, 0, 0))                   // pc 0
+    code.push(Instr.make(OP_LOAD_INT, 4, 0, 0, 7, 0))                  // pc 1
+    code.push(Instr.make(OP_SET_PROP_IC, 2, 4, 0, 200, 0))             // pc 2: o.x = 7
+    code.push(Instr.make(OP_LOAD_INT, 3, 0, 0, 0, 0))                  // pc 3: i = 0
+    code.push(Instr.make(OP_BINARY, 5, 3, 0, BIN_LT as i64, 0))        // pc 4: i < n
+    code.push(Instr.make(OP_JUMP_IF_FALSE, 5, 0, 0, 12, 0))            // pc 5 -> pc 12
+    code.push(Instr.make(OP_MOVE, 6, 1, 0, 0, 0))                      // pc 6: fn in r6
+    code.push(Instr.make(OP_MOVE, 7, 2, 0, 0, 0))                      // pc 7: arg0 = o in r7
+    code.push(Instr.make(OP_CALL, 4, 6, 1, 0, 0))                      // pc 8: r4 = unknown_fn(o)
+    code.push(Instr.make(OP_LOAD_INT, 5, 0, 0, 1, 0))                  // pc 9: 1
+    code.push(Instr.make(OP_BINARY, 3, 3, 5, BIN_ADD as i64, 0))       // pc 10: i++
+    code.push(Instr.make(OP_LOOP_BACKEDGE, 0, 0, 0, 4, 0))             // pc 11 -> pc 4
+    code.push(Instr.make(OP_GET_PROP_IC, 5, 2, 1, 200, 0))             // pc 12: return o.x
+    code.push(Instr.make(OP_RETURN, 5, 0, 0, 0, 0))                    // pc 13
+
+    let mut fb = FeedbackProfile.new()
+    fb.record_arith(4, FB_I32, 100)
+    fb.record_arith(10, FB_I32, 100)
+    fb.record_prop(PropFeedback { pc: 2, shape_id: 40, slot: 0, prop_key: 200, is_mono: true, is_poly: false, poly_shape2: 0, poly_slot2: 0, hit_count: 100 })
+    fb.record_prop(PropFeedback { pc: 12, shape_id: 40, slot: 0, prop_key: 200, is_mono: true, is_poly: false, poly_shape2: 0, poly_slot2: 0, hit_count: 100 })
+
+    let u = match compile_kbc_t2(make_func(2, 8, move code), Vec[ScriptValue].new(), 205, fb, CalleeRegistry.new(), T2CompileOptions.default_arm64()) {
+        Ok(move u) => move u,
+        Err(e) => { assert_msg(false, "outer vobj loop escape compile failed: " + e); return },
+    }
+    match u.graph.verify() {
+        Ok(_) => {},
+        Err(e) => assert_msg(false, "outer vobj loop escape verify failed: " + e),
+    }
+
+    let mut mat_in_loop = 0
+    let mut mat_outside_loop = 0
+    let mut ni: i64 = 0
+    while ni < u.graph.nodes.len() {
+        let nv = u.graph.node_view(ni as i32)
+        if !nv.dead && nv.op == SSA_MATERIALIZE_OBJ {
+            if u.graph.blocks.as_slice()[nv.block_id as i64].loop_depth > 0 {
+                mat_in_loop += 1
+            } else {
+                mat_outside_loop += 1
+            }
+        }
+        ni += 1
+    }
+    assert_eq(mat_in_loop, 0)
+    assert_eq(mat_outside_loop, 1)
+    println("PASS test_r2_p0_4_outer_vobj_escape_inside_loop_via_call")
+}
+
+/// Regression R2-P0-5: Each inlined callee FrameState MUST own a distinct cloned
+/// `caller_fs_id` chain so PEA materialization at later callee point `G2` NEVER
+/// clobbers earlier callee point `G1`'s caller snapshot; AND reachable blocks'
+/// `exit_fs_id`s MUST NOT contain dead `AllocVirtualObj` refs after PEA!
+fn test_r2_p0_5_inline_distinct_caller_fs_and_exit_fs_post_pea() -> void {
+    // Callee (func_id=206): fn callee(r0=obj, r1=unknown_fn):
+    //   pc 0: r2 = r0.x          (G1: obj still virtual in caller!)
+    //   pc 1: r3 = r1(r0)        (escapes obj -> forces MaterializeObj!)
+    //   pc 2: r4 = r0.x          (G2: obj now materialized!)
+    //   pc 3: r5 = r2 + r4
+    //   pc 4: return r5
+    let mut callee_code = Vec[Instr].new()
+    callee_code.push(Instr.make(OP_GET_PROP_IC, 2, 0, 0, 300, 0))
+    callee_code.push(Instr.make(OP_MOVE, 6, 1, 0, 0, 0))
+    callee_code.push(Instr.make(OP_MOVE, 7, 0, 0, 0, 0))
+    callee_code.push(Instr.make(OP_CALL, 3, 6, 1, 0, 0))
+    callee_code.push(Instr.make(OP_GET_PROP_IC, 4, 0, 1, 300, 0))
+    callee_code.push(Instr.make(OP_BINARY, 5, 2, 4, BIN_ADD as i64, 0))
+    callee_code.push(Instr.make(OP_RETURN, 5, 0, 0, 0, 0))
+
+    let mut callee_fb = FeedbackProfile.new()
+    callee_fb.record_prop(PropFeedback { pc: 0, shape_id: 50, slot: 0, prop_key: 300, is_mono: true, is_poly: false, poly_shape2: 0, poly_slot2: 0, hit_count: 100 })
+    callee_fb.record_prop(PropFeedback { pc: 4, shape_id: 50, slot: 0, prop_key: 300, is_mono: true, is_poly: false, poly_shape2: 0, poly_slot2: 0, hit_count: 100 })
+
+    let mut reg = CalleeRegistry.new()
+    reg.register(206, make_func(2, 8, move callee_code), callee_fb, Vec[ScriptValue].new())
+
+    // Caller (func_id=207): fn caller(r0=callee_fn, r1=unknown_fn):
+    //   r2 = new_obj(); r2.x = 11;
+    //   r3 = r0(r2, r1)  // monomorphic inline of 206!
+    //   return r3
+    let mut caller_code = Vec[Instr].new()
+    caller_code.push(Instr.make(OP_NEW_OBJ, 2, 0, 0, 0, 0))         // pc 0
+    caller_code.push(Instr.make(OP_LOAD_INT, 4, 0, 0, 11, 0))       // pc 1
+    caller_code.push(Instr.make(OP_SET_PROP_IC, 2, 4, 0, 300, 0))   // pc 2: v.x = 11
+    caller_code.push(Instr.make(OP_MOVE, 5, 0, 0, 0, 0))            // pc 3: fn
+    caller_code.push(Instr.make(OP_MOVE, 6, 2, 0, 0, 0))            // pc 4: arg0 = v
+    caller_code.push(Instr.make(OP_MOVE, 7, 1, 0, 0, 0))            // pc 5: arg1 = unknown_fn
+    caller_code.push(Instr.make(OP_CALL, 3, 5, 2, 0, 0))            // pc 6: inline callee(v, unknown_fn)
+    caller_code.push(Instr.make(OP_RETURN, 3, 0, 0, 0, 0))          // pc 7
+
+    let mut caller_fb = FeedbackProfile.new()
+    caller_fb.record_prop(PropFeedback { pc: 2, shape_id: 50, slot: 0, prop_key: 300, is_mono: true, is_poly: false, poly_shape2: 0, poly_slot2: 0, hit_count: 100 })
+    caller_fb.record_call(CallFeedback { pc: 6, call_kind: CALL_KIND_MONO_FUNC, target_func: 206, poly_target2: -1, builtin_id: 0, call_count: 50 })
+
+    let mut g = match build_ssa_from_kbc(make_func(2, 8, move caller_code), Vec[ScriptValue].new(), 207, caller_fb) {
+        Ok(move gr) => move gr,
+        Err(e) => { assert_msg(false, "build failed: " + e); return },
+    }
+    let ist = run_inlining(mut g, reg, InlinePolicy.default_policy())
+    assert_eq(ist.calls_inlined, 1)
+    let _ = run_specialize_ex(mut g, caller_fb, true)
+    let _ = run_partial_escape_analysis(mut g)
+
+    // Verify callee FrameStates at G1 (pc=0) vs G2 (pc=4) have DISTINCT caller_fs_ids
+    // AND G1's caller_fs still holds LOC_VIRTUAL_OBJ while G2's caller_fs holds materialized ref!
+    let mut fs_g1_caller: i32 = -1
+    let mut fs_g2_caller: i32 = -1
+    let mut fi: i64 = 0
+    while fi < g.framestates.len() {
+        let fs_fid = g.framestates.states.as_slice()[fi].func_id
+        let fs_caller = g.framestates.states.as_slice()[fi].caller_fs_id
+        let fs_pc = g.framestates.states.as_slice()[fi].kbc_pc
+        if fs_fid == 206 && fs_caller >= 0 {
+            if fs_pc == 0 && fs_g1_caller < 0 {
+                fs_g1_caller = fs_caller
+            } else if fs_pc == 4 && fs_g2_caller < 0 {
+                fs_g2_caller = fs_caller
+            }
+        }
+        fi += 1
+    }
+    assert_msg(fs_g1_caller >= 0 && fs_g2_caller >= 0, "must find callee G1 and G2 caller FrameStates")
+    assert_msg(fs_g1_caller != fs_g2_caller, "G1 and G2 MUST own distinct cloned caller_fs_ids")
+
+    // Check G2's caller FrameState: after PEA runs across G2 (post-escape), caller's vobj is materialized!
+    let g2_caller_entries = g.framestates.states.as_slice()[fs_g2_caller as i64].entries.as_slice()
+    let mut g2_has_mat = false
+    let mut ei = 0
+    while ei < g2_caller_entries.len() {
+        let en = g2_caller_entries[ei]
+        if en.ssa_node >= 0 && g.node_view(en.ssa_node).op == SSA_MATERIALIZE_OBJ {
+            g2_has_mat = true
+        }
+        ei += 1
+    }
+    assert_msg(g2_has_mat, "G2 caller FrameState must reference materialized object after escape")
+
+    // Check G1's caller FrameState was NOT clobbered to reference SSA_MATERIALIZE_OBJ!
+    let g1_caller_entries = g.framestates.states.as_slice()[fs_g1_caller as i64].entries.as_slice()
+    ei = 0
+    while ei < g1_caller_entries.len() {
+        let en = g1_caller_entries[ei]
+        if en.ssa_node >= 0 {
+            assert_msg(
+                g.node_view(en.ssa_node).op != SSA_MATERIALIZE_OBJ,
+                "G1 caller FrameState MUST NOT be clobbered by G2 materialization!",
+            )
+        }
+        ei += 1
+    }
+
+    // Check NO reachable block's `exit_fs_id` contains a non-virtual reference to a dead AllocVirtualObj!
+    let mut bi: i64 = 0
+    while bi < g.blocks.len() {
+        if g.blocks.as_slice()[bi].idom >= 0 {
+            let xfs = g.blocks.as_slice()[bi].exit_fs_id
+            if xfs >= 0 && (xfs as i64) < g.framestates.len() {
+                let xents = g.framestates.states.as_slice()[xfs as i64].entries.as_slice()
+                let mut xei = 0
+                while xei < xents.len() {
+                    let xe = xents[xei]
+                    if xe.loc.kind != LOC_VIRTUAL_OBJ && xe.ssa_node >= 0 {
+                        let xnv = g.node_view(xe.ssa_node)
+                        assert_msg(
+                            !(xnv.dead && xnv.op == SSA_ALLOC_VIRTUAL_OBJ),
+                            "reachable block exit_fs_id must not reference dead AllocVirtualObj after PEA",
+                        )
+                    }
+                    xei += 1
+                }
+            }
+        }
+        bi += 1
+    }
+    println("PASS test_r2_p0_5_inline_distinct_caller_fs_and_exit_fs_post_pea")
+}
+
+/// Regression R2-P0-6: 3-spill parallel copy cycle (`s0 <- s1, s1 <- s2, s2 <- s0`)
+/// MUST rotate cleanly on BOTH ARM64 and x86_64 using disjoint `SCRATCH_CYCLE` / `SCRATCH_STAGE`;
+/// AND degenerate `SSA_BRANCH(cond, B1, B1)` MUST normalize to `SSA_JUMP(B1)` so edge Phi
+/// copies are never dropped!
+fn test_r2_p0_6_spill_cycle_disjoint_scratch_and_degenerate_branch() -> void {
+    // 6a. 3-spill cycle simulation on ARM64 AND x86_64!
+    let arches = [ARCH_ARM64, ARCH_X86_64]
+    let cycle_regs = [ARM64_SCRATCH_CYCLE_GPR, X86_64_SCRATCH_CYCLE_GPR]
+    let stage_regs = [ARM64_SCRATCH_GPR, X86_64_SCRATCH_GPR]
+    let mut ai = 0
+    while ai < 2 {
+        let arch = arches[ai]
+        let mut pairs = Vec[ParallelCopyPair].new()
+        pairs.push(ParallelCopyPair { dst: ValLoc.spill(0), src: ValLoc.spill(1), done: false })
+        pairs.push(ParallelCopyPair { dst: ValLoc.spill(1), src: ValLoc.spill(2), done: false })
+        pairs.push(ParallelCopyPair { dst: ValLoc.spill(2), src: ValLoc.spill(0), done: false })
+
+        let mut ops = Vec[MachineOp].new()
+        let mut pc_map = Vec[PcMapEntry].new()
+        let _ = schedule_parallel_copies(arch, mut pairs, mut ops, mut pc_map, 0, 0)
+
+        let mut regs = Vec[i64].with_capacity(32)
+        let mut spills = Vec[i64].with_capacity(8)
+        let mut k = 0
+        while k < 32 { regs.push(0); k += 1 }
+        k = 0
+        while k < 8 { spills.push(0); k += 1 }
+        let _ = spills.set(0, 100)
+        let _ = spills.set(1, 200)
+        let _ = spills.set(2, 300)
+
+        let mut used_cycle = false
+        let mut used_stage = false
+        let mut oi = 0
+        while oi < ops.len() {
+            let m = ops.as_slice()[oi]
+            if m.dst.kind == LOC_GPR && m.dst.reg_or_slot == cycle_regs[ai] { used_cycle = true }
+            if m.dst.kind == LOC_GPR && m.dst.reg_or_slot == stage_regs[ai] { used_stage = true }
+            if m.op == MOP_MOV_REG {
+                let rv = regs.as_slice()[m.src0.reg_or_slot as i64]
+                let _ = regs.set(m.dst.reg_or_slot as i64, rv)
+            } else if m.op == MOP_LOAD_SPILL {
+                let sv = spills.as_slice()[m.src0.reg_or_slot as i64]
+                let _ = regs.set(m.dst.reg_or_slot as i64, sv)
+            } else if m.op == MOP_STORE_SPILL {
+                let rv = regs.as_slice()[m.src0.reg_or_slot as i64]
+                let _ = spills.set(m.dst.reg_or_slot as i64, rv)
+            }
+            oi += 1
+        }
+        assert_eq(spills.as_slice()[0], 200)
+        assert_eq(spills.as_slice()[1], 300)
+        assert_eq(spills.as_slice()[2], 100)
+        assert_msg(used_cycle, "3-spill cycle must use SCRATCH_CYCLE register")
+        assert_msg(used_stage, "3-spill cycle must use disjoint SCRATCH_STAGE register")
+        ai += 1
+    }
+
+    // 6b. Degenerate `SSA_BRANCH(cond, B3, B3)` feeding Phi in B3!
+    let mut g = SsaGraph.new(208, 1, 2, Vec[ScriptValue].new())
+    let b0 = g.new_block(0)
+    let b1 = g.new_block(1)
+    let b2 = g.new_block(2)
+    let b3 = g.new_block(3)
+    let cond = g.append_node(b0, SSA_PARAM, TY_BOOL, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, 0)
+    let _ = g.append_node(b0, SSA_BRANCH, TY_VOID, cond, SSA_INVALID_NODE, SSA_INVALID_NODE, b1 as u32, b2 as u32, 0, SSA_INVALID_FS, 0)
+    g.add_edge(b0, b1)
+    g.add_edge(b0, b2)
+
+    let c42 = g.append_node(b1, SSA_CONST_I32, TY_I32, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 42, SSA_INVALID_FS, 1)
+    // Degenerate branch with IDENTICAL true and false arms targeting b3!
+    let deg_br = g.append_node(b1, SSA_BRANCH, TY_VOID, cond, SSA_INVALID_NODE, SSA_INVALID_NODE, b3 as u32, b3 as u32, 0, SSA_INVALID_FS, 1)
+    g.add_edge(b1, b3)
+
+    let c99 = g.append_node(b2, SSA_CONST_I32, TY_I32, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 99, SSA_INVALID_FS, 2)
+    let _ = g.append_node(b2, SSA_JUMP, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, b3 as u32, 0, 0, SSA_INVALID_FS, 2)
+    g.add_edge(b2, b3)
+
+    let phi = g.append_node(b3, SSA_PHI, TY_I32, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, 3)
+    g.add_phi_operand(phi, b1, c42)
+    g.add_phi_operand(phi, b2, c99)
+    let _ = g.append_node(b3, SSA_RETURN, TY_VOID, phi, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, 3)
+
+    let _ = g.split_critical_edges()
+    assert_eq(g.nodes.as_slice()[deg_br as i64].op, SSA_JUMP)
+    let mut ra = run_linear_scan_regalloc(mut g, RegAllocConfig.arm64())
+    let lowered = lower_to_machine_ops(g, mut ra)
+    // Verify lowering emitted MOP_MOV_IMM 42 for b1 -> b3 edge Phi copy!
+    let mut found_42_copy = false
+    let mut oi = 0
+    while oi < lowered.ops.len() {
+        let m = lowered.ops.as_slice()[oi]
+        if m.op == MOP_MOV_IMM && m.imm_i64 == 42 {
+            found_42_copy = true
+        }
+        oi += 1
+    }
+    assert_msg(found_42_copy, "normalized degenerate SSA_BRANCH(v, v) MUST emit edge Phi copy for 42")
+    println("PASS test_r2_p0_6_spill_cycle_disjoint_scratch_and_degenerate_branch")
+}
+
+/// Regression R2-P0-7: `SSA_CALL` argument with `end_pos == sp_pos` (allocated to a
+/// caller-saved GPR) MUST NOT be marked in `SSA_CALL`'s `gpr_gc_mask`, while a GC ref
+/// live *across* the call MUST be in a callee-saved GPR/spill and marked in `StackMap`!
+fn test_r2_p0_7_ssa_call_arg_not_in_caller_saved_stackmap() -> void {
+    let mut g = SsaGraph.new(209, 3, 4, Vec[ScriptValue].new())
+    let b0 = g.new_block(0)
+    let p_fn = g.append_node(b0, SSA_PARAM, TY_ANY, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, 0)
+    let arg_a = g.append_node(b0, SSA_PARAM, TY_OBJ, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 1, 0, 0, SSA_INVALID_FS, 0)
+    let live_b = g.append_node(b0, SSA_PARAM, TY_OBJ, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 2, 0, 0, SSA_INVALID_FS, 0)
+
+    let mut call_fs = FrameState.new(-1, 209, 1, false, 0)
+    call_fs.entries.push(FrameStateEntry { vreg: 2, ssa_node: live_b, val_ty: TY_OBJ, loc: ValLoc.unassigned() })
+    let fs_id = g.framestates.add(move call_fs)
+
+    let call_n = g.append_node(b0, SSA_CALL, TY_ANY, p_fn, SSA_INVALID_NODE, SSA_INVALID_NODE, 1, 0, 0, fs_id, 1)
+    g.add_extra_input(call_n, arg_a) // arg_a ends AT call_n (end_pos == sp_pos)!
+    let ld = g.append_node(b0, SSA_LOAD_FIELD, TY_ANY, live_b, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 10, 5, fs_id, 2)
+    let _ = g.append_node(b0, SSA_RETURN, TY_VOID, ld, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, 3)
+
+    let ra = run_linear_scan_regalloc(mut g, RegAllocConfig.arm64())
+    let loc_a = ra.loc_of(arg_a)
+    let loc_b = ra.loc_of(live_b)
+    assert_eq(loc_a.kind, LOC_GPR)
+    assert_msg(!is_callee_saved_gpr(ARCH_ARM64, loc_a.reg_or_slot), "dead-after-call arg_a should get caller-saved GPR")
+    if loc_b.kind == LOC_GPR {
+        assert_msg(is_callee_saved_gpr(ARCH_ARM64, loc_b.reg_or_slot), "live-across-call live_b must get callee-saved GPR")
+    }
+
+    let sm_idx = ra.stackmaps.find_by_node(call_n) ?? -1
+    assert_msg(sm_idx >= 0, "SSA_CALL must have a StackMap entry")
+    let sm_mask = ra.stackmaps.entries.as_slice()[sm_idx].gpr_gc_mask
+    let mask_a = 1u64 << (loc_a.reg_or_slot as u64)
+    assert_eq(sm_mask & mask_a, 0u64)
+    if loc_b.kind == LOC_GPR {
+        let mask_b = 1u64 << (loc_b.reg_or_slot as u64)
+        assert_msg((sm_mask & mask_b) != 0u64, "live_b callee-saved GPR must be rooted in SSA_CALL StackMap")
+    }
+    // Verify ZERO caller-saved GPR bits are set in `sm_mask`!
+    let mut r: i32 = 0
+    while r < 32 {
+        if ((sm_mask >> (r as u64)) & 1u64) != 0u64 {
+            assert_msg(is_callee_saved_gpr(ARCH_ARM64, r), "SSA_CALL StackMap MUST NEVER mark any caller-saved GPR as GC root")
+        }
+        r += 1
+    }
+    println("PASS test_r2_p0_7_ssa_call_arg_not_in_caller_saved_stackmap")
+}
+
 fn run_all() -> void {
     test_kbc_to_ssa_and_loop_unboxing()
     test_shape_guard_hoisting_and_load_store_forwarding()
@@ -1318,6 +1820,13 @@ fn run_all() -> void {
     test_r1_p0_11_parallel_phi_swap_and_critical_edges()
     test_r1_p0_12_call_clobber_shared_fs_stackmap_and_16b_any_deopt()
     test_r1_p1_1_bailout_no_panic()
+    test_r2_p0_1_diamond_shape_merge_and_post_call_alloc()
+    test_r2_p0_2_diamond_pop_bce_rejection()
+    test_r2_p0_3_mutual_cyclic_pea_schedule_order()
+    test_r2_p0_4_outer_vobj_escape_inside_loop_via_call()
+    test_r2_p0_5_inline_distinct_caller_fs_and_exit_fs_post_pea()
+    test_r2_p0_6_spill_cycle_disjoint_scratch_and_degenerate_branch()
+    test_r2_p0_7_ssa_call_arg_not_in_caller_saved_stackmap()
 }
 
 pub fn main() -> void {

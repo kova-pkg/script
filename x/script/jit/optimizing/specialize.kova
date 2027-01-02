@@ -797,12 +797,14 @@ fn hoist_and_elim_shape_guards(mut g: SsaGraph, mut stats: SpecializeStats) -> v
             let mut fi = 0
             while fi < seed.len() {
                 let fact = seed[fi]
-                let mut in_all = true
+                let guard_blk = g.nodes.as_slice()[fact.guard_node as i64].block_id
+                // Require the EXACT same dominating guard node across all predecessors (R2-P0-1)!
+                let mut in_all = g.dominates(guard_blk, bid)
                 let mut pj = 0
-                while pj < preds.len() {
+                while in_all && pj < preds.len() {
                     let p = preds[pj]
                     if p >= 0 && processed.as_slice()[p as i64] != 0 {
-                        if find_shape_fact(out_facts.as_slice()[p as i64].as_slice(), fact.obj_id, fact.shape_id) == SSA_INVALID_NODE {
+                        if find_shape_fact(out_facts.as_slice()[p as i64].as_slice(), fact.obj_id, fact.shape_id) != fact.guard_node {
                             in_all = false
                             break
                         }
@@ -827,16 +829,13 @@ fn hoist_and_elim_shape_guards(mut g: SsaGraph, mut stats: SpecializeStats) -> v
             }
             if node_may_mutate_shapes(node) {
                 cur_facts.clear()
+            } else if node.op == SSA_ALLOC_VIRTUAL_OBJ && node.aux_u32 > 0 {
+                // Seed initial known shape into cur_facts so subsequent calls/mutations clear it (R2-P0-1)!
+                cur_facts.push(KnownShapeFact { obj_id: nid, shape_id: node.aux_u32, guard_node: nid })
             } else if node.op == SSA_GUARD_SHAPE && node.in0 >= 0 {
                 let obj = node.in0
                 let exp_shape = node.aux_u32
-                let obj_node = g.node_view(obj)
-                let mut repl: i32 = SSA_INVALID_NODE
-                if obj_node.op == SSA_ALLOC_VIRTUAL_OBJ && obj_node.aux_u32 == exp_shape && exp_shape > 0 {
-                    repl = obj
-                } else {
-                    repl = find_shape_fact(cur_facts.as_slice(), obj, exp_shape)
-                }
+                let repl = find_shape_fact(cur_facts.as_slice(), obj, exp_shape)
 
                 if repl != SSA_INVALID_NODE {
                     g.replace_all_uses(nid, repl)
@@ -877,6 +876,9 @@ fn path_has_array_len_mutation_in_block(g: SsaGraph, bid: i32, from_nid: i32, to
     return false
 }
 
+/// Verify NO array-length-mutating op can execute along ANY CFG path from
+/// `(src_blk, src_nid)` to `(dst_blk, dst_nid)`, including diamond branches and
+/// enclosing loops via backward BFS from `dst_blk.preds` (R2-P0-2).
 fn range_facts_safe_between(g: SsaGraph, src_blk: i32, src_nid: i32, dst_blk: i32, dst_nid: i32) -> bool {
     if src_blk == dst_blk {
         if !node_dominates_node(g, src_blk, src_nid, dst_blk, dst_nid) {
@@ -887,31 +889,64 @@ fn range_facts_safe_between(g: SsaGraph, src_blk: i32, src_nid: i32, dst_blk: i3
     if !g.dominates(src_blk, dst_blk) {
         return false
     }
-    // Conservatively reject if dst is inside a loop that mutates array lengths,
-    // or if src_blk after src_nid / dst_blk before dst_nid mutates array lengths,
-    // or any intermediate block in the dominator chain mutates array lengths.
-    let dst_hdr = g.blocks.as_slice()[dst_blk as i64].loop_header_id
-    if dst_hdr >= 0 && loop_has_array_len_mutation(g, dst_hdr) {
-        return false
-    }
     if path_has_array_len_mutation_in_block(g, src_blk, src_nid, SSA_INVALID_NODE) {
         return false
     }
     if path_has_array_len_mutation_in_block(g, dst_blk, SSA_INVALID_NODE, dst_nid) {
         return false
     }
-    let mut cur = g.blocks.as_slice()[dst_blk as i64].idom
-    let mut steps = 0
-    while cur >= 0 && cur != src_blk && steps < 1024 {
-        if path_has_array_len_mutation_in_block(g, cur, SSA_INVALID_NODE, SSA_INVALID_NODE) {
-            return false
-        }
-        let next = g.blocks.as_slice()[cur as i64].idom
-        if next == cur { break }
-        cur = next
-        steps += 1
+
+    // Backward BFS over ALL paths from `dst_blk.preds` stopping at `src_blk`.
+    let nb = g.blocks.len()
+    let mut visited = Vec[u8].with_capacity(nb)
+    let mut i: i64 = 0
+    while i < nb {
+        visited.push(0)
+        i += 1
     }
-    return cur == src_blk
+    let mut queue = Vec[i32].new()
+    let dst_preds = g.blocks.as_slice()[dst_blk as i64].preds.as_slice()
+    i = 0
+    while i < dst_preds.len() {
+        let p = dst_preds[i]
+        if p >= 0 && (p as i64) < nb && p != src_blk && visited.as_slice()[p as i64] == 0 {
+            let _ = visited.set(p as i64, 1)
+            queue.push(p)
+        }
+        i += 1
+    }
+
+    let mut head: i64 = 0
+    while head < queue.len() {
+        let cur = queue.as_slice()[head]
+        head += 1
+        // If backward search reaches `dst_blk` again (via an enclosing loop backedge!),
+        // check the tail of `dst_blk` after `dst_nid` as well.
+        if cur == dst_blk {
+            if path_has_array_len_mutation_in_block(g, dst_blk, dst_nid, SSA_INVALID_NODE) {
+                return false
+            }
+        } else {
+            if path_has_array_len_mutation_in_block(g, cur, SSA_INVALID_NODE, SSA_INVALID_NODE) {
+                return false
+            }
+        }
+        let ps = g.blocks.as_slice()[cur as i64].preds.as_slice()
+        let mut pi = 0
+        while pi < ps.len() {
+            let p = ps[pi]
+            if p >= 0 && (p as i64) < nb {
+                if p == src_blk {
+                    // Stopping edge reached `src_blk`; `src_blk` after `src_nid` was already checked.
+                } else if visited.as_slice()[p as i64] == 0 {
+                    let _ = visited.set(p as i64, 1)
+                    queue.push(p)
+                }
+            }
+            pi += 1
+        }
+    }
+    return true
 }
 
 /// Phase 6 (P0-1, P0-4): Sound Range Analysis & Bounds Check Elimination (§2.8.3).
@@ -1319,9 +1354,16 @@ fn mark_framestate_chain_live(
     }
 }
 
-/// Phase 8 (P0-2, P0-9): Constant Folding, Schedule-Ordered Dominator GVN/CSE,
+/// Phase 8 (P0-2, P0-9, R2-P0-5): Constant Folding, Schedule-Ordered Dominator GVN/CSE,
 /// and Full-Inline-Chain Dead Code Elimination.
+/// When `preserve_block_fs` is true (pre-PEA), also retains SSA values referenced by
+/// `g.entry_fs_id` and reachable blocks' `exit_fs_id`s so subsequent PEA / hoisting never
+/// encounters dead nodes inside block-level FrameStates!
 pub fn run_gvn_cse_dce(mut g: SsaGraph, mut stats: SpecializeStats) -> void {
+    run_gvn_cse_dce_ex(mut g, mut stats, true)
+}
+
+pub fn run_gvn_cse_dce_ex(mut g: SsaGraph, mut stats: SpecializeStats, preserve_block_fs: bool) -> void {
     // 8a. Constant folding for i32/f64 arithmetic and comparisons.
     let mut i: i64 = 0
     while i < g.nodes.len() {
@@ -1436,8 +1478,23 @@ pub fn run_gvn_cse_dce(mut g: SsaGraph, mut stats: SpecializeStats) -> void {
         i += 1
     }
 
-    // Also keep values referenced by block exit_fs_id / g.entry_fs_id? No — only live nodes'
-    // FrameStates matter at runtime; dead blocks' FrameStates should not retain dead nodes.
+    // Pre-PEA DCE preserves values referenced by `g.entry_fs_id` and reachable blocks' `exit_fs_id`s (R2-P0-5).
+    if preserve_block_fs {
+        if g.entry_fs_id >= 0 {
+            mark_framestate_chain_live(g, g.entry_fs_id, mut live, mut work)
+        }
+        let mut bi_fs: i64 = 0
+        while bi_fs < g.blocks.len() {
+            if g.blocks.as_slice()[bi_fs].idom != SSA_INVALID_BLOCK {
+                let xfs = g.blocks.as_slice()[bi_fs].exit_fs_id
+                if xfs >= 0 {
+                    mark_framestate_chain_live(g, xfs, mut live, mut work)
+                }
+            }
+            bi_fs += 1
+        }
+    }
+
     while work.len() > 0 {
         let cur = work.pop() ?? -1
         if cur < 0 { break }
@@ -1488,6 +1545,10 @@ pub fn run_gvn_cse_dce(mut g: SsaGraph, mut stats: SpecializeStats) -> void {
 
 /// Run the complete P2 speculative specialization & scalar optimization pipeline.
 pub fn run_specialize(mut g: SsaGraph, feedback: FeedbackProfile) -> SpecializeStats {
+    return run_specialize_ex(mut g, feedback, true)
+}
+
+pub fn run_specialize_ex(mut g: SsaGraph, feedback: FeedbackProfile, preserve_block_fs: bool) -> SpecializeStats {
     let mut stats = SpecializeStats.zero()
     g.compute_dominators()
     g.detect_natural_loops()
@@ -1499,7 +1560,7 @@ pub fn run_specialize(mut g: SsaGraph, feedback: FeedbackProfile) -> SpecializeS
     hoist_and_elim_shape_guards(mut g, mut stats)
     eliminate_bounds_checks(mut g, mut stats)
     forward_loads_stores(mut g, mut stats)
-    run_gvn_cse_dce(mut g, mut stats)
+    run_gvn_cse_dce_ex(mut g, mut stats, preserve_block_fs)
 
     g.compute_dominators()
     g.detect_natural_loops()

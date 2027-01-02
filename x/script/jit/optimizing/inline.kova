@@ -235,10 +235,46 @@ fn remap_node(id: i32, map: HashMap[i64, i64]) -> i32 {
     return SSA_INVALID_NODE
 }
 
+/// Deep-clone an entire caller FrameState chain so each inlined callee deopt point
+/// owns an independent caller snapshot that PEA cannot cross-clobber (R2-P0-5).
+fn clone_framestate_chain(
+    mut fstab: FrameStateTable,
+    start_fs_id: i32,
+    set_top_resume_after: bool,
+    top_return_vreg: i32,
+) -> i32 {
+    if start_fs_id < 0 || (start_fs_id as i64) >= fstab.len() {
+        return SSA_INVALID_FS
+    }
+    let mut chain = Vec[i32].new()
+    let mut cur = start_fs_id
+    let mut steps = 0
+    while cur >= 0 && (cur as i64) < fstab.len() && steps < 32 {
+        chain.push(cur)
+        cur = fstab.states.as_slice()[cur as i64].caller_fs_id
+        steps += 1
+    }
+    let mut prev_new: i32 = SSA_INVALID_FS
+    let mut ci = chain.len() - 1
+    while ci >= 0 {
+        let orig_id = chain.as_slice()[ci]
+        let cloned = fstab.clone_state(orig_id)
+        if cloned < 0 { return SSA_INVALID_FS }
+        fstab.states.as_mut_slice()[cloned as i64].caller_fs_id = prev_new
+        if ci == 0 && set_top_resume_after {
+            fstab.states.as_mut_slice()[cloned as i64].resume_after = true
+            fstab.states.as_mut_slice()[cloned as i64].return_vreg = top_return_vreg
+        }
+        prev_new = cloned
+        ci -= 1
+    }
+    return prev_new
+}
+
 /// Splice a built callee `SsaGraph` into caller `g` between `entry_pred_blk` and `cont_blk`,
 /// binding callee params to `args`, `SSA_GET_THIS` to `this_val`, and `SSA_GET_UPVAL` to
-/// `closure_upvals`. Chains every callee FrameState to a post-call `resume_after = true`
-/// caller FrameState with exact `return_vreg` (P0-10).
+/// `closure_upvals`. Gives EVERY callee FrameState its OWN cloned post-call `resume_after = true`
+/// caller FrameState chain so PEA never cross-clobbers caller snapshots across deopt points (P0-10, R2-P0-5).
 fn splice_callee_graph(
     mut g: SsaGraph,
     callee_g: SsaGraph,
@@ -252,30 +288,27 @@ fn splice_callee_graph(
 ) -> Result[Vec[i32], String] {
     let mut ret_pairs = Vec[i32].new()
 
-    // Clone caller's call-site FrameState with `resume_after = true` so Deopt inside the
-    // inlined callee resumes the caller AFTER the call with return value in `return_vreg` (P0-10).
-    let mut caller_resume_fs = caller_call_fs_id
-    let mut dest_vreg: i32 = -1
-    if caller_call_fs_id >= 0 && (caller_call_fs_id as i64) < g.framestates.len() {
-        dest_vreg = g.framestates.states.as_slice()[caller_call_fs_id as i64].return_vreg
-        let cloned_caller = g.framestates.clone_state(caller_call_fs_id)
-        if cloned_caller >= 0 {
-            g.framestates.states.as_mut_slice()[cloned_caller as i64].resume_after = true
-            g.framestates.states.as_mut_slice()[cloned_caller as i64].return_vreg = dest_vreg
-            caller_resume_fs = cloned_caller
-        }
+    let dest_vreg: i32 = if caller_call_fs_id >= 0 && (caller_call_fs_id as i64) < g.framestates.len() {
+        g.framestates.states.as_slice()[caller_call_fs_id as i64].return_vreg
+    } else {
+        -1
     }
 
-    // 1. Clone callee FrameStates and chain to `caller_resume_fs`.
+    // 1. Clone each callee FrameState with its OWN independent cloned caller chain (R2-P0-5).
     let mut fs_map = HashMap[i64, i64].with_capacity(callee_g.framestates.len() + 1)
+    let mut first_caller_clone = caller_call_fs_id
     let mut fi: i64 = 0
     while fi < callee_g.framestates.len() {
         let mut cloned_fs = callee_g.framestates.states.as_slice()[fi].clone_with_id(-1)
         if cloned_fs.caller_fs_id == -1 {
-            cloned_fs.caller_fs_id = caller_resume_fs
+            let own_caller = clone_framestate_chain(mut g.framestates, caller_call_fs_id, true, dest_vreg)
+            if first_caller_clone == caller_call_fs_id && own_caller >= 0 {
+                first_caller_clone = own_caller
+            }
+            cloned_fs.caller_fs_id = own_caller
             cloned_fs.return_vreg = dest_vreg
         } else {
-            cloned_fs.caller_fs_id = (fs_map.get_copy(cloned_fs.caller_fs_id as i64) ?? (caller_resume_fs as i64)) as i32
+            cloned_fs.caller_fs_id = (fs_map.get_copy(cloned_fs.caller_fs_id as i64) ?? (first_caller_clone as i64)) as i32
         }
         cloned_fs.inline_depth = cloned_fs.inline_depth + caller_depth + 1
         let new_fs_id = g.framestates.add(move cloned_fs)
@@ -299,10 +332,10 @@ fn splice_callee_graph(
         g.blocks.as_mut_slice()[nb as i64].kbc_end_pc = cb_end
         g.blocks.as_mut_slice()[nb as i64].is_cold = cb_cold
         if cb_efs >= 0 {
-            g.blocks.as_mut_slice()[nb as i64].entry_fs_id = (fs_map.get_copy(cb_efs as i64) ?? (caller_resume_fs as i64)) as i32
+            g.blocks.as_mut_slice()[nb as i64].entry_fs_id = (fs_map.get_copy(cb_efs as i64) ?? (first_caller_clone as i64)) as i32
         }
         if cb_xfs >= 0 {
-            g.blocks.as_mut_slice()[nb as i64].exit_fs_id = (fs_map.get_copy(cb_xfs as i64) ?? (caller_resume_fs as i64)) as i32
+            g.blocks.as_mut_slice()[nb as i64].exit_fs_id = (fs_map.get_copy(cb_xfs as i64) ?? (first_caller_clone as i64)) as i32
         }
         let _ = blk_map.insert(bi, nb as i64)
         bi += 1
@@ -365,7 +398,7 @@ fn splice_callee_graph(
                 continue
             }
 
-            let new_fs = if cn.fs_id >= 0 { (fs_map.get_copy(cn.fs_id as i64) ?? (caller_resume_fs as i64)) as i32 } else { SSA_INVALID_FS }
+            let new_fs = if cn.fs_id >= 0 { (fs_map.get_copy(cn.fs_id as i64) ?? (first_caller_clone as i64)) as i32 } else { SSA_INVALID_FS }
             if cn.op == SSA_RETURN {
                 let rv = remap_node(cn.in0, node_map)
                 ret_pairs.push(new_b)

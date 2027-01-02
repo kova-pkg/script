@@ -286,6 +286,32 @@ impl FrameStateTable {
         return new_id
     }
 
+    /// Deep-clone an entire `fs_id -> caller_fs_id` chain so mutations to any
+    /// frame in the cloned chain never clobber the original chain (R2-P0-5).
+    pub fn clone_chain(mut self, start_fs_id: i32) -> i32 {
+        if start_fs_id < 0 || (start_fs_id as i64) >= self.states.len() {
+            return -1
+        }
+        let mut chain = Vec[i32].new()
+        let mut cur = start_fs_id
+        let mut steps = 0
+        while cur >= 0 && (cur as i64) < self.states.len() && steps < 32 {
+            chain.push(cur)
+            cur = self.states.as_slice()[cur as i64].caller_fs_id
+            steps += 1
+        }
+        let mut prev_new: i32 = -1
+        let mut ci = chain.len() - 1
+        while ci >= 0 {
+            let cloned = self.clone_state(chain.as_slice()[ci])
+            if cloned < 0 { return -1 }
+            self.states.as_mut_slice()[cloned as i64].caller_fs_id = prev_new
+            prev_new = cloned
+            ci -= 1
+        }
+        return prev_new
+    }
+
     /// Replace all SSA node references `old_node` -> `new_node` (and `new_ty`)
     /// across all FrameStates and attached VirtualObject field recipes.
     pub fn patch_ssa_node(mut self, old_node: i32, new_node: i32, new_ty: u8) -> void {

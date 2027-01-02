@@ -16,12 +16,17 @@ pub const REG_CLASS_NONE: u8 = 0
 pub const REG_CLASS_GPR: u8 = 1
 pub const REG_CLASS_FPR: u8 = 2
 
-// Dedicated scratch registers reserved out of the allocatable pool for parallel-copy
-// swap-cycle breaking and spill staging (P0-11).
+// Two disjoint scratch register pairs reserved out of the allocatable pool so
+// parallel-copy cycle-breaking (`SCRATCH_CYCLE`) NEVER collides with spill/imm
+// staging (`SCRATCH_STAGE`) (P0-11, R2-P0-6).
 pub const ARM64_SCRATCH_GPR: i32 = 16
+pub const ARM64_SCRATCH_CYCLE_GPR: i32 = 17
 pub const ARM64_SCRATCH_FPR: i32 = 31
+pub const ARM64_SCRATCH_CYCLE_FPR: i32 = 30
 pub const X86_64_SCRATCH_GPR: i32 = 15
+pub const X86_64_SCRATCH_CYCLE_GPR: i32 = 11
 pub const X86_64_SCRATCH_FPR: i32 = 15
+pub const X86_64_SCRATCH_CYCLE_FPR: i32 = 14
 
 @derive(BitwiseCopy)
 pub struct LiveInterval {
@@ -45,15 +50,16 @@ pub struct RegAllocConfig {
 impl RegAllocConfig {
     pub fn arm64() -> RegAllocConfig {
         // ARM64 allocatable pool: x0..x15 (caller-saved) + x19..x27 (callee-saved;
-        // x16/x17 scratch, x18 platform, x28 ExecCtx, x29 FP, x30 LR) = 25 GPRs;
-        // d0..d30 (d8..d15 callee-saved, d31 scratch) = 31 FPRs.
-        return RegAllocConfig { arch: ARCH_ARM64, max_gprs: 25, max_fprs: 31 }
+        // x16 stage scratch, x17 cycle scratch, x18 platform, x28 ExecCtx, x29 FP, x30 LR) = 25 GPRs;
+        // d0..d29 (d8..d15 callee-saved; d30 cycle scratch, d31 stage scratch) = 30 FPRs.
+        return RegAllocConfig { arch: ARCH_ARM64, max_gprs: 25, max_fprs: 30 }
     }
 
     pub fn x86_64() -> RegAllocConfig {
-        // x86_64 allocatable pool: 13 GPRs (rax,rcx,rdx,rsi,rdi,r8..r11 caller-saved;
-        // rbx,r12..r14 callee-saved; rsp/rbp/r15 reserved) and 15 XMM FPRs (xmm0..xmm14; xmm15 scratch).
-        return RegAllocConfig { arch: ARCH_X86_64, max_gprs: 13, max_fprs: 15 }
+        // x86_64 allocatable pool: 12 GPRs (rax,rcx,rdx,rsi,rdi,r8..r10 caller-saved;
+        // rbx,r12..r14 callee-saved; rsp/rbp reserved, r11 cycle scratch, r15 stage scratch)
+        // and 14 XMM FPRs (xmm0..xmm13; xmm14 cycle scratch, xmm15 stage scratch).
+        return RegAllocConfig { arch: ARCH_X86_64, max_gprs: 12, max_fprs: 14 }
     }
 
     /// Testing helper to force spill allocation under tight register pressure.
@@ -117,11 +123,12 @@ fn build_gpr_pool(cfg: RegAllocConfig) -> (Vec[i32], Vec[u8]) {
             r += 1
         }
     } else {
-        // Caller-saved first: rax(0), rcx(1), rdx(2), rsi(6), rdi(7), r8..r11; then callee-saved: rbx(3), r12..r14.
-        let regs = [0, 1, 2, 6, 7, 8, 9, 10, 11, 3, 12, 13, 14]
-        let saved = [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1]
+        // Caller-saved first: rax(0), rcx(1), rdx(2), rsi(6), rdi(7), r8..r10 (r11 reserved as cycle scratch!);
+        // then callee-saved: rbx(3), r12..r14 (r15 reserved as stage scratch!).
+        let regs = [0, 1, 2, 6, 7, 8, 9, 10, 3, 12, 13, 14]
+        let saved = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1]
         let mut i = 0
-        while i < 13 && (pool.len() as i32) < cfg.max_gprs {
+        while i < 12 && (pool.len() as i32) < cfg.max_gprs {
             pool.push(regs[i] as i32)
             cs.push(saved[i] as u8)
             i += 1
@@ -134,7 +141,7 @@ fn build_fpr_pool(cfg: RegAllocConfig) -> (Vec[i32], Vec[u8]) {
     let mut pool = Vec[i32].new()
     let mut cs = Vec[u8].new()
     if cfg.arch == ARCH_ARM64 {
-        // Caller-saved d0..d7, d16..d30 first, then callee-saved d8..d15.
+        // Caller-saved d0..d7, d16..d29 first (d30 cycle scratch, d31 stage scratch), then callee-saved d8..d15.
         let mut r: i32 = 0
         while r <= 7 && (pool.len() as i32) < cfg.max_fprs {
             pool.push(r)
@@ -142,7 +149,7 @@ fn build_fpr_pool(cfg: RegAllocConfig) -> (Vec[i32], Vec[u8]) {
             r += 1
         }
         r = 16
-        while r <= 30 && (pool.len() as i32) < cfg.max_fprs {
+        while r <= 29 && (pool.len() as i32) < cfg.max_fprs {
             pool.push(r)
             cs.push(0)
             r += 1
@@ -154,8 +161,9 @@ fn build_fpr_pool(cfg: RegAllocConfig) -> (Vec[i32], Vec[u8]) {
             r += 1
         }
     } else {
+        // xmm0..xmm13 (xmm14 cycle scratch, xmm15 stage scratch).
         let mut r: i32 = 0
-        while r < cfg.max_fprs {
+        while r < cfg.max_fprs && r < 14 {
             pool.push(r)
             cs.push(0)
             r += 1
@@ -514,9 +522,11 @@ pub fn run_linear_scan_regalloc(mut g: SsaGraph, cfg: RegAllocConfig) -> RegAllo
         i += 1
     }
 
-    // 1. Linearize live nodes in RPO order and collect call-clobber program positions (P0-12).
+    // 1. Linearize live nodes in RPO order and collect call-clobber positions (P0-12, R2-P0-7).
+    //    Track JS `SSA_CALL` positions separately from non-call runtime helper clobber ops!
     let rpo = g.compute_rpo()
-    let mut call_positions = Vec[i32].new()
+    let mut js_call_positions = Vec[i32].new()
+    let mut rt_helper_positions = Vec[i32].new()
     let mut cur_pos: i32 = 0
     let mut ri = 0
     while ri < rpo.len() {
@@ -530,8 +540,10 @@ pub fn run_linear_scan_regalloc(mut g: SsaGraph, cfg: RegAllocConfig) -> RegAllo
             if !nv.dead {
                 let _ = node_pos.set(nid as i64, cur_pos)
                 extend_range(mut starts, mut ends, nid, cur_pos)
-                if is_call_clobber_op(nv.op) {
-                    call_positions.push(cur_pos)
+                if nv.op == SSA_CALL {
+                    js_call_positions.push(cur_pos)
+                } else if is_call_clobber_op(nv.op) {
+                    rt_helper_positions.push(cur_pos)
                 }
                 cur_pos += 2
             }
@@ -625,14 +637,28 @@ pub fn run_linear_scan_regalloc(mut g: SsaGraph, cfg: RegAllocConfig) -> RegAllo
             let init_loc = if c_flag { const_val_loc(node) } else { ValLoc.unassigned() }
             let mut crosses = false
             if !c_flag {
-                let cps = call_positions.as_slice()
+                // JS `SSA_CALL`: strictly live across call (`s < cp && e > cp`).
+                let jcps = js_call_positions.as_slice()
                 let mut ci = 0
-                while ci < cps.len() {
-                    if s < cps[ci] && e > cps[ci] {
+                while ci < jcps.len() {
+                    if s < jcps[ci] && e > jcps[ci] {
                         crosses = true
                         break
                     }
                     ci += 1
+                }
+                // Non-call runtime helpers (MaterializeObj, GenericBinary, etc.): live at or across (`s < cp && e >= cp`)
+                // so NO call-clobber StackMap ever roots a caller-saved GPR (R2-P0-7)!
+                if !crosses {
+                    let rcps = rt_helper_positions.as_slice()
+                    ci = 0
+                    while ci < rcps.len() {
+                        if s < rcps[ci] && e >= rcps[ci] {
+                            crosses = true
+                            break
+                        }
+                        ci += 1
+                    }
                 }
             }
             intervals.push(LiveInterval {
@@ -694,10 +720,18 @@ pub fn run_linear_scan_regalloc(mut g: SsaGraph, cfg: RegAllocConfig) -> RegAllo
                 let mut gc_gpr_mask: u64 = 0
                 let mut gc_spills = Vec[i32].new()
 
+                // For `SSA_CALL`, require strict `iv.end_pos > sp_pos` so consumed call args in
+                // caller-saved GPRs are NEVER rooted in the call's post-dispatch StackMap (R2-P0-7)!
+                let is_js_call = node.op == SSA_CALL
                 let mut k: i64 = 0
                 while k < intervals.len() {
                     let iv = intervals.as_slice()[k]
-                    if iv.is_gc_ref && iv.start_pos < sp_pos && iv.end_pos >= sp_pos {
+                    let live_at_sp = if is_js_call {
+                        iv.start_pos < sp_pos && iv.end_pos > sp_pos
+                    } else {
+                        iv.start_pos < sp_pos && iv.end_pos >= sp_pos
+                    }
+                    if iv.is_gc_ref && live_at_sp {
                         if iv.loc.kind == LOC_GPR && iv.loc.reg_or_slot >= 0 && iv.loc.reg_or_slot < 64 {
                             gc_gpr_mask = gc_gpr_mask | (1u64 << (iv.loc.reg_or_slot as u64))
                         } else if iv.loc.kind == LOC_SPILL {

@@ -1117,11 +1117,6 @@ impl SsaGraph {
         let mut u: i64 = 0
         while u < orig_nb {
             if self.bailed_out { return splits }
-            let u_succs = self.blocks.as_slice()[u].succs.clone()
-            if u_succs.len() <= 1 {
-                u += 1
-                continue
-            }
             let u_nlen = self.blocks.as_slice()[u].nodes.len()
             if u_nlen == 0 {
                 u += 1
@@ -1130,6 +1125,24 @@ impl SsaGraph {
             let term_id = self.blocks.as_slice()[u].nodes.as_slice()[u_nlen - 1]
             let term_op = self.nodes.as_slice()[term_id as i64].op
             if term_op != SSA_BRANCH {
+                u += 1
+                continue
+            }
+
+            // Normalize degenerate `SSA_BRANCH(cond, v, v)` with identical targets into `SSA_JUMP(v)`
+            // so lowering always emits its edge Phi copies (R2-P0-6)!
+            let t_arm = self.nodes.as_slice()[term_id as i64].aux_u32
+            let f_arm = self.nodes.as_slice()[term_id as i64].aux2_u32
+            if t_arm == f_arm {
+                self.nodes.as_mut_slice()[term_id as i64].op = SSA_JUMP
+                self.nodes.as_mut_slice()[term_id as i64].in0 = SSA_INVALID_NODE
+                self.nodes.as_mut_slice()[term_id as i64].aux2_u32 = 0
+                u += 1
+                continue
+            }
+
+            let u_succs = self.blocks.as_slice()[u].succs.clone()
+            if u_succs.len() <= 1 {
                 u += 1
                 continue
             }
