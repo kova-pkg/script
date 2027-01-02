@@ -30,7 +30,7 @@ import x.script.jit.{
 pub const T1_MAX_CODE_BYTES: i64 = 65536
 pub const T1_MAX_INSNS: i64 = 2048
 
-@derive(PartialEq, Eq, BitwiseCopy)
+@derive(BitwiseCopy)
 pub enum BaselineCompileError {
     AbiLayoutMismatch,
     FunctionTooLarge,
@@ -85,12 +85,12 @@ pub fn compile_baseline_image(
     let started_ns = monotonic_now_ns()
     let is_arm64 = target == Target.AArch64Darwin || target == Target.AArch64Linux
     let artifacts = if is_arm64 {
-        match emit_baseline_aarch64(func, target, entry_pc, is_osr, T1_MAX_CODE_BYTES) {
+        match emit_baseline_aarch64(func, constants.len(), target, entry_pc, is_osr, T1_MAX_CODE_BYTES) {
             Ok(move a) => move a,
             Err(e) => { return Err(BaselineCompileError.IsaEncodeFailed(e)) },
         }
     } else {
-        match emit_baseline_x86_64(func, target, entry_pc, is_osr, T1_MAX_CODE_BYTES) {
+        match emit_baseline_x86_64(func, constants.len(), target, entry_pc, is_osr, T1_MAX_CODE_BYTES) {
             Ok(move a) => move a,
             Err(e) => { return Err(BaselineCompileError.IsaEncodeFailed(e)) },
         }
@@ -128,6 +128,7 @@ pub fn compile_baseline_image(
         total_charged_bytes: 0,
         last_used_tick: 0,
         active_pins: 0,
+        active_pin_tokens: Vec[u64].new(),
         hit_count: 0,
         retired: false,
         contains_realm_pointers: false,
@@ -194,12 +195,12 @@ pub fn compile_publish_and_cache(
             return Err(BaselineCompileError.CacheRejected)
         },
     }
-    // Reclaim any W^X pages evicted by LRU during insertion.
+    // Reclaim any W^X pages evicted by LRU or superseded as duplicates during insertion.
     let retired = cache.take_retired_slots()
     let mut ri: i64 = 0
     while ri < retired.len() {
         let rs = retired.iter_get(ri)
-        let _ = slab.reclaim_slot(rs.slot_index, rs.generation)
+        let _ = slab.reclaim_slot_checked(rs.slab_id, rs.slot_index, rs.generation)
         ri += 1
     }
     return Ok(idx)

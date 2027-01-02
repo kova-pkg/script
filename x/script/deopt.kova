@@ -14,7 +14,7 @@ import value
 import std.collections.{Vec}
 
 /// Unified exit classification shared across T0, T1, and T2 (§2.3).
-@derive(PartialEq, Eq, BitwiseCopy)
+@derive(BitwiseCopy)
 pub enum NativeExitKind {
     Return,
     Throw,
@@ -26,7 +26,14 @@ pub enum NativeExitKind {
     RuntimeFallback,
 }
 
+impl PartialEq for NativeExitKind {
+    @no_suspend
+    pub fn eq(self, other: NativeExitKind) -> bool { return self.to_abi_code() == other.to_abi_code() }
+}
+impl Eq for NativeExitKind {}
+
 impl NativeExitKind {
+    @no_suspend
     pub fn from_abi_code(code: i64) -> NativeExitKind {
         if code == 0 { return NativeExitKind.Return }
         if code == 1 { return NativeExitKind.Throw }
@@ -38,6 +45,7 @@ impl NativeExitKind {
         return NativeExitKind.RuntimeFallback
     }
 
+    @no_suspend
     pub fn to_abi_code(self) -> i64 {
         return match self {
             NativeExitKind.Return => 0,
@@ -53,7 +61,7 @@ impl NativeExitKind {
 }
 
 /// Structured reason for a bailout or deoptimization exit.
-@derive(PartialEq, Eq, BitwiseCopy)
+@derive(BitwiseCopy)
 pub enum DeoptReason {
     None,
     TypeGuardFailed,
@@ -66,7 +74,14 @@ pub enum DeoptReason {
     ForcedDeopt,
 }
 
+impl PartialEq for DeoptReason {
+    @no_suspend
+    pub fn eq(self, other: DeoptReason) -> bool { return self.to_abi_code() == other.to_abi_code() }
+}
+impl Eq for DeoptReason {}
+
 impl DeoptReason {
+    @no_suspend
     pub fn from_abi_code(code: i64) -> DeoptReason {
         if code == 0 { return DeoptReason.None }
         if code == 1 { return DeoptReason.TypeGuardFailed }
@@ -79,6 +94,7 @@ impl DeoptReason {
         return DeoptReason.ForcedDeopt
     }
 
+    @no_suspend
     pub fn to_abi_code(self) -> i64 {
         return match self {
             DeoptReason.None => 0,
@@ -104,14 +120,24 @@ impl DeoptReason {
 }
 
 /// Distinguishes resuming *before* the failing KBC op vs *after* an already-committed effect.
-@derive(PartialEq, Eq, BitwiseCopy)
+@derive(BitwiseCopy)
 pub enum ResumeMode {
     BeforeOp,
     AfterOp,
 }
 
+impl PartialEq for ResumeMode {
+    @no_suspend
+    pub fn eq(self, other: ResumeMode) -> bool {
+        let a: i64 = match self { ResumeMode.BeforeOp => 0, ResumeMode.AfterOp => 1 }
+        let b: i64 = match other { ResumeMode.BeforeOp => 0, ResumeMode.AfterOp => 1 }
+        return a == b
+    }
+}
+impl Eq for ResumeMode {}
+
 /// Where a virtual register's live value resides at a deopt point.
-@derive(PartialEq, Eq, BitwiseCopy)
+@derive(BitwiseCopy)
 pub enum DeoptValueSource {
     CanonicalSlot(u16),
     I32ScalarReg(u8),
@@ -121,7 +147,7 @@ pub enum DeoptValueSource {
 }
 
 /// Materialization recipe for a single virtual register at a deopt exit.
-@derive(PartialEq, Eq, BitwiseCopy)
+@derive(BitwiseCopy)
 pub struct DeoptRegBinding {
     pub vreg: u16,
     pub source: DeoptValueSource,

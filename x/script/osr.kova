@@ -1,11 +1,15 @@
-//! Loop On-Stack Replacement (OSR) natural-loop discovery, entry planning, and
-//! runtime entry-guard validation (§2.9.3).
+//! Loop On-Stack Replacement (OSR) natural-loop discovery, dominance/irreducibility
+//! verification, backward fixed-point CFG liveness analysis, and runtime entry-guard
+//! validation (§2.9.3).
 //!
-//! Restricts OSR strictly to verified natural loop headers with:
-//! - Empty exception/disposal handler nesting inside the loop body.
-//! - Zero suspension (`yield`/`await`) or upvalue-mutation ops inside the loop body.
-//! - Statically computed live-in virtual register set at `header_pc`.
-//! - Explicit entry validation against canonical `ExecFrame` before entering native code.
+//! Restricts OSR strictly to verified single-entry natural loops where:
+//! - `header_pc` dominates every PC in the loop body (irreducible multi-entry loops
+//!   are deterministically rejected via reachability-without-header check from `pc = 0`).
+//! - Zero exception/disposal/iterator-close handlers, zero suspension ops (`yield`/`await`),
+//!   and zero upvalue operations inside the loop body.
+//! - Live-in virtual registers at `header_pc` are computed via exact backward
+//!   fixed-point CFG dataflow (`live_in[pc] = use[pc] | (union(live_in[succ]) \ def[pc])`)
+//!   covering every register read/write mask in `OpcodeDesc`.
 
 package x.script
 
@@ -14,8 +18,8 @@ import opcode
 import value
 import std.collections.{Vec}
 
-/// Discovered natural loop descriptor inside a `CompiledFunc`.
-@derive(PartialEq, Eq, BitwiseCopy)
+/// Discovered loop descriptor inside a `CompiledFunc`.
+@derive(BitwiseCopy)
 pub struct OsrLoopInfo {
     pub header_pc: i64,
     pub backedge_pc: i64,
@@ -23,11 +27,12 @@ pub struct OsrLoopInfo {
     pub has_try_handler: bool,
     pub has_suspend: bool,
     pub has_upval_ops: bool,
+    pub is_irreducible: bool,
     pub osr_eligible: bool,
 }
 
 /// Expected value representation for a live-in virtual register at OSR entry.
-@derive(PartialEq, Eq, BitwiseCopy)
+@derive(BitwiseCopy)
 pub enum OsrExpectedRepr {
     AnyTagged,
     Int32,
@@ -35,7 +40,7 @@ pub enum OsrExpectedRepr {
 }
 
 /// Single live-in virtual register required at a loop-header OSR entry point.
-@derive(PartialEq, Eq, BitwiseCopy)
+@derive(BitwiseCopy)
 pub struct OsrLiveInReg {
     pub vreg: u16,
     pub expected_repr: OsrExpectedRepr,
@@ -60,8 +65,87 @@ impl OsrEntryPlan {
     }
 }
 
+fn push_unique_pc(mut out: Vec[i64], target: i64, n: i64) -> void {
+    if target < 0 || target >= n {
+        return
+    }
+    let mut i: i64 = 0
+    while i < out.len() {
+        if out.iter_get(i) == target {
+            return
+        }
+        i += 1
+    }
+    out.push(target)
+}
+
+/// Enumerate all CFG successor PCs of instruction `ins` at `pc` inside a function of length `n`.
+fn collect_cfg_successors(ins: Instr, pc: i64, n: i64, mut out: Vec[i64]) -> void {
+    out.truncate(0)
+    if let Some(desc) = opcode_desc(ins.op) {
+        if (desc.cf_flags & CF_FALLTHROUGH) != 0 {
+            push_unique_pc(mut out, pc + 1, n)
+        }
+        if (desc.cf_flags & (CF_JUMP | CF_BRANCH)) != 0 {
+            push_unique_pc(mut out, ins.imm, n)
+        }
+        if ins.op == OP_PUSH_TRY {
+            if ins.b != NO_REG_U16 {
+                push_unique_pc(mut out, ins.b as i64, n)
+            }
+            if ins.c != NO_REG_U16 {
+                push_unique_pc(mut out, ins.c as i64, n)
+            }
+        }
+    }
+}
+
+/// Returns `true` if `header_pc` strictly dominates every PC in `(header_pc..=backedge_pc]`
+/// (i.e. NO path from entry `pc = 0` can reach `(header_pc..=backedge_pc]` bypassing `header_pc`).
+fn is_natural_single_entry_loop(code: []Instr, header_pc: i64, backedge_pc: i64) -> bool {
+    let n = code.len()
+    if header_pc < 0 || backedge_pc < header_pc || backedge_pc >= n {
+        return false
+    }
+    if header_pc == 0 {
+        return true
+    }
+
+    let mut visited = Vec[u8].with_capacity(n)
+    let mut i: i64 = 0
+    while i < n {
+        visited.push(0)
+        i += 1
+    }
+    let mut worklist = Vec[i64].with_capacity(n)
+    let _ = visited.set(0, 1)
+    worklist.push(0)
+
+    let mut succs = Vec[i64].with_capacity(4)
+    while let Some(cur) = worklist.pop() {
+        if cur == header_pc {
+            continue
+        }
+        collect_cfg_successors(code[cur], cur, n, mut succs)
+        let mut si: i64 = 0
+        while si < succs.len() {
+            let nxt = succs.iter_get(si)
+            if nxt > header_pc && nxt <= backedge_pc {
+                // Reached the loop body from entry without passing through header_pc -> irreducible!
+                return false
+            }
+            if nxt != header_pc && visited.iter_get(nxt) == 0 {
+                let _ = visited.set(nxt, 1)
+                worklist.push(nxt)
+            }
+            si += 1
+        }
+    }
+    return true
+}
+
 /// Scan verified bytecode in `func` to discover all natural loop headers targeted
-/// by backward branches or `OP_LOOP_BACKEDGE`.
+/// by backward branches or `OP_LOOP_BACKEDGE`, rejecting irreducible multi-entry loops.
 pub fn discover_natural_loops(func: CompiledFunc) -> Vec[OsrLoopInfo] {
     let mut loops = Vec[OsrLoopInfo].new()
     let code = func.code.as_slice()
@@ -72,7 +156,9 @@ pub fn discover_natural_loops(func: CompiledFunc) -> Vec[OsrLoopInfo] {
         let is_backedge = (ins.op == OP_LOOP_BACKEDGE ||
             ins.op == OP_JUMP ||
             ins.op == OP_JUMP_IF_FALSE ||
-            ins.op == OP_JUMP_IF_TRUE) && ins.imm >= 0 && ins.imm <= pc
+            ins.op == OP_JUMP_IF_TRUE ||
+            ins.op == OP_JUMP_IF_NULLISH ||
+            ins.op == OP_JUMP_IF_NOT_UNDEF) && ins.imm >= 0 && ins.imm <= pc
         if is_backedge {
             let header = ins.imm
             let mut has_try = false
@@ -84,7 +170,8 @@ pub fn discover_natural_loops(func: CompiledFunc) -> Vec[OsrLoopInfo] {
                 let body_ins = code[scan]
                 if body_ins.op == OP_PUSH_TRY || body_ins.op == OP_POP_TRY ||
                     body_ins.op == OP_END_FINALLY || body_ins.op == OP_JUMP_UNWIND ||
-                    body_ins.op == OP_PUSH_DISPOSE || body_ins.op == OP_RUN_DISPOSE {
+                    body_ins.op == OP_PUSH_DISPOSE || body_ins.op == OP_RUN_DISPOSE ||
+                    body_ins.op == OP_PUSH_ITER_CLOSE {
                     has_try = true
                 }
                 if body_ins.op == OP_YIELD || body_ins.op == OP_AWAIT {
@@ -95,12 +182,15 @@ pub fn discover_natural_loops(func: CompiledFunc) -> Vec[OsrLoopInfo] {
                     has_upv = true
                 }
                 if (body_ins.op == OP_JUMP_IF_FALSE || body_ins.op == OP_JUMP_IF_TRUE ||
+                    body_ins.op == OP_JUMP_IF_NULLISH || body_ins.op == OP_JUMP_IF_NOT_UNDEF ||
                     body_ins.op == OP_JUMP) && body_ins.imm > pc && body_ins.imm < n {
                     exit_pc = body_ins.imm
                 }
                 scan += 1
             }
-            let eligible = !has_try && !has_susp && !has_upv && !func.is_generator && !func.is_async
+            let single_entry = is_natural_single_entry_loop(code, header, pc)
+            let eligible = single_entry && !has_try && !has_susp && !has_upv &&
+                !func.is_generator && !func.is_async
             loops.push(OsrLoopInfo {
                 header_pc: header,
                 backedge_pc: pc,
@@ -108,6 +198,7 @@ pub fn discover_natural_loops(func: CompiledFunc) -> Vec[OsrLoopInfo] {
                 has_try_handler: has_try,
                 has_suspend: has_susp,
                 has_upval_ops: has_upv,
+                is_irreducible: !single_entry,
                 osr_eligible: eligible,
             })
         }
@@ -116,28 +207,90 @@ pub fn discover_natural_loops(func: CompiledFunc) -> Vec[OsrLoopInfo] {
     return move loops
 }
 
-fn mark_live_in(mut state: Vec[u8], reg: u16) -> void {
-    let idx = reg as i64
-    if idx >= 0 && idx < state.len() {
-        // state 0 = untouched, 1 = read before write (live-in), 2 = written before read
-        if state.iter_get(idx) == 0 {
-            let _ = state.set(idx, 1)
-        }
+fn bitset_set(mut bits: Vec[u64], words_per_pc: i64, pc: i64, reg: i64, rcount: i64) -> void {
+    if reg < 0 || reg >= rcount {
+        return
     }
+    let idx = pc * words_per_pc + (reg / 64)
+    let mask = (1 as u64) << ((reg % 64) as u64)
+    let cur = bits.iter_get(idx)
+    let _ = bits.set(idx, cur | mask)
 }
 
-fn mark_written(mut state: Vec[u8], reg: u16) -> void {
-    let idx = reg as i64
-    if idx >= 0 && idx < state.len() {
-        if state.iter_get(idx) == 0 {
-            let _ = state.set(idx, 2)
+fn bitset_test(bits: Vec[u64], words_per_pc: i64, pc: i64, reg: i64) -> bool {
+    let idx = pc * words_per_pc + (reg / 64)
+    let mask = (1 as u64) << ((reg % 64) as u64)
+    return (bits.iter_get(idx) & mask) != 0
+}
+
+fn populate_use_def_for_instr(
+    ins: Instr,
+    pc: i64,
+    rcount: i64,
+    words_per_pc: i64,
+    mut use_bits: Vec[u64],
+    mut def_bits: Vec[u64],
+) -> void {
+    let Some(desc) = opcode_desc(ins.op) else {
+        return
+    }
+    // Reads (covering every read mask & implicit call/method/spread range in OpcodeDesc).
+    if (desc.reg_reads_mask & REG_READ_A) != 0 {
+        bitset_set(mut use_bits, words_per_pc, pc, ins.a as i64, rcount)
+    }
+    if (desc.reg_reads_mask & REG_READ_B) != 0 {
+        bitset_set(mut use_bits, words_per_pc, pc, ins.b as i64, rcount)
+    }
+    if (desc.reg_reads_mask & REG_READ_C) != 0 {
+        bitset_set(mut use_bits, words_per_pc, pc, ins.c as i64, rcount)
+    }
+    if (desc.reg_reads_mask & REG_READ_B_PLUS_1) != 0 {
+        bitset_set(mut use_bits, words_per_pc, pc, (ins.b as i64) + 1, rcount)
+    }
+    if (desc.reg_reads_mask & REG_READ_B_OPT) != 0 && ins.b != NO_REG_U16 {
+        bitset_set(mut use_bits, words_per_pc, pc, ins.b as i64, rcount)
+    }
+    if (desc.reg_reads_mask & REG_READ_C_OPT) != 0 && ins.c != NO_REG_U16 {
+        bitset_set(mut use_bits, words_per_pc, pc, ins.c as i64, rcount)
+    }
+    if (desc.reg_reads_mask & REG_READ_CALL_RANGE) != 0 {
+        if desc.implicit_range_kind == RANGE_CALL_B_PLUS_C {
+            let start = ins.b as i64
+            let count = (ins.c as i64) + 1
+            let mut k: i64 = 0
+            while k < count {
+                bitset_set(mut use_bits, words_per_pc, pc, start + k, rcount)
+                k += 1
+            }
+        } else if desc.implicit_range_kind == RANGE_METHOD_B_PLUS_C_PLUS_1 {
+            let start = ins.b as i64
+            let count = (ins.c as i64) + 2
+            let mut k: i64 = 0
+            while k < count {
+                bitset_set(mut use_bits, words_per_pc, pc, start + k, rcount)
+                k += 1
+            }
+        } else if desc.implicit_range_kind == RANGE_SPREAD_B_PAIR {
+            bitset_set(mut use_bits, words_per_pc, pc, ins.b as i64, rcount)
+            bitset_set(mut use_bits, words_per_pc, pc, (ins.b as i64) + 1, rcount)
         }
+    }
+
+    // Writes.
+    if (desc.reg_writes_mask & REG_WRITE_A) != 0 {
+        bitset_set(mut def_bits, words_per_pc, pc, ins.a as i64, rcount)
+    }
+    if (desc.reg_writes_mask & REG_WRITE_B) != 0 {
+        bitset_set(mut def_bits, words_per_pc, pc, ins.b as i64, rcount)
+    }
+    if (desc.reg_writes_mask & REG_WRITE_C) != 0 {
+        bitset_set(mut def_bits, words_per_pc, pc, ins.c as i64, rcount)
     }
 }
 
 /// Build an `OsrEntryPlan` for natural loop header `header_pc` inside `func`.
-/// Computes exact live-in virtual registers via read-before-write analysis across
-/// `[header_pc..code.len())` so registers live across loop exit are also preserved.
+/// Computes exact live-in virtual registers via backward fixed-point CFG liveness
+/// (`live_in[pc] = use[pc] | (union(live_in[succ]) \ def[pc])`).
 pub fn build_osr_entry_plan(
     func: CompiledFunc,
     func_idx: u32,
@@ -160,52 +313,74 @@ pub fn build_osr_entry_plan(
         return None
     }
 
+    let code = func.code.as_slice()
+    let n = code.len()
     let rcount = func.reg_count as i64
-    let mut reg_state = Vec[u8].with_capacity(rcount)
+    if n <= 0 || rcount <= 0 {
+        return None
+    }
+
+    let words_per_pc = (rcount + 63) / 64
+    let total_words = n * words_per_pc
+    let mut use_bits = Vec[u64].with_capacity(total_words)
+    let mut def_bits = Vec[u64].with_capacity(total_words)
+    let mut live_in = Vec[u64].with_capacity(total_words)
     let mut i: i64 = 0
-    while i < rcount {
-        reg_state.push(0)
+    while i < total_words {
+        use_bits.push(0)
+        def_bits.push(0)
+        live_in.push(0)
         i += 1
     }
 
-    let code = func.code.as_slice()
-    let mut pc = header_pc
-    while pc < code.len() {
-        let ins = code[pc]
-        if let Some(desc) = opcode_desc(ins.op) {
-            // Reads happen before writes for each instruction.
-            if (desc.reg_reads_mask & REG_READ_A) != 0 {
-                mark_live_in(mut reg_state, ins.a)
-            }
-            if (desc.reg_reads_mask & REG_READ_B) != 0 {
-                mark_live_in(mut reg_state, ins.b)
-            }
-            if (desc.reg_reads_mask & REG_READ_C) != 0 {
-                mark_live_in(mut reg_state, ins.c)
-            }
-            if (desc.reg_writes_mask & REG_WRITE_A) != 0 {
-                mark_written(mut reg_state, ins.a)
-            }
-            if (desc.reg_writes_mask & REG_WRITE_B) != 0 {
-                mark_written(mut reg_state, ins.b)
-            }
-            if (desc.reg_writes_mask & REG_WRITE_C) != 0 {
-                mark_written(mut reg_state, ins.c)
-            }
-        }
+    let mut pc: i64 = 0
+    while pc < n {
+        populate_use_def_for_instr(code[pc], pc, rcount, words_per_pc, mut use_bits, mut def_bits)
         pc += 1
     }
 
+    // Backward fixed-point CFG liveness iteration.
+    let mut succs = Vec[i64].with_capacity(4)
+    let mut changed = true
+    while changed {
+        changed = false
+        pc = n - 1
+        while pc >= 0 {
+            collect_cfg_successors(code[pc], pc, n, mut succs)
+            let base = pc * words_per_pc
+            let mut w: i64 = 0
+            while w < words_per_pc {
+                let mut out_word: u64 = 0
+                let mut si: i64 = 0
+                while si < succs.len() {
+                    let s = succs.iter_get(si)
+                    out_word = out_word | live_in.iter_get(s * words_per_pc + w)
+                    si += 1
+                }
+                let u = use_bits.iter_get(base + w)
+                let d = def_bits.iter_get(base + w)
+                let new_word = u | (out_word & ~d)
+                let old_word = live_in.iter_get(base + w)
+                if new_word != old_word {
+                    let _ = live_in.set(base + w, new_word)
+                    changed = true
+                }
+                w += 1
+            }
+            pc -= 1
+        }
+    }
+
     let mut live_ins = Vec[OsrLiveInReg].new()
-    i = 0
-    while i < rcount {
-        if reg_state.iter_get(i) == 1 {
+    let mut r: i64 = 0
+    while r < rcount {
+        if bitset_test(live_in, words_per_pc, header_pc, r) {
             live_ins.push(OsrLiveInReg {
-                vreg: i as u16,
+                vreg: r as u16,
                 expected_repr: OsrExpectedRepr.AnyTagged,
             })
         }
-        i += 1
+        r += 1
     }
 
     return Some(OsrEntryPlan {

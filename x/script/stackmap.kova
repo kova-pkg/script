@@ -12,7 +12,7 @@ import value
 import std.collections.{Vec}
 
 /// Single KBC-PC <-> native code byte offset mapping record.
-@derive(PartialEq, Eq, BitwiseCopy)
+@derive(BitwiseCopy)
 pub struct PcMapEntry {
     pub native_offset: u32,
     pub kbc_pc: i64,
@@ -119,7 +119,7 @@ impl PcMap {
 }
 
 /// Physical storage location of a live GC-traceable `ScriptValue` at a safepoint.
-@derive(PartialEq, Eq, BitwiseCopy)
+@derive(BitwiseCopy)
 pub enum RootLocationKind {
     /// Canonical 16-byte `ScriptValue` slot in `ExecFrame` (`regs[slot]`).
     ExecFrameSlot(u16),
@@ -130,7 +130,7 @@ pub enum RootLocationKind {
 }
 
 /// Precise GC root descriptor for a single live virtual register at a safepoint.
-@derive(PartialEq, Eq, BitwiseCopy)
+@derive(BitwiseCopy)
 pub struct GcRootLocation {
     pub vreg: u16,
     pub loc: RootLocationKind,

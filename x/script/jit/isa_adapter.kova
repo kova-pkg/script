@@ -24,6 +24,10 @@ pub const JIT_MAX_SLAB_BYTES: i64 = 4 * 1024 * 1024
 
 extern "C" fn memcpy(dst: *mut u8, src: *const u8, count: usize) -> *mut u8
 
+@no_alloc
+@no_suspend
+extern "C" fn keel_resource_next_incarnation() -> u64
+
 @cfg(target_os: "macos", target_arch: "aarch64")
 @no_alloc
 @no_suspend
@@ -124,7 +128,7 @@ pub fn target_to_cache_id(target: Target) -> u32 {
 // Bounded non-executable code assembly buffer over `x.isa` L1 encoders & fixups
 // ============================================================================
 
-@derive(PartialEq, Eq, BitwiseCopy)
+@derive(BitwiseCopy)
 pub struct IsaLabel {
     pub id: u32,
 }
@@ -402,6 +406,20 @@ fn wx_platform_publish_copy(dest: u64, src_bytes: []u8, _page_bytes: i64) -> Res
     return Ok(void)
 }
 
+@cfg(target_os: "linux", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+fn wx_platform_sync_icache(dest: u64, count: i64) -> void {
+    let begin = unsafe { ptr.from_addr[*mut void](builtin.lossy_to[usize](dest)) }
+    let end = unsafe { ptr.from_addr[*mut void](builtin.lossy_to[usize](dest + builtin.lossy_to[u64](count))) }
+    unsafe { __clear_cache(begin, end) }
+}
+
+@cfg(target_os: "linux", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+fn wx_platform_sync_icache(_dest: u64, _count: i64) -> void {}
+
 @cfg(target_os: "linux")
 @no_alloc
 @no_suspend
@@ -417,6 +435,7 @@ fn wx_platform_publish_copy(dest: u64, src_bytes: []u8, page_bytes: i64) -> Resu
     if unsafe { mprotect(builtin.lossy_to[usize](dest), builtin.lossy_to[usize](page_bytes), 5) } != 0 {
         return Err(IsaError.PermissionDenied)
     }
+    wx_platform_sync_icache(dest, count)
     return Ok(void)
 }
 
@@ -466,7 +485,7 @@ fn wx_platform_free(base: u64, _bytes: i64) -> void {
     }
 }
 
-@derive(PartialEq, Eq, BitwiseCopy)
+@derive(BitwiseCopy)
 pub struct JitPublishedSlot {
     pub slab_id: u64,
     pub slot_index: i64,
@@ -518,8 +537,10 @@ impl JitWxSlab {
             page_used.push(0)
             i += 1
         }
+        let raw_slab_id = unsafe { keel_resource_next_incarnation() }
+        let slab_id: u64 = if raw_slab_id == 0 { 1 } else { raw_slab_id }
         return Ok(JitWxSlab {
-            slab_id: 1,
+            slab_id: slab_id,
             base_addr: base_addr,
             mapped_bytes: mapped_bytes,
             page_size: page_size,
@@ -591,14 +612,28 @@ impl JitWxSlab {
         }
         let gen = self.next_generation
         self.next_generation += 1
-        let slot_idx = self.slots.len()
-        self.slots.push(WxSlotMeta {
+        let meta = WxSlotMeta {
             occupied: true,
             start_page: start_page,
             page_count: needed_pages,
             generation: gen,
             code_len: len,
-        })
+        }
+        // Reuse an unoccupied slot metadata entry when available to prevent unbounded churn growth.
+        let mut slot_idx: i64 = -1
+        let mut si: i64 = 0
+        while si < self.slots.len() {
+            if !self.slots.iter_get(si).occupied {
+                let _ = self.slots.set(si, meta)
+                slot_idx = si
+                break
+            }
+            si += 1
+        }
+        if slot_idx < 0 {
+            slot_idx = self.slots.len()
+            self.slots.push(meta)
+        }
         self.used_bytes += run_bytes
         return Ok(JitPublishedSlot {
             slab_id: self.slab_id,
@@ -610,6 +645,14 @@ impl JitWxSlab {
             code_len: len,
             run_bytes: run_bytes,
         })
+    }
+
+    /// Reclaim pages of a retired slot verifying owning `slab_id`, `slot_index`, and `generation`.
+    pub fn reclaim_slot_checked(mut self, slab_id: u64, slot_index: i64, generation: u64) -> bool {
+        if slab_id == 0 || slab_id != self.slab_id {
+            return false
+        }
+        return self.reclaim_slot(slot_index, generation)
     }
 
     /// Reclaim pages of a retired slot once all active Realm pins have drained.
@@ -641,7 +684,7 @@ impl JitWxSlab {
         return true
     }
 
-    /// Release the underlying OS executable mapping (must be called after all pins drain).
+    /// Release the underlying OS executable mapping (idempotent; also invoked by `Drop`).
     pub fn destroy(mut self) -> void {
         if self.base_addr != 0 {
             wx_platform_free(self.base_addr, self.mapped_bytes)
@@ -649,6 +692,12 @@ impl JitWxSlab {
             self.mapped_bytes = 0
             self.used_bytes = 0
         }
+    }
+}
+
+impl Drop for JitWxSlab {
+    fn drop(move mut self) -> void {
+        self.destroy()
     }
 }
 

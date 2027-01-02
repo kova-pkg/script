@@ -3,7 +3,8 @@
 //! Enforces:
 //! - Three explicit execution policies: `InterpreterOnly`, `CacheOnly`, `Adaptive`.
 //! - Exact break-even admission rule `N_admit = ceil(2 * C / delta)` where
-//!   `delta = T * f * (1 - 1/S) - D` and `delta <= 0` strictly prohibits tiering.
+//!   `delta = T * f * (1 - 1/S) - D` and `delta <= 0` strictly prohibits tiering,
+//!   computed using overflow-free integer arithmetic across the full `i64` domain.
 //! - Separate entry and backedge hotness triggers:
 //!     * Tier-1 Baseline: entry=32, backedge=512
 //!     * Tier-2 Optimizing: entry=512, backedge=8192, min_type_samples=128, coverage>=95%
@@ -17,8 +18,50 @@ package x.script
 
 import std.collections.{Vec}
 
+const TIERING_MAX_I64: i64 = 9223372036854775807
+
+fn sat_mul_pos(a: i64, b: i64) -> i64 {
+    if a <= 0 || b <= 0 {
+        return 0
+    }
+    if a > TIERING_MAX_I64 / b {
+        return TIERING_MAX_I64
+    }
+    return a * b
+}
+
+fn sat_add_nonneg(a: i64, b: i64) -> i64 {
+    if a <= 0 {
+        return if b > 0 { b } else { 0 }
+    }
+    if b <= 0 {
+        return a
+    }
+    if a > TIERING_MAX_I64 - b {
+        return TIERING_MAX_I64
+    }
+    return a + b
+}
+
+/// Overflow-free integer ceiling division for positive `num > 0`, `den > 0`.
+fn ceil_div_pos(num: i64, den: i64) -> i64 {
+    return ((num - 1) / den) + 1
+}
+
+/// Overflow-free `floor((value * mul) / div)` for `value >= 0`, `mul >= 0`, `div > 0`.
+fn mul_div_floor_nonneg(value: i64, mul: i64, div: i64) -> i64 {
+    if value <= 0 || mul <= 0 || div <= 0 {
+        return 0
+    }
+    let q = value / div
+    let r = value % div
+    let hi = sat_mul_pos(q, mul)
+    let lo_num = sat_mul_pos(r, mul)
+    return sat_add_nonneg(hi, lo_num / div)
+}
+
 /// Execution policy governing dynamic JIT compilation and shared code cache reuse.
-@derive(PartialEq, Eq, BitwiseCopy)
+@derive(BitwiseCopy)
 pub enum TierPolicy {
     /// Strict sandbox / cold path: zero dynamic compilation, zero shared code execution.
     InterpreterOnly,
@@ -28,8 +71,23 @@ pub enum TierPolicy {
     Adaptive,
 }
 
+@no_suspend
+fn tier_policy_ord(p: TierPolicy) -> i64 {
+    return match p {
+        TierPolicy.InterpreterOnly => 0,
+        TierPolicy.CacheOnly => 1,
+        TierPolicy.Adaptive => 2,
+    }
+}
+
+impl PartialEq for TierPolicy {
+    @no_suspend
+    pub fn eq(self, other: TierPolicy) -> bool { return tier_policy_ord(self) == tier_policy_ord(other) }
+}
+impl Eq for TierPolicy {}
+
 /// Lifecycle state of a single compilable region (function or natural loop).
-@derive(PartialEq, Eq, BitwiseCopy)
+@derive(BitwiseCopy)
 pub enum ExecTier {
     Cold,
     T0Profile,
@@ -38,8 +96,25 @@ pub enum ExecTier {
     Cooldown,
 }
 
+@no_suspend
+fn exec_tier_ord(t: ExecTier) -> i64 {
+    return match t {
+        ExecTier.Cold => 0,
+        ExecTier.T0Profile => 1,
+        ExecTier.T1Baseline => 2,
+        ExecTier.T2Optimizing => 3,
+        ExecTier.Cooldown => 4,
+    }
+}
+
+impl PartialEq for ExecTier {
+    @no_suspend
+    pub fn eq(self, other: ExecTier) -> bool { return exec_tier_ord(self) == exec_tier_ord(other) }
+}
+impl Eq for ExecTier {}
+
 /// Reason a tier-up request was denied by the cost model or resource guardrails.
-@derive(PartialEq, Eq, BitwiseCopy)
+@derive(BitwiseCopy)
 pub enum TierDenyReason {
     PolicyDisallowsJit,
     PlatformUnsupported,
@@ -56,8 +131,33 @@ pub enum TierDenyReason {
     LowSpeculativeCoverage,
 }
 
+@no_suspend
+fn tier_deny_reason_ord(r: TierDenyReason) -> i64 {
+    return match r {
+        TierDenyReason.PolicyDisallowsJit => 0,
+        TierDenyReason.PlatformUnsupported => 1,
+        TierDenyReason.RegionTooLarge => 2,
+        TierDenyReason.UnsafeRecoveryRegion => 3,
+        TierDenyReason.NonPositiveSavings => 4,
+        TierDenyReason.InsufficientRemainingWork => 5,
+        TierDenyReason.CompileBudgetExhausted => 6,
+        TierDenyReason.CodeCacheBudgetExhausted => 7,
+        TierDenyReason.MetadataBudgetExhausted => 8,
+        TierDenyReason.CooldownLocked => 9,
+        TierDenyReason.RealmT2Banned => 10,
+        TierDenyReason.InsufficientProfileSamples => 11,
+        TierDenyReason.LowSpeculativeCoverage => 12,
+    }
+}
+
+impl PartialEq for TierDenyReason {
+    @no_suspend
+    pub fn eq(self, other: TierDenyReason) -> bool { return tier_deny_reason_ord(self) == tier_deny_reason_ord(other) }
+}
+impl Eq for TierDenyReason {}
+
 /// Action returned by `TieringController.evaluate_region`.
-@derive(PartialEq, Eq, BitwiseCopy)
+@derive(BitwiseCopy)
 pub enum TierDecision {
     Stay,
     BindCached,
@@ -67,14 +167,39 @@ pub enum TierDecision {
     Denied(TierDenyReason),
 }
 
+impl PartialEq for TierDecision {
+    @no_suspend
+    pub fn eq(self, other: TierDecision) -> bool {
+        return match self {
+            TierDecision.Stay => match other { TierDecision.Stay => true, _ => false },
+            TierDecision.BindCached => match other { TierDecision.BindCached => true, _ => false },
+            TierDecision.CompileT1(a) => match other { TierDecision.CompileT1(b) => a == b, _ => false },
+            TierDecision.CompileT2(a) => match other { TierDecision.CompileT2(b) => a == b, _ => false },
+            TierDecision.CooldownActive(a) => match other { TierDecision.CooldownActive(b) => a == b, _ => false },
+            TierDecision.Denied(a) => match other { TierDecision.Denied(b) => a == b, _ => false },
+        }
+    }
+}
+impl Eq for TierDecision {}
+
 /// Separate failure categories per §2.5.7 so benign IC misses or budget bailouts
 /// never falsely trigger semantic deopt storm cooldown.
-@derive(PartialEq, Eq, BitwiseCopy)
+@derive(BitwiseCopy)
 pub enum DeoptCategory {
     SemanticGuard,
     IcMiss,
     CompileBudget,
 }
+
+impl PartialEq for DeoptCategory {
+    @no_suspend
+    pub fn eq(self, other: DeoptCategory) -> bool {
+        let a: i64 = match self { DeoptCategory.SemanticGuard => 0, DeoptCategory.IcMiss => 1, DeoptCategory.CompileBudget => 2 }
+        let b: i64 = match other { DeoptCategory.SemanticGuard => 0, DeoptCategory.IcMiss => 1, DeoptCategory.CompileBudget => 2 }
+        return a == b
+    }
+}
+impl Eq for DeoptCategory {}
 
 /// Tunable cost-model and budget parameters with canonical §2.5.2–§2.5.3 defaults.
 @derive(BitwiseCopy)
@@ -170,7 +295,7 @@ pub struct RemainingWorkEstimate {
     pub unit_time_ns: i64,
     /// Optimizable fraction of `unit_time_ns` in percent (0..=100, e.g. 60).
     pub optimizable_pct: i64,
-    /// Expected per-unit guard / exit overhead in nanoseconds (`D`).
+    /// Expected per-unit guard / exit overhead in nanoseconds (`D`, clamped >= 0).
     pub guard_overhead_ns: i64,
     /// Known verifiable remaining iterations/invocations (<= 0 if unknown).
     pub known_remaining_units: i64,
@@ -196,14 +321,16 @@ impl RemainingWorkEstimate {
         if self.remaining_fuel > 0 && raw > self.remaining_fuel {
             raw = self.remaining_fuel
         }
-        let after_compile = raw - self.units_during_compile
+        let deduct = if self.units_during_compile > 0 { self.units_during_compile } else { 0 }
+        let after_compile = raw - deduct
         return if after_compile > 0 { after_compile } else { 0 }
     }
 }
 
 /// Compute exact net per-unit time saving `delta = T * f * (1 - 1/S) - D` in nanoseconds.
 ///
-/// Uses integer floor division to remain conservative (never overestimates savings).
+/// Uses overflow-free floor arithmetic and clamps negative `guard_overhead_ns` to 0
+/// so callers cannot fabricate artificial savings.
 pub fn compute_net_saving_ns(
     unit_time_ns: i64,
     optimizable_pct: i64,
@@ -211,17 +338,19 @@ pub fn compute_net_saving_ns(
     speedup_den: i64,
     guard_overhead_ns: i64,
 ) -> i64 {
+    let guard = if guard_overhead_ns > 0 { guard_overhead_ns } else { 0 }
     if unit_time_ns <= 0 || optimizable_pct <= 0 || speedup_num <= speedup_den || speedup_den <= 0 {
-        return -guard_overhead_ns
+        return -guard
     }
     let clamped_pct = if optimizable_pct > 100 { 100 } else { optimizable_pct }
-    // T * (pct / 100) * ((S_num - S_den) / S_num)
-    let opt_time = (unit_time_ns * clamped_pct) / 100
-    let saved = (opt_time * (speedup_num - speedup_den)) / speedup_num
-    return saved - guard_overhead_ns
+    let opt_time = mul_div_floor_nonneg(unit_time_ns, clamped_pct, 100)
+    let saved = mul_div_floor_nonneg(opt_time, speedup_num - speedup_den, speedup_num)
+    return saved - guard
 }
 
 /// Compute incremental T1 -> T2 net saving `T * f * (1/S1 - 1/S2) - D` in nanoseconds.
+///
+/// Enforces positive denominators (`s1_den > 0 && s2_den > 0`) and overflow-free scaling.
 pub fn compute_t1_to_t2_saving_ns(
     t0_unit_time_ns: i64,
     optimizable_pct: i64,
@@ -231,22 +360,23 @@ pub fn compute_t1_to_t2_saving_ns(
     s2_den: i64,
     guard_overhead_ns: i64,
 ) -> i64 {
-    if t0_unit_time_ns <= 0 || optimizable_pct <= 0 || s1_num <= 0 || s2_num <= 0 {
-        return -guard_overhead_ns
+    let guard = if guard_overhead_ns > 0 { guard_overhead_ns } else { 0 }
+    if t0_unit_time_ns <= 0 || optimizable_pct <= 0 || s1_num <= 0 || s1_den <= 0 || s2_num <= 0 || s2_den <= 0 {
+        return -guard
     }
     let clamped_pct = if optimizable_pct > 100 { 100 } else { optimizable_pct }
-    // (1/S1 - 1/S2) = (s1_den * s2_num - s2_den * s1_num) / (s1_num * s2_num)
-    let num = s1_den * s2_num - s2_den * s1_num
-    let den = s1_num * s2_num
-    if num <= 0 || den <= 0 {
-        return -guard_overhead_ns
+    let opt_time = mul_div_floor_nonneg(t0_unit_time_ns, clamped_pct, 100)
+    // Compute T*f*(1/S1) and T*f*(1/S2) separately to prevent `s1_num * s2_num` overflow.
+    let t1_part = mul_div_floor_nonneg(opt_time, s1_den, s1_num)
+    let t2_part = mul_div_floor_nonneg(opt_time, s2_den, s2_num)
+    if t1_part <= t2_part {
+        return -guard
     }
-    let opt_time = (t0_unit_time_ns * clamped_pct) / 100
-    let saved = (opt_time * num) / den
-    return saved - guard_overhead_ns
+    let saved = t1_part - t2_part
+    return saved - guard
 }
 
-/// Exact integer ceiling break-even `N_BE = ceil(C / delta)`.
+/// Overflow-free exact integer ceiling break-even `N_BE = ceil(C / delta)`.
 /// Returns `None` when `delta <= 0` (tiering strictly prohibited).
 pub fn compute_breakeven_n(compile_cost_ns: i64, delta_ns: i64) -> Option[i64] {
     if delta_ns <= 0 {
@@ -255,10 +385,10 @@ pub fn compute_breakeven_n(compile_cost_ns: i64, delta_ns: i64) -> Option[i64] {
     if compile_cost_ns <= 0 {
         return Some(1)
     }
-    return Some((compile_cost_ns + delta_ns - 1) / delta_ns)
+    return Some(ceil_div_pos(compile_cost_ns, delta_ns))
 }
 
-/// Exact integer ceiling admission threshold `N_admit = ceil(safety_factor * C / delta)`.
+/// Overflow-free exact integer ceiling admission threshold `N_admit = ceil(safety_factor * C / delta)`.
 /// With `safety_factor = 2`, computes `ceil(2 * C / delta)` per §2.5.1.
 pub fn compute_admit_n(compile_cost_ns: i64, delta_ns: i64, safety_factor: i64) -> Option[i64] {
     if delta_ns <= 0 || safety_factor <= 0 {
@@ -267,8 +397,8 @@ pub fn compute_admit_n(compile_cost_ns: i64, delta_ns: i64, safety_factor: i64) 
     if compile_cost_ns <= 0 {
         return Some(1)
     }
-    let target_cost = compile_cost_ns * safety_factor
-    return Some((target_cost + delta_ns - 1) / delta_ns)
+    let target_cost = sat_mul_pos(compile_cost_ns, safety_factor)
+    return Some(ceil_div_pos(target_cost, delta_ns))
 }
 
 /// Per-region tiering telemetry and deopt-storm state.
@@ -337,10 +467,10 @@ impl RegionTierState {
     }
 
     pub fn spec_coverage_pct(self) -> i64 {
-        if self.spec_total <= 0 {
+        if self.spec_total <= 0 || self.spec_hits <= 0 {
             return 0
         }
-        return (self.spec_hits * 100) / self.spec_total
+        return mul_div_floor_nonneg(self.spec_hits, 100, self.spec_total)
     }
 }
 
@@ -409,19 +539,19 @@ impl TieringController {
             return
         }
         let mut r = self.regions.iter_get(region_id)
-        r.total_region_events += 1
+        r.total_region_events = sat_add_nonneg(r.total_region_events, 1)
         if r.tier == ExecTier.Cold {
             r.tier = ExecTier.T0Profile
         }
         if is_backedge {
-            r.backedge_count += 1
+            r.backedge_count = sat_add_nonneg(r.backedge_count, 1)
             if r.tier == ExecTier.T1Baseline {
-                r.t1_backedge_count += 1
+                r.t1_backedge_count = sat_add_nonneg(r.t1_backedge_count, 1)
             }
         } else {
-            r.entry_count += 1
+            r.entry_count = sat_add_nonneg(r.entry_count, 1)
             if r.tier == ExecTier.T1Baseline {
-                r.t1_entry_count += 1
+                r.t1_entry_count = sat_add_nonneg(r.t1_entry_count, 1)
             }
         }
         if r.cooldown_remaining > 0 {
@@ -446,13 +576,13 @@ impl TieringController {
             return
         }
         let mut r = self.regions.iter_get(region_id)
-        r.total_region_events += count
+        r.total_region_events = sat_add_nonneg(r.total_region_events, count)
         if r.tier == ExecTier.Cold {
             r.tier = ExecTier.T0Profile
         }
-        r.backedge_count += count
+        r.backedge_count = sat_add_nonneg(r.backedge_count, count)
         if r.tier == ExecTier.T1Baseline {
-            r.t1_backedge_count += count
+            r.t1_backedge_count = sat_add_nonneg(r.t1_backedge_count, count)
         }
         if r.cooldown_remaining > 0 {
             if count >= r.cooldown_remaining {
@@ -472,10 +602,10 @@ impl TieringController {
             return
         }
         let mut r = self.regions.iter_get(region_id)
-        r.type_samples += 1
-        r.spec_total += 1
+        r.type_samples = sat_add_nonneg(r.type_samples, 1)
+        r.spec_total = sat_add_nonneg(r.spec_total, 1)
         if spec_hit {
-            r.spec_hits += 1
+            r.spec_hits = sat_add_nonneg(r.spec_hits, 1)
         }
         let _ = self.regions.set(region_id, r)
     }
@@ -508,12 +638,12 @@ impl TieringController {
         let mut r = self.regions.iter_get(region_id)
         match category {
             DeoptCategory.IcMiss => {
-                r.ic_miss_count += 1
+                r.ic_miss_count = sat_add_nonneg(r.ic_miss_count, 1)
                 let _ = self.regions.set(region_id, r)
                 return
             },
             DeoptCategory.CompileBudget => {
-                r.compile_budget_bailouts += 1
+                r.compile_budget_bailouts = sat_add_nonneg(r.compile_budget_bailouts, 1)
                 let _ = self.regions.set(region_id, r)
                 return
             },
@@ -521,7 +651,7 @@ impl TieringController {
         }
 
         // Semantic guard failure: track within rolling 1,024-event window.
-        r.total_semantic_deopts += 1
+        r.total_semantic_deopts = sat_add_nonneg(r.total_semantic_deopts, 1)
         if r.total_region_events - r.window_start_event > self.params.deopt_storm_window_events {
             r.window_start_event = r.total_region_events
             r.window_semantic_deopts = 0
@@ -539,15 +669,14 @@ impl TieringController {
         // 3 failures within window -> disable offending speculation & trigger exponential cooldown.
         if r.window_semantic_deopts >= self.params.deopt_storm_disable_count {
             r.disabled_spec_mask = r.disabled_spec_mask | reason_bit
+            let max_cd = if self.params.cooldown_max_events > 0 { self.params.cooldown_max_events } else { 131072 }
+            let init_cd = if self.params.cooldown_initial_events > 0 { self.params.cooldown_initial_events } else { 8192 }
             let next_cd = if r.current_cooldown_len <= 0 {
-                self.params.cooldown_initial_events
+                if init_cd > max_cd { max_cd } else { init_cd }
+            } else if r.current_cooldown_len >= max_cd / 2 {
+                max_cd
             } else {
-                let doubled = r.current_cooldown_len * 2
-                if doubled > self.params.cooldown_max_events {
-                    self.params.cooldown_max_events
-                } else {
-                    doubled
-                }
+                r.current_cooldown_len * 2
             }
             r.current_cooldown_len = next_cd
             r.cooldown_remaining = next_cd
@@ -564,13 +693,16 @@ impl TieringController {
     }
 
     pub fn has_compile_budget(self, needed_us: i64, needed_code_bytes: i64, needed_meta_bytes: i64) -> Option[TierDenyReason] {
-        if self.compile_cpu_used_us + needed_us > self.params.max_total_compile_budget_us {
+        if needed_us < 0 || self.compile_cpu_used_us > self.params.max_total_compile_budget_us ||
+            needed_us > self.params.max_total_compile_budget_us - self.compile_cpu_used_us {
             return Some(TierDenyReason.CompileBudgetExhausted)
         }
-        if self.code_cache_used_bytes + needed_code_bytes > self.params.max_code_cache_bytes {
+        if needed_code_bytes < 0 || self.code_cache_used_bytes > self.params.max_code_cache_bytes ||
+            needed_code_bytes > self.params.max_code_cache_bytes - self.code_cache_used_bytes {
             return Some(TierDenyReason.CodeCacheBudgetExhausted)
         }
-        if self.metadata_used_bytes + needed_meta_bytes > self.params.max_metadata_bytes {
+        if needed_meta_bytes < 0 || self.metadata_used_bytes > self.params.max_metadata_bytes ||
+            needed_meta_bytes > self.params.max_metadata_bytes - self.metadata_used_bytes {
             return Some(TierDenyReason.MetadataBudgetExhausted)
         }
         return None
@@ -588,13 +720,17 @@ impl TieringController {
     }
 
     pub fn release_cache_bytes(mut self, code_bytes: i64, meta_bytes: i64) -> void {
-        self.code_cache_used_bytes -= code_bytes
-        if self.code_cache_used_bytes < 0 {
-            self.code_cache_used_bytes = 0
+        if code_bytes > 0 {
+            self.code_cache_used_bytes -= code_bytes
+            if self.code_cache_used_bytes < 0 {
+                self.code_cache_used_bytes = 0
+            }
         }
-        self.metadata_used_bytes -= meta_bytes
-        if self.metadata_used_bytes < 0 {
-            self.metadata_used_bytes = 0
+        if meta_bytes > 0 {
+            self.metadata_used_bytes -= meta_bytes
+            if self.metadata_used_bytes < 0 {
+                self.metadata_used_bytes = 0
+            }
         }
     }
 
@@ -658,11 +794,8 @@ impl TieringController {
                 self.params.t1_speedup_den,
                 work.guard_overhead_ns,
             )
-            let Some(n_admit) = compute_admit_n(
-                self.params.t1_compile_cost_us * 1000,
-                delta_ns,
-                self.params.admit_safety_factor,
-            ) else {
+            let cost_ns = sat_mul_pos(self.params.t1_compile_cost_us, 1000)
+            let Some(n_admit) = compute_admit_n(cost_ns, delta_ns, self.params.admit_safety_factor) else {
                 return TierDecision.Denied(TierDenyReason.NonPositiveSavings)
             }
             let remaining = work.effective_remaining_units()
@@ -708,11 +841,8 @@ impl TieringController {
                 self.params.t2_speedup_den,
                 work.guard_overhead_ns,
             )
-            let Some(n_admit) = compute_admit_n(
-                self.params.t2_compile_cost_us * 1000,
-                delta_ns,
-                self.params.admit_safety_factor,
-            ) else {
+            let cost_ns = sat_mul_pos(self.params.t2_compile_cost_us, 1000)
+            let Some(n_admit) = compute_admit_n(cost_ns, delta_ns, self.params.admit_safety_factor) else {
                 return TierDecision.Denied(TierDenyReason.NonPositiveSavings)
             }
             let remaining = work.effective_remaining_units()
