@@ -1,5 +1,13 @@
 //! Machine-Op Lowering (ready to emit through `kova_isa` L1/L2/L3) & Full
 //! End-to-End T2 GraalVM-Inspired Optimizing JIT Pipeline Driver (§2.8–§2.12).
+//!
+//! Soundness guarantees (P0-11, P0-12):
+//! - Splits all CFG critical edges before register allocation so `SSA_BRANCH`
+//!   never directly targets a multi-pred Phi block.
+//! - True parallel-copy scheduling for Phi edges: topological ordering +
+//!   reserved scratch register (`x16`/`d31` on ARM64, `r15`/`xmm15` on x86_64)
+//!   to break swap cycles and stage spill-to-spill / imm-to-spill moves.
+//! - Patches `StackMapEntry.code_offset` by unique `ssa_node_id` (not `fs_id`).
 
 package x.script.jit.optimizing
 
@@ -37,6 +45,9 @@ pub const MOP_FMAX: u8 = 19
 pub const MOP_IMUL_I32: u8 = 20
 pub const MOP_CMP_I32: u8 = 21
 pub const MOP_CMP_F64: u8 = 22
+pub const MOP_IS_NULLISH: u8 = 23
+pub const MOP_IS_NOT_UNDEF: u8 = 24
+pub const MOP_CMP_CALLEE: u8 = 25
 pub const MOP_GUARD_TAG: u8 = 30
 pub const MOP_GUARD_SHAPE: u8 = 31
 pub const MOP_GUARD_ASSUMPTION: u8 = 32
@@ -45,6 +56,7 @@ pub const MOP_UNBOX_I32: u8 = 34
 pub const MOP_BOX_I32: u8 = 35
 pub const MOP_UNBOX_F64: u8 = 36
 pub const MOP_BOX_F64: u8 = 37
+pub const MOP_GUARD_CALLEE: u8 = 38
 pub const MOP_LDR_SLOT: u8 = 40
 pub const MOP_STR_SLOT: u8 = 41
 pub const MOP_LDR_ELEM: u8 = 42
@@ -54,6 +66,7 @@ pub const MOP_RT_MATERIALIZE_OBJ: u8 = 45
 pub const MOP_RT_ALLOC_OBJ: u8 = 46
 pub const MOP_RT_CALL: u8 = 47
 pub const MOP_RT_GENERIC_BIN: u8 = 48
+pub const MOP_RT_GET_ENV: u8 = 49
 pub const MOP_SAFEPOINT_POLL: u8 = 50
 pub const MOP_DEOPT_STUB: u8 = 51
 pub const MOP_B_COND: u8 = 52
@@ -114,32 +127,34 @@ impl LoweredCode {
 fn mop_encoded_size(arch: u8, op: u8) -> i32 {
     if op == MOP_LABEL { return 0 }
     if arch == ARCH_ARM64 {
-        // ARM64 fixed 4-byte instruction encodings (multi-instruction macro ops sized accurately).
-        if op == MOP_GUARD_TAG || op == MOP_GUARD_SHAPE || op == MOP_GUARD_RANGE || op == MOP_GUARD_ASSUMPTION {
-            return 8 // cmp + b.ne deopt_stub
+        if op == MOP_GUARD_TAG || op == MOP_GUARD_SHAPE || op == MOP_GUARD_RANGE ||
+           op == MOP_GUARD_ASSUMPTION || op == MOP_GUARD_CALLEE {
+            return 8
         }
         if op == MOP_ADD_I32_OVF || op == MOP_SUB_I32_OVF {
-            return 8 // adds/subs + b.vs deopt_stub
+            return 8
         }
         if op == MOP_MUL_I32_OVF {
-            return 12 // smull + cmp + b.ne deopt_stub
+            return 12
         }
         if op == MOP_SAFEPOINT_POLL {
-            return 12 // ldr fuel + subs + b.le safepoint_slow
+            return 12
         }
-        if op == MOP_RT_MATERIALIZE_OBJ || op == MOP_RT_ALLOC_OBJ || op == MOP_RT_CALL || op == MOP_RT_GENERIC_BIN {
-            return 16 // ABI marshaling + blr runtime_helper
+        if op == MOP_RT_MATERIALIZE_OBJ || op == MOP_RT_ALLOC_OBJ || op == MOP_RT_CALL ||
+           op == MOP_RT_GENERIC_BIN || op == MOP_RT_GET_ENV {
+            return 16
         }
         if op == MOP_DEOPT_STUB {
-            return 8 // mov x0, #fs_id + b deopt_trampoline
+            return 8
         }
         return 4
     }
-    // x86_64 conservative instruction sizing.
-    if op == MOP_RT_MATERIALIZE_OBJ || op == MOP_RT_ALLOC_OBJ || op == MOP_RT_CALL || op == MOP_RT_GENERIC_BIN {
+    if op == MOP_RT_MATERIALIZE_OBJ || op == MOP_RT_ALLOC_OBJ || op == MOP_RT_CALL ||
+       op == MOP_RT_GENERIC_BIN || op == MOP_RT_GET_ENV {
         return 14
     }
-    if op == MOP_GUARD_TAG || op == MOP_GUARD_SHAPE || op == MOP_GUARD_RANGE || op == MOP_GUARD_ASSUMPTION {
+    if op == MOP_GUARD_TAG || op == MOP_GUARD_SHAPE || op == MOP_GUARD_RANGE ||
+       op == MOP_GUARD_ASSUMPTION || op == MOP_GUARD_CALLEE {
         return 9
     }
     if op == MOP_SAFEPOINT_POLL {
@@ -187,7 +202,161 @@ fn emit_mop(
     return cur_off + mop_encoded_size(arch, op)
 }
 
-/// Emit parallel Phi edge copies required when jumping from `from_blk` to `to_blk`.
+fn scratch_gpr_loc(arch: u8) -> ValLoc {
+    return if arch == ARCH_ARM64 { ValLoc.gpr(ARM64_SCRATCH_GPR) } else { ValLoc.gpr(X86_64_SCRATCH_GPR) }
+}
+
+fn scratch_fpr_loc(arch: u8) -> ValLoc {
+    return if arch == ARCH_ARM64 { ValLoc.fpr(ARM64_SCRATCH_FPR) } else { ValLoc.fpr(X86_64_SCRATCH_FPR) }
+}
+
+fn is_imm_loc(loc: ValLoc) -> bool {
+    return loc.kind == LOC_CONST_I32 || loc.kind == LOC_CONST_F64 ||
+        loc.kind == LOC_CONST_BOOL || loc.kind == LOC_CONST_TAGGED
+}
+
+/// Emit a single legal move `dst <- src`, automatically staging spill-to-spill or
+/// immediate-to-spill transfers through the architecture's reserved scratch register (P0-11).
+fn emit_staged_move(
+    arch: u8,
+    dst: ValLoc,
+    src: ValLoc,
+    mut ops: Vec[MachineOp],
+    mut pc_map: Vec[PcMapEntry],
+    cur_off_in: i32,
+    pc: i32,
+) -> i32 {
+    let mut cur_off = cur_off_in
+    if dst.same_storage(src) {
+        return cur_off
+    }
+    let sgpr = scratch_gpr_loc(arch)
+    let sfpr = scratch_fpr_loc(arch)
+
+    if is_imm_loc(src) {
+        let imm_op = if src.kind == LOC_CONST_F64 { MOP_FMOV_IMM } else { MOP_MOV_IMM }
+        if dst.kind == LOC_SPILL {
+            let tmp = if src.kind == LOC_CONST_F64 { sfpr } else { sgpr }
+            cur_off = emit_mop(mut ops, mut pc_map, cur_off, arch, imm_op, tmp, ValLoc.unassigned(), ValLoc.unassigned(), 0, 0, src.imm_i64, SSA_INVALID_FS, pc)
+            cur_off = emit_mop(mut ops, mut pc_map, cur_off, arch, MOP_STORE_SPILL, dst, tmp, ValLoc.unassigned(), 0, 0, 0, SSA_INVALID_FS, pc)
+        } else {
+            cur_off = emit_mop(mut ops, mut pc_map, cur_off, arch, imm_op, dst, ValLoc.unassigned(), ValLoc.unassigned(), 0, 0, src.imm_i64, SSA_INVALID_FS, pc)
+        }
+        return cur_off
+    }
+    if dst.kind == LOC_SPILL && src.kind == LOC_SPILL {
+        // Stage spill-to-spill through scratch GPR (never emit memory-to-memory!).
+        cur_off = emit_mop(mut ops, mut pc_map, cur_off, arch, MOP_LOAD_SPILL, sgpr, src, ValLoc.unassigned(), 0, 0, 0, SSA_INVALID_FS, pc)
+        cur_off = emit_mop(mut ops, mut pc_map, cur_off, arch, MOP_STORE_SPILL, dst, sgpr, ValLoc.unassigned(), 0, 0, 0, SSA_INVALID_FS, pc)
+        return cur_off
+    }
+    if dst.kind == LOC_SPILL {
+        return emit_mop(mut ops, mut pc_map, cur_off, arch, MOP_STORE_SPILL, dst, src, ValLoc.unassigned(), 0, 0, 0, SSA_INVALID_FS, pc)
+    }
+    if src.kind == LOC_SPILL {
+        return emit_mop(mut ops, mut pc_map, cur_off, arch, MOP_LOAD_SPILL, dst, src, ValLoc.unassigned(), 0, 0, 0, SSA_INVALID_FS, pc)
+    }
+    return emit_mop(mut ops, mut pc_map, cur_off, arch, MOP_MOV_REG, dst, src, ValLoc.unassigned(), 0, 0, 0, SSA_INVALID_FS, pc)
+}
+
+@derive(BitwiseCopy)
+pub struct ParallelCopyPair {
+    pub dst: ValLoc,
+    pub src: ValLoc,
+    pub done: bool,
+}
+
+/// Schedule a set of simultaneous `(dst <- src)` parallel copies into sequential
+/// machine moves without clobbering live sources, breaking swap cycles via the
+/// architecture's reserved scratch register (Rideau-Serpette-Leroy, P0-11).
+pub fn schedule_parallel_copies(
+    arch: u8,
+    mut pairs: Vec[ParallelCopyPair],
+    mut ops: Vec[MachineOp],
+    mut pc_map: Vec[PcMapEntry],
+    cur_off_in: i32,
+    pc: i32,
+) -> i32 {
+    let mut cur_off = cur_off_in
+    let n = pairs.len()
+    let mut remaining: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let p = pairs.as_slice()[i]
+        if p.dst.same_storage(p.src) {
+            let _ = pairs.set(i, ParallelCopyPair { dst: p.dst, src: p.src, done: true })
+        } else if !p.done {
+            remaining += 1
+        }
+        i += 1
+    }
+
+    let mut guard = 0
+    while remaining > 0 && guard < (n * 4 + 16) {
+        guard += 1
+        // 1. Find a pending copy whose `dst` is NOT read as `src` by any OTHER pending copy.
+        let mut ready_idx: i64 = -1
+        i = 0
+        while i < n {
+            let p = pairs.as_slice()[i]
+            if !p.done {
+                let mut dst_is_needed = false
+                let mut j: i64 = 0
+                while j < n {
+                    if j != i {
+                        let q = pairs.as_slice()[j]
+                        if !q.done && q.src.same_storage(p.dst) {
+                            dst_is_needed = true
+                            break
+                        }
+                    }
+                    j += 1
+                }
+                if !dst_is_needed {
+                    ready_idx = i
+                    break
+                }
+            }
+            i += 1
+        }
+
+        if ready_idx >= 0 {
+            let p = pairs.as_slice()[ready_idx]
+            cur_off = emit_staged_move(arch, p.dst, p.src, mut ops, mut pc_map, cur_off, pc)
+            let _ = pairs.set(ready_idx, ParallelCopyPair { dst: p.dst, src: p.src, done: true })
+            remaining -= 1
+        } else {
+            // 2. All remaining copies form permutation cycle(s) (e.g., x0 <- x1, x1 <- x0)!
+            //    Save the first cycle element's `src` into the reserved scratch register and
+            //    redirect all pending reads of `src` to `scratch`.
+            let mut cyc_idx: i64 = -1
+            i = 0
+            while i < n {
+                if !pairs.as_slice()[i].done {
+                    cyc_idx = i
+                    break
+                }
+                i += 1
+            }
+            if cyc_idx < 0 { break }
+            let saved_src = pairs.as_slice()[cyc_idx].src
+            let scratch = if saved_src.kind == LOC_FPR { scratch_fpr_loc(arch) } else { scratch_gpr_loc(arch) }
+            cur_off = emit_staged_move(arch, scratch, saved_src, mut ops, mut pc_map, cur_off, pc)
+            i = 0
+            while i < n {
+                let q = pairs.as_slice()[i]
+                if !q.done && q.src.same_storage(saved_src) {
+                    let _ = pairs.set(i, ParallelCopyPair { dst: q.dst, src: scratch, done: false })
+                }
+                i += 1
+            }
+        }
+    }
+
+    return cur_off
+}
+
+/// Emit cycle-safe parallel Phi edge copies for edge `from_blk -> to_blk` (P0-11).
 fn emit_phi_edge_copies(
     g: SsaGraph,
     ra: RegAllocResult,
@@ -198,10 +367,10 @@ fn emit_phi_edge_copies(
     cur_off_in: i32,
     pc: i32,
 ) -> i32 {
-    let mut cur_off = cur_off_in
     if to_blk < 0 || (to_blk as i64) >= g.blocks.len() {
-        return cur_off
+        return cur_off_in
     }
+    let mut pairs = Vec[ParallelCopyPair].new()
     let tnodes = g.blocks.as_slice()[to_blk as i64].nodes.as_slice()
     let mut ni = 0
     while ni < tnodes.len() {
@@ -216,21 +385,8 @@ fn emit_phi_edge_copies(
                 if ppreds[pi] == from_blk {
                     let src_nid = pex[pi]
                     let src_loc = ra.loc_of(src_nid)
-                    if dst_loc.kind != LOC_UNASSIGNED && src_loc.kind != LOC_UNASSIGNED {
-                        let same_loc = dst_loc.kind == src_loc.kind && dst_loc.reg_or_slot == src_loc.reg_or_slot
-                        if !same_loc {
-                            if src_loc.kind == LOC_CONST_I32 || src_loc.kind == LOC_CONST_BOOL || src_loc.kind == LOC_CONST_TAGGED {
-                                cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_MOV_IMM, dst_loc, ValLoc.unassigned(), ValLoc.unassigned(), 0, 0, src_loc.imm_i64, SSA_INVALID_FS, pc)
-                            } else if src_loc.kind == LOC_CONST_F64 {
-                                cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_FMOV_IMM, dst_loc, ValLoc.unassigned(), ValLoc.unassigned(), 0, 0, src_loc.imm_i64, SSA_INVALID_FS, pc)
-                            } else if dst_loc.kind == LOC_SPILL {
-                                cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_STORE_SPILL, dst_loc, src_loc, ValLoc.unassigned(), 0, 0, 0, SSA_INVALID_FS, pc)
-                            } else if src_loc.kind == LOC_SPILL {
-                                cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_LOAD_SPILL, dst_loc, src_loc, ValLoc.unassigned(), 0, 0, 0, SSA_INVALID_FS, pc)
-                            } else {
-                                cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_MOV_REG, dst_loc, src_loc, ValLoc.unassigned(), 0, 0, 0, SSA_INVALID_FS, pc)
-                            }
-                        }
+                    if dst_loc.kind != LOC_UNASSIGNED && src_loc.kind != LOC_UNASSIGNED && !dst_loc.same_storage(src_loc) {
+                        pairs.push(ParallelCopyPair { dst: dst_loc, src: src_loc, done: false })
                     }
                     break
                 }
@@ -239,12 +395,15 @@ fn emit_phi_edge_copies(
         }
         ni += 1
     }
-    return cur_off
+    if pairs.len() == 0 {
+        return cur_off_in
+    }
+    return schedule_parallel_copies(ra.arch, mut pairs, mut ops, mut pc_map, cur_off_in, pc)
 }
 
 /// Lower a register-allocated `SsaGraph` into a flat machine-op stream ready for
-/// `kova_isa` L1/L2 encoding, resolving exact StackMap native byte offsets and
-/// emitting out-of-line Deopt exit stubs.
+/// `kova_isa` L1/L2 encoding, resolving exact node-keyed StackMap byte offsets
+/// and emitting out-of-line Deopt exit stubs (P0-11, P0-12).
 pub fn lower_to_machine_ops(g: SsaGraph, mut ra: RegAllocResult) -> LoweredCode {
     let mut ops = Vec[MachineOp].with_capacity(g.nodes.len() * 2)
     let mut pc_map = Vec[PcMapEntry].new()
@@ -279,17 +438,14 @@ pub fn lower_to_machine_ops(g: SsaGraph, mut ra: RegAllocResult) -> LoweredCode 
             let fs_id = node.fs_id
             let pc = node.kbc_pc
 
-            // Patch exact byte offset into StackMapTable if this op is a safepoint.
-            if fs_id >= 0 {
-                if let Some(sm_idx) = ra.stackmaps.find_by_fs(fs_id) {
-                    ra.stackmaps.entries.as_mut_slice()[sm_idx].code_offset = cur_off
-                }
+            // Patch exact byte offset into StackMapTable keyed by unique `ssa_node_id` (P0-12)!
+            if let Some(sm_idx) = ra.stackmaps.find_by_node(nid) {
+                ra.stackmaps.entries.as_mut_slice()[sm_idx].code_offset = cur_off
             }
 
-            // Track required Deopt stubs for guarding / overflowing / deopting ops.
             if fs_id >= 0 && (op == SSA_GUARD_TAG || op == SSA_GUARD_SHAPE || op == SSA_GUARD_ASSUMPTION ||
-                              op == SSA_GUARD_RANGE || op == SSA_ADD_I32_OVF || op == SSA_SUB_I32_OVF ||
-                              op == SSA_MUL_I32_OVF || op == SSA_DEOPT) {
+                              op == SSA_GUARD_RANGE || op == SSA_GUARD_CALLEE || op == SSA_ADD_I32_OVF ||
+                              op == SSA_SUB_I32_OVF || op == SSA_MUL_I32_OVF || op == SSA_DEOPT) {
                 if deopt_fs_seen.get_copy(fs_id as i64) == None {
                     let _ = deopt_fs_seen.insert(fs_id as i64, 1)
                     deopt_fs_list.push(fs_id)
@@ -297,6 +453,7 @@ pub fn lower_to_machine_ops(g: SsaGraph, mut ra: RegAllocResult) -> LoweredCode 
                                  else if op == SSA_GUARD_SHAPE { DEOPT_SHAPE_GUARD }
                                  else if op == SSA_GUARD_ASSUMPTION { DEOPT_ASSUMPTION_INVALID }
                                  else if op == SSA_GUARD_RANGE { DEOPT_RANGE_CHECK }
+                                 else if op == SSA_GUARD_CALLEE { DEOPT_CALL_TARGET_MISMATCH }
                                  else if op == SSA_DEOPT { node.aux_u32 }
                                  else { DEOPT_OVERFLOW_I32 }
                     deopt_reasons.push(reason)
@@ -329,6 +486,12 @@ pub fn lower_to_machine_ops(g: SsaGraph, mut ra: RegAllocResult) -> LoweredCode 
                 cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_CMP_I32, dst, s0, s1, node.aux_u32, 0, 0, SSA_INVALID_FS, pc)
             } else if op == SSA_CMP_F64 {
                 cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_CMP_F64, dst, s0, s1, node.aux_u32, 0, 0, SSA_INVALID_FS, pc)
+            } else if op == SSA_IS_NULLISH {
+                cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_IS_NULLISH, dst, s0, ValLoc.unassigned(), 0, 0, 0, SSA_INVALID_FS, pc)
+            } else if op == SSA_IS_NOT_UNDEF {
+                cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_IS_NOT_UNDEF, dst, s0, ValLoc.unassigned(), 0, 0, 0, SSA_INVALID_FS, pc)
+            } else if op == SSA_CMP_CALLEE {
+                cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_CMP_CALLEE, dst, s0, ValLoc.unassigned(), node.aux_u32, node.aux2_u32, 0, SSA_INVALID_FS, pc)
             } else if op == SSA_GUARD_TAG {
                 cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_GUARD_TAG, dst, s0, ValLoc.unassigned(), node.aux_u32, 0, 0, fs_id, pc)
             } else if op == SSA_GUARD_SHAPE {
@@ -337,6 +500,8 @@ pub fn lower_to_machine_ops(g: SsaGraph, mut ra: RegAllocResult) -> LoweredCode 
                 cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_GUARD_ASSUMPTION, ValLoc.unassigned(), ValLoc.unassigned(), ValLoc.unassigned(), node.aux_u32, node.aux2_u32, node.imm_i64, fs_id, pc)
             } else if op == SSA_GUARD_RANGE {
                 cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_GUARD_RANGE, ValLoc.unassigned(), s0, s1, 0, 0, 0, fs_id, pc)
+            } else if op == SSA_GUARD_CALLEE {
+                cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_GUARD_CALLEE, ValLoc.unassigned(), s0, ValLoc.unassigned(), node.aux_u32, node.aux2_u32, 0, fs_id, pc)
             } else if op == SSA_UNBOX_I32 {
                 cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_UNBOX_I32, dst, s0, ValLoc.unassigned(), 0, 0, 0, fs_id, pc)
             } else if op == SSA_BOX_I32 {
@@ -345,6 +510,8 @@ pub fn lower_to_machine_ops(g: SsaGraph, mut ra: RegAllocResult) -> LoweredCode 
                 cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_UNBOX_F64, dst, s0, ValLoc.unassigned(), 0, 0, 0, fs_id, pc)
             } else if op == SSA_BOX_F64 {
                 cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_BOX_F64, dst, s0, ValLoc.unassigned(), 0, 0, 0, SSA_INVALID_FS, pc)
+            } else if op == SSA_GET_GLOBAL || op == SSA_GET_THIS || op == SSA_GET_UPVAL {
+                cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_RT_GET_ENV, dst, ValLoc.unassigned(), ValLoc.unassigned(), op as u32, node.aux_u32, node.imm_i64, fs_id, pc)
             } else if op == SSA_LOAD_FIELD || op == SSA_LOAD_SLOT {
                 cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_LDR_SLOT, dst, s0, ValLoc.unassigned(), node.aux_u32, node.aux2_u32, 0, fs_id, pc)
             } else if op == SSA_STORE_FIELD || op == SSA_STORE_SLOT {
@@ -360,7 +527,7 @@ pub fn lower_to_machine_ops(g: SsaGraph, mut ra: RegAllocResult) -> LoweredCode 
             } else if op == SSA_ALLOC_VIRTUAL_OBJ || op == SSA_ALLOC_CLOSURE {
                 cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_RT_ALLOC_OBJ, dst, ValLoc.unassigned(), ValLoc.unassigned(), node.aux_u32, node.aux2_u32, 0, fs_id, pc)
             } else if op == SSA_CALL {
-                cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_RT_CALL, dst, s0, ValLoc.unassigned(), node.aux_u32, node.aux2_u32, ex_len, fs_id, pc)
+                cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_RT_CALL, dst, s0, s1, node.aux_u32, node.aux2_u32, ex_len, fs_id, pc)
             } else if op == SSA_GENERIC_BINARY || op == SSA_GENERIC_UNARY {
                 cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_RT_GENERIC_BIN, dst, s0, s1, node.aux_u32, 0, 0, fs_id, pc)
             } else if op == SSA_SAFEPOINT_POLL {
@@ -372,10 +539,8 @@ pub fn lower_to_machine_ops(g: SsaGraph, mut ra: RegAllocResult) -> LoweredCode 
                 cur_off = emit_phi_edge_copies(g, ra, bid, target_blk, mut ops, mut pc_map, cur_off, pc)
                 cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_B, ValLoc.unassigned(), ValLoc.unassigned(), ValLoc.unassigned(), node.aux_u32, 0, 0, SSA_INVALID_FS, pc)
             } else if op == SSA_BRANCH {
-                let true_blk = node.aux_u32 as i32
-                let false_blk = node.aux2_u32 as i32
-                cur_off = emit_phi_edge_copies(g, ra, bid, true_blk, mut ops, mut pc_map, cur_off, pc)
-                cur_off = emit_phi_edge_copies(g, ra, bid, false_blk, mut ops, mut pc_map, cur_off, pc)
+                // Critical edges are split BEFORE regalloc/lowering so neither arm of SSA_BRANCH
+                // targets a multi-pred Phi block (P0-11: never emit both-arm Phi copies unconditionally!).
                 cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_B_COND, ValLoc.unassigned(), s0, ValLoc.unassigned(), node.aux_u32, node.aux2_u32, 0, SSA_INVALID_FS, pc)
             } else if op == SSA_RETURN {
                 cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_RET, ValLoc.unassigned(), s0, ValLoc.unassigned(), 0, 0, 0, SSA_INVALID_FS, pc)
@@ -386,7 +551,6 @@ pub fn lower_to_machine_ops(g: SsaGraph, mut ra: RegAllocResult) -> LoweredCode 
         ri += 1
     }
 
-    // Emit out-of-line Deopt exit stubs at the tail of the code buffer.
     let mut deopt_stubs = Vec[DeoptStubEntry].with_capacity(deopt_fs_list.len())
     let mut di = 0
     while di < deopt_fs_list.len() {
@@ -402,7 +566,7 @@ pub fn lower_to_machine_ops(g: SsaGraph, mut ra: RegAllocResult) -> LoweredCode 
         di += 1
     }
 
-    // 16-byte aligned stack spill frame size (required by both ARM64 AAPCS64 and SysV x86_64).
+    // 16-byte aligned stack spill frame size (ARM64 AAPCS64 & SysV x86_64).
     let raw_spill_bytes = ra.spill_slot_count * 8
     let aligned_spill_bytes = ((raw_spill_bytes + 15) / 16) * 16
 
@@ -477,11 +641,7 @@ impl T2CompiledUnit {
     }
 }
 
-/// Compile a verified KBC function through the full P2 + P3a GraalVM-inspired pipeline:
-/// KBC -> Compact SSA -> Inlining + Builtin PE -> Specialization (Unboxing, Shape Hoisting,
-/// BCE, Load/Store Forwarding, GVN/CSE/DCE) -> Partial Escape Analysis & Scalar Replacement
-/// -> Post-PEA Scalar Cleanup -> Strict IR Verification -> Linear-Scan RegAlloc + StackMaps
-/// -> Machine-Op Lowering.
+/// Compile a verified KBC function through the full P2 + P3a GraalVM-inspired pipeline.
 pub fn compile_kbc_t2(
     func: CompiledFunc,
     constants: Vec[ScriptValue],
@@ -513,7 +673,6 @@ pub fn compile_kbc_t2(
         PeaStats.zero()
     }
 
-    // Post-PEA scalar cleanup: fold/unbox/DCE newly exposed scalar values from eliminated objects!
     if opts.enable_pea && opts.enable_specialize && pea_stats.allocs_analyzed > 0 {
         let post_stats = run_specialize(mut g, feedback)
         spec_stats.ops_specialized_i32 += post_stats.ops_specialized_i32
@@ -533,6 +692,9 @@ pub fn compile_kbc_t2(
         spec_stats.dce_killed += post_stats.dce_killed
         spec_stats.assumptions_anchored += post_stats.assumptions_anchored
     }
+
+    // Split any remaining critical edges BEFORE RegAlloc & Lowering (P0-11)!
+    let _ = g.split_critical_edges()
 
     if let Err(err) = g.verify() {
         return Err("post-opt SSA verify failed: " + err)

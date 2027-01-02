@@ -2,9 +2,13 @@
 //!
 //! Lowers `x.script.CompiledFunc` + `FeedbackProfile` into a bounded `SsaGraph`
 //! with:
-//! - Basic-block CFG discovery and explicit Loop Preheader insertion
-//! - Braun et al. (2013) on-the-fly SSA construction (sealed blocks + Phi placement + trivial Phi elimination)
-//! - Initial `FrameState` snapshots captured at every KBC PC (both pre-op and post-op where needed)
+//! - Reachable basic-block CFG discovery (pruning unreachable blocks before Phi sealing — P1-3)
+//! - Exact backward KBC register liveness (all regs live at THROW/unsupported op — P0-6)
+//! - Braun et al. (2013) on-the-fly SSA construction with iterative lookup (no 64-depth
+//!   truncation), `phi_redirect` resolution + cascading trivial-Phi cleanup (P0-6)
+//! - Exact nullish/not-undef branch predicates, `OP_GET_UPVAL(ins.b)` / `OP_GET_GLOBAL` /
+//!   `OP_GET_THIS` runtime ops, `OP_NEW_ARR` (`VOBJ_ARRAY`), `OP_CALL_METHOD` `this` receiver,
+//!   and per-block entry/exit + per-PC FrameState snapshots (P0-1, P0-6, P0-10, P1-4).
 
 package x.script.jit.optimizing
 
@@ -31,8 +35,10 @@ struct IncompletePhi {
 }
 
 struct SsaBuilderState {
-    // Flattened (block_id * reg_count + vreg) -> node_id
+    // Flattened (block_id << 16 | vreg) -> node_id
     defs: HashMap[i64, i64],
+    // Redirect map for eliminated trivial Phis so st.defs never returns a dead Phi (P0-6).
+    phi_redirect: HashMap[i64, i64],
     sealed: Vec[u8],
     incomplete_phis: Vec[IncompletePhi],
     reg_count: i64,
@@ -42,6 +48,7 @@ impl SsaBuilderState {
     fn new(reg_count: i64) -> SsaBuilderState {
         return SsaBuilderState {
             defs: HashMap[i64, i64].with_capacity(128),
+            phi_redirect: HashMap[i64, i64].with_capacity(32),
             sealed: Vec[u8].with_capacity(32),
             incomplete_phis: Vec[IncompletePhi].new(),
             reg_count: reg_count,
@@ -58,12 +65,32 @@ impl SsaBuilderState {
         return ((block_id as i64) << 16) | (vreg as i64)
     }
 
+    fn resolve_val(self, val_id: i32) -> i32 {
+        let mut cur = val_id
+        let mut steps = 0
+        while cur >= 0 && steps < 1024 {
+            if let Some(next) = self.phi_redirect.get_copy(cur as i64) {
+                let n32 = next as i32
+                if n32 == cur { break }
+                cur = n32
+                steps += 1
+            } else {
+                break
+            }
+        }
+        return cur
+    }
+
     fn write_var(mut self, block_id: i32, vreg: u16, val_id: i32) -> void {
-        let _ = self.defs.insert(self.def_key(block_id, vreg), val_id as i64)
+        let r = self.resolve_val(val_id)
+        let _ = self.defs.insert(self.def_key(block_id, vreg), r as i64)
     }
 
     fn read_var_local(self, block_id: i32, vreg: u16) -> i32 {
-        return (self.defs.get_copy(self.def_key(block_id, vreg)) ?? -1) as i32
+        if let Some(v) = self.defs.get_copy(self.def_key(block_id, vreg)) {
+            return self.resolve_val(v as i32)
+        }
+        return SSA_INVALID_NODE
     }
 
     fn is_sealed(self, block_id: i32) -> bool {
@@ -79,100 +106,186 @@ impl SsaBuilderState {
     }
 }
 
-fn try_remove_trivial_phi(mut g: SsaGraph, phi_id: i32) -> i32 {
-    let inputs = g.nodes.as_slice()[phi_id as i64].extra_inputs.as_slice()
-    let mut same: i32 = SSA_INVALID_NODE
-    let mut i = 0
-    while i < inputs.len() {
-        let op = inputs[i]
-        if op == same || op == phi_id {
-            i += 1
+/// Remove a trivial Phi and cascade via worklist to any Phi users that become
+/// trivial, updating `st.phi_redirect` so no stale dead Phi is ever returned (P0-6).
+fn try_remove_trivial_phi(mut g: SsaGraph, mut st: SsaBuilderState, start_phi: i32) -> i32 {
+    if start_phi < 0 || (start_phi as i64) >= g.nodes.len() {
+        return start_phi
+    }
+    let mut work = Vec[i32].new()
+    work.push(start_phi)
+    let mut final_result = start_phi
+
+    while work.len() > 0 {
+        let phi_id = work.pop() ?? SSA_INVALID_NODE
+        if phi_id < 0 || (phi_id as i64) >= g.nodes.len() { continue }
+        if g.nodes.as_slice()[phi_id as i64].dead || g.nodes.as_slice()[phi_id as i64].op != SSA_PHI {
             continue
         }
-        if same != SSA_INVALID_NODE {
-            return phi_id
+        let inputs = g.nodes.as_slice()[phi_id as i64].extra_inputs.as_slice()
+        let mut same: i32 = SSA_INVALID_NODE
+        let mut trivial = true
+        let mut i = 0
+        while i < inputs.len() {
+            let op = st.resolve_val(inputs[i])
+            if op == same || op == phi_id {
+                i += 1
+                continue
+            }
+            if same != SSA_INVALID_NODE {
+                trivial = false
+                break
+            }
+            same = op
+            i += 1
         }
-        same = op
-        i += 1
+        if !trivial {
+            continue
+        }
+        if same == SSA_INVALID_NODE {
+            let blk = g.nodes.as_slice()[phi_id as i64].block_id
+            let pc = g.nodes.as_slice()[phi_id as i64].kbc_pc
+            same = g.insert_after_phis(blk, SSA_CONST_TAGGED, TY_ANY, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, TAG_UNDEFINED as u32, 0, 0, SSA_INVALID_FS, pc)
+            if same < 0 { return SSA_INVALID_NODE }
+        }
+
+        // Record Phi users of `phi_id` BEFORE replacing uses so we can cascade.
+        let mut phi_users = Vec[i32].new()
+        let mut u: i64 = 0
+        while u < g.nodes.len() {
+            if u != (phi_id as i64) && !g.nodes.as_slice()[u].dead && g.nodes.as_slice()[u].op == SSA_PHI {
+                let ex = g.nodes.as_slice()[u].extra_inputs.as_slice()
+                let mut ej = 0
+                while ej < ex.len() {
+                    if ex[ej] == phi_id {
+                        phi_users.push(u as i32)
+                        break
+                    }
+                    ej += 1
+                }
+            }
+            u += 1
+        }
+
+        let _ = st.phi_redirect.insert(phi_id as i64, same as i64)
+        g.replace_all_uses(phi_id, same)
+        g.kill_node(phi_id)
+        if phi_id == start_phi {
+            final_result = same
+        }
+
+        let mut pu = 0
+        while pu < phi_users.len() {
+            work.push(phi_users.as_slice()[pu])
+            pu += 1
+        }
     }
-    if same == SSA_INVALID_NODE {
-        // Unreachable / undefined value
-        let blk = g.nodes.as_slice()[phi_id as i64].block_id
-        let pc = g.nodes.as_slice()[phi_id as i64].kbc_pc
-        same = g.insert_after_phis(blk, SSA_CONST_TAGGED, TY_ANY, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, TAG_UNDEFINED as u32, 0, 0, SSA_INVALID_FS, pc)
-    }
-    g.replace_all_uses(phi_id, same)
-    g.kill_node(phi_id)
-    return same
+
+    return st.resolve_val(final_result)
 }
 
-fn read_var_rec(mut g: SsaGraph, mut st: SsaBuilderState, block_id: i32, vreg: u16, depth: i32) -> i32 {
-    let local = st.read_var_local(block_id, vreg)
-    if local != SSA_INVALID_NODE {
-        return local
-    }
-    if depth > 64 {
-        return g.insert_after_phis(block_id, SSA_CONST_TAGGED, TY_ANY, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, TAG_UNDEFINED as u32, 0, 0, SSA_INVALID_FS, 0)
-    }
-    let pc = g.blocks.as_slice()[block_id as i64].kbc_start_pc
-    let preds = g.blocks.as_slice()[block_id as i64].preds.clone()
-
-    if !st.is_sealed(block_id) {
-        let phi = g.insert_phi(block_id, TY_ANY, vreg as u32, pc)
-        st.write_var(block_id, vreg, phi)
-        st.incomplete_phis.push(IncompletePhi { block_id: block_id, vreg: vreg, phi_id: phi })
-        return phi
+/// Iterative Braun et al. SSA variable lookup (no 64-depth truncation that
+/// fabricates `TAG_UNDEFINED` on long linear CFGs — P0-6).
+fn read_var_iter(mut g: SsaGraph, mut st: SsaBuilderState, start_block: i32, vreg: u16) -> i32 {
+    let local0 = st.read_var_local(start_block, vreg)
+    if local0 != SSA_INVALID_NODE {
+        return local0
     }
 
-    if preds.len() == 0 {
-        let undef = g.insert_after_phis(block_id, SSA_CONST_TAGGED, TY_ANY, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, TAG_UNDEFINED as u32, 0, 0, SSA_INVALID_FS, pc)
-        st.write_var(block_id, vreg, undef)
-        return undef
+    // Walk up single-predecessor sealed chains iteratively until we hit a local def,
+    // an unsealed block, a multi-pred merge block, or the entry block.
+    let mut chain = Vec[i32].new()
+    let mut cur = start_block
+    let mut resolved_val: i32 = SSA_INVALID_NODE
+    let mut guard = 0
+    while guard <= SSA_MAX_BLOCKS {
+        guard += 1
+        let loc = st.read_var_local(cur, vreg)
+        if loc != SSA_INVALID_NODE {
+            resolved_val = loc
+            break
+        }
+        let pc = g.blocks.as_slice()[cur as i64].kbc_start_pc
+        if !st.is_sealed(cur) {
+            let phi = g.insert_phi(cur, TY_ANY, vreg as u32, pc)
+            if phi < 0 { return SSA_INVALID_NODE }
+            st.write_var(cur, vreg, phi)
+            st.incomplete_phis.push(IncompletePhi { block_id: cur, vreg: vreg, phi_id: phi })
+            resolved_val = phi
+            break
+        }
+        let pred_cnt = g.blocks.as_slice()[cur as i64].preds.len()
+        if pred_cnt == 0 {
+            let undef = g.insert_after_phis(cur, SSA_CONST_TAGGED, TY_ANY, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, TAG_UNDEFINED as u32, 0, 0, SSA_INVALID_FS, pc)
+            if undef < 0 { return SSA_INVALID_NODE }
+            st.write_var(cur, vreg, undef)
+            resolved_val = undef
+            break
+        }
+        if pred_cnt == 1 {
+            let p0 = g.blocks.as_slice()[cur as i64].preds.as_slice()[0]
+            if p0 == cur {
+                let phi = g.insert_phi(cur, TY_ANY, vreg as u32, pc)
+                if phi < 0 { return SSA_INVALID_NODE }
+                st.write_var(cur, vreg, phi)
+                g.add_phi_operand(phi, cur, phi)
+                resolved_val = try_remove_trivial_phi(mut g, mut st, phi)
+                st.write_var(cur, vreg, resolved_val)
+                break
+            }
+            chain.push(cur)
+            cur = p0
+            continue
+        }
+
+        // Sealed multi-predecessor merge block: insert Phi first (breaks cycles!), then populate.
+        let preds = g.blocks.as_slice()[cur as i64].preds.clone()
+        let phi = g.insert_phi(cur, TY_ANY, vreg as u32, pc)
+        if phi < 0 { return SSA_INVALID_NODE }
+        st.write_var(cur, vreg, phi)
+        let mut pi = 0
+        while pi < preds.len() {
+            let p = preds.as_slice()[pi]
+            let pv = read_var_iter(mut g, mut st, p, vreg)
+            if pv < 0 { return SSA_INVALID_NODE }
+            g.add_phi_operand(phi, p, pv)
+            pi += 1
+        }
+        resolved_val = try_remove_trivial_phi(mut g, mut st, phi)
+        st.write_var(cur, vreg, resolved_val)
+        break
     }
 
-    if preds.len() == 1 {
-        let val = read_var_rec(mut g, mut st, preds.as_slice()[0], vreg, depth + 1)
-        st.write_var(block_id, vreg, val)
-        return val
+    // Memoize along the single-predecessor chain.
+    let final_v = st.resolve_val(resolved_val)
+    let mut ci = 0
+    while ci < chain.len() {
+        st.write_var(chain.as_slice()[ci], vreg, final_v)
+        ci += 1
     }
-
-    // Break cycles before recursing into predecessors (Braun et al. §2.2).
-    let phi = g.insert_phi(block_id, TY_ANY, vreg as u32, pc)
-    st.write_var(block_id, vreg, phi)
-    let mut pi = 0
-    while pi < preds.len() {
-        let p = preds.as_slice()[pi]
-        let pv = read_var_rec(mut g, mut st, p, vreg, depth + 1)
-        g.add_phi_operand(phi, p, pv)
-        pi += 1
-    }
-    let resolved = try_remove_trivial_phi(mut g, phi)
-    if resolved != phi {
-        st.write_var(block_id, vreg, resolved)
-    }
-    return resolved
+    return final_v
 }
 
 fn seal_block(mut g: SsaGraph, mut st: SsaBuilderState, block_id: i32) -> void {
-    if st.is_sealed(block_id) { return }
+    if st.is_sealed(block_id) || g.bailed_out { return }
     st.mark_sealed(block_id)
     let preds = g.blocks.as_slice()[block_id as i64].preds.clone()
     let mut i = 0
     while i < st.incomplete_phis.len() {
+        if g.bailed_out { return }
         let inc = st.incomplete_phis.as_slice()[i]
-        if inc.block_id == block_id && !g.nodes.as_slice()[inc.phi_id as i64].dead {
+        if inc.block_id == block_id && inc.phi_id >= 0 && !g.nodes.as_slice()[inc.phi_id as i64].dead {
             let mut pi = 0
             while pi < preds.len() {
                 let p = preds.as_slice()[pi]
-                let pv = read_var_rec(mut g, mut st, p, inc.vreg, 0)
+                let pv = read_var_iter(mut g, mut st, p, inc.vreg)
+                if pv < 0 { return }
                 g.add_phi_operand(inc.phi_id, p, pv)
                 pi += 1
             }
-            let resolved = try_remove_trivial_phi(mut g, inc.phi_id)
-            if resolved != inc.phi_id {
-                if st.read_var_local(block_id, inc.vreg) == inc.phi_id {
-                    st.write_var(block_id, inc.vreg, resolved)
-                }
+            let resolved = try_remove_trivial_phi(mut g, mut st, inc.phi_id)
+            if resolved != inc.phi_id && st.read_var_local(block_id, inc.vreg) == inc.phi_id {
+                st.write_var(block_id, inc.vreg, resolved)
             }
         }
         i += 1
@@ -187,13 +300,15 @@ fn snapshot_framestate(
     resume_after: bool,
     fuel_pos: i64,
     live_mask: u64,
+    return_vreg: i32,
 ) -> i32 {
     let mut fs = FrameState.new(-1, g.func_id, kbc_pc, resume_after, fuel_pos)
+    fs.return_vreg = return_vreg
     let mut r: i64 = 0
     while r < st.reg_count {
         let is_live = r >= 64 || ((live_mask >> (r as u64)) & 1u64) != 0
         if is_live {
-            let v = read_var_rec(mut g, mut st, block_id, r as u16, 0)
+            let v = read_var_iter(mut g, mut st, block_id, r as u16)
             if v != SSA_INVALID_NODE && !g.nodes.as_slice()[v as i64].dead {
                 let ty = g.nodes.as_slice()[v as i64].ty
                 fs.entries.push(FrameStateEntry {
@@ -214,12 +329,32 @@ fn reg_bit(r: u16) -> u64 {
     return 1u64 << (r as u64)
 }
 
+fn all_regs_mask(reg_count: u16) -> u64 {
+    if (reg_count as i64) >= 64 {
+        return 0xffffffffffffffffu64
+    }
+    return (1u64 << (reg_count as u64)) - 1u64
+}
+
+fn is_supported_kbc_op(op: u8) -> bool {
+    return op == OP_NOP || op == OP_LOAD_UNDEF || op == OP_LOAD_UNINIT || op == OP_LOAD_NULL ||
+        op == OP_LOAD_BOOL || op == OP_LOAD_INT || op == OP_LOAD_CONST || op == OP_MOVE ||
+        op == OP_BINARY || op == OP_UNARY || op == OP_NEW_OBJ || op == OP_NEW_ARR ||
+        op == OP_GET_PROP_IC || op == OP_SET_PROP_IC || op == OP_GET_ELEM || op == OP_SET_ELEM ||
+        op == OP_CLOSURE || op == OP_CALL || op == OP_CALL_METHOD || op == OP_GET_GLOBAL ||
+        op == OP_GET_THIS || op == OP_GET_UPVAL || op == OP_ARR_PUSH || op == OP_LOOP_BACKEDGE ||
+        op == OP_JUMP || op == OP_JUMP_IF_TRUE || op == OP_JUMP_IF_FALSE ||
+        op == OP_JUMP_IF_NULLISH || op == OP_JUMP_IF_NOT_UNDEF || op == OP_RETURN || op == OP_THROW
+}
+
 /// Compute exact backward KBC register liveness bitmasks (`live_in[pc]`) so
-/// `FrameState`s capture strictly Live Virtual Registers (§2.9.1) and Braun SSA
-/// never materializes dead loop Phis for short-lived temporaries.
+/// `FrameState`s capture strictly Live Virtual Registers (§2.9.1).
+/// At `OP_THROW` or any unsupported op lowered to `SSA_DEOPT`, ALL registers are
+/// marked live so Deopt can recover the complete ExecFrame state (P0-6).
 fn compute_kbc_liveness(func: CompiledFunc) -> Vec[u64] {
     let code = func.code.as_slice()
     let n = code.len()
+    let full_mask = all_regs_mask(func.reg_count)
     let mut live_in = Vec[u64].with_capacity(n)
     let mut i = 0
     while i < n {
@@ -236,66 +371,74 @@ fn compute_kbc_liveness(func: CompiledFunc) -> Vec[u64] {
         while pc >= 0 {
             let ins = code[pc]
             let op = ins.op
-            let mut out_mask: u64 = 0
-            if op == OP_JUMP || op == OP_LOOP_BACKEDGE {
-                if ins.imm >= 0 && ins.imm < n {
-                    out_mask = out_mask | live_in.as_slice()[ins.imm]
+            let mut next_in: u64 = 0
+
+            if !is_supported_kbc_op(op) || op == OP_THROW {
+                // Deopt/throw exit: all virtual registers must be preserved in FrameState (P0-6).
+                next_in = full_mask
+            } else {
+                let mut out_mask: u64 = 0
+                if op == OP_JUMP || op == OP_LOOP_BACKEDGE {
+                    if ins.imm >= 0 && ins.imm < n {
+                        out_mask = out_mask | live_in.as_slice()[ins.imm]
+                    }
+                } else if op == OP_JUMP_IF_TRUE || op == OP_JUMP_IF_FALSE ||
+                          op == OP_JUMP_IF_NULLISH || op == OP_JUMP_IF_NOT_UNDEF {
+                    if ins.imm >= 0 && ins.imm < n {
+                        out_mask = out_mask | live_in.as_slice()[ins.imm]
+                    }
+                    if pc + 1 < n {
+                        out_mask = out_mask | live_in.as_slice()[pc + 1]
+                    }
+                } else if op != OP_RETURN {
+                    if pc + 1 < n {
+                        out_mask = out_mask | live_in.as_slice()[pc + 1]
+                    }
                 }
-            } else if op == OP_JUMP_IF_TRUE || op == OP_JUMP_IF_FALSE ||
-                      op == OP_JUMP_IF_NULLISH || op == OP_JUMP_IF_NOT_UNDEF {
-                if ins.imm >= 0 && ins.imm < n {
-                    out_mask = out_mask | live_in.as_slice()[ins.imm]
+
+                let mut use_m: u64 = 0
+                let mut def_m: u64 = 0
+                if op == OP_LOAD_UNDEF || op == OP_LOAD_UNINIT || op == OP_LOAD_NULL ||
+                   op == OP_LOAD_BOOL || op == OP_LOAD_INT || op == OP_LOAD_CONST ||
+                   op == OP_NEW_OBJ || op == OP_NEW_ARR || op == OP_GET_GLOBAL ||
+                   op == OP_GET_THIS || op == OP_GET_UPVAL {
+                    def_m = reg_bit(ins.a)
+                } else if op == OP_MOVE || op == OP_UNARY || op == OP_GET_PROP_IC {
+                    def_m = reg_bit(ins.a)
+                    use_m = reg_bit(ins.b)
+                } else if op == OP_BINARY || op == OP_GET_ELEM {
+                    def_m = reg_bit(ins.a)
+                    use_m = reg_bit(ins.b) | reg_bit(ins.c)
+                } else if op == OP_SET_PROP_IC || op == OP_ARR_PUSH {
+                    use_m = reg_bit(ins.a) | reg_bit(ins.b)
+                } else if op == OP_SET_ELEM {
+                    use_m = reg_bit(ins.a) | reg_bit(ins.b) | reg_bit(ins.c)
+                } else if op == OP_CLOSURE {
+                    def_m = reg_bit(ins.a)
+                    let mut ui: u16 = 0
+                    while ui < ins.b {
+                        use_m = use_m | reg_bit(ins.c + ui)
+                        ui += 1
+                    }
+                } else if op == OP_CALL || op == OP_CALL_METHOD {
+                    def_m = reg_bit(ins.a)
+                    use_m = reg_bit(ins.b)
+                    let base: u16 = if op == OP_CALL_METHOD { ins.b + 2 } else { ins.b + 1 }
+                    if op == OP_CALL_METHOD { use_m = use_m | reg_bit(ins.b + 1) }
+                    let mut ai: u16 = 0
+                    while ai < ins.c {
+                        use_m = use_m | reg_bit(base + ai)
+                        ai += 1
+                    }
+                } else if op == OP_JUMP_IF_TRUE || op == OP_JUMP_IF_FALSE ||
+                          op == OP_JUMP_IF_NULLISH || op == OP_JUMP_IF_NOT_UNDEF ||
+                          op == OP_RETURN {
+                    use_m = reg_bit(ins.a)
                 }
-                if pc + 1 < n {
-                    out_mask = out_mask | live_in.as_slice()[pc + 1]
-                }
-            } else if op != OP_RETURN && op != OP_THROW {
-                if pc + 1 < n {
-                    out_mask = out_mask | live_in.as_slice()[pc + 1]
-                }
+
+                next_in = use_m | (out_mask & (~def_m))
             }
 
-            let mut use_m: u64 = 0
-            let mut def_m: u64 = 0
-            if op == OP_LOAD_UNDEF || op == OP_LOAD_UNINIT || op == OP_LOAD_NULL ||
-               op == OP_LOAD_BOOL || op == OP_LOAD_INT || op == OP_LOAD_CONST ||
-               op == OP_NEW_OBJ || op == OP_NEW_ARR || op == OP_GET_GLOBAL ||
-               op == OP_GET_THIS || op == OP_GET_UPVAL {
-                def_m = reg_bit(ins.a)
-            } else if op == OP_MOVE || op == OP_UNARY || op == OP_GET_PROP_IC {
-                def_m = reg_bit(ins.a)
-                use_m = reg_bit(ins.b)
-            } else if op == OP_BINARY || op == OP_GET_ELEM {
-                def_m = reg_bit(ins.a)
-                use_m = reg_bit(ins.b) | reg_bit(ins.c)
-            } else if op == OP_SET_PROP_IC || op == OP_ARR_PUSH {
-                use_m = reg_bit(ins.a) | reg_bit(ins.b)
-            } else if op == OP_SET_ELEM {
-                use_m = reg_bit(ins.a) | reg_bit(ins.b) | reg_bit(ins.c)
-            } else if op == OP_CLOSURE {
-                def_m = reg_bit(ins.a)
-                let mut ui: u16 = 0
-                while ui < ins.b {
-                    use_m = use_m | reg_bit(ins.c + ui)
-                    ui += 1
-                }
-            } else if op == OP_CALL || op == OP_CALL_METHOD {
-                def_m = reg_bit(ins.a)
-                use_m = reg_bit(ins.b)
-                let base: u16 = if op == OP_CALL_METHOD { ins.b + 2 } else { ins.b + 1 }
-                if op == OP_CALL_METHOD { use_m = use_m | reg_bit(ins.b + 1) }
-                let mut ai: u16 = 0
-                while ai < ins.c {
-                    use_m = use_m | reg_bit(base + ai)
-                    ai += 1
-                }
-            } else if op == OP_JUMP_IF_TRUE || op == OP_JUMP_IF_FALSE ||
-                      op == OP_JUMP_IF_NULLISH || op == OP_JUMP_IF_NOT_UNDEF ||
-                      op == OP_RETURN || op == OP_THROW {
-                use_m = reg_bit(ins.a)
-            }
-
-            let next_in = use_m | (out_mask & (~def_m))
             if next_in != live_in.as_slice()[pc] {
                 let _ = live_in.set(pc, next_in)
                 changed = true
@@ -315,13 +458,7 @@ fn instr_is_branch_or_jump(op: u8) -> bool {
         op == OP_LOOP_BACKEDGE
 }
 
-fn instr_is_terminator(op: u8) -> bool {
-    return instr_is_branch_or_jump(op) || op == OP_RETURN || op == OP_THROW
-}
-
 /// Lower a verified `CompiledFunc` + `FeedbackProfile` into Compact SSA IR.
-/// Automatically inserts loop preheaders and initial FrameState snapshots at
-/// every KBC instruction PC.
 pub fn build_ssa_from_kbc(
     func: CompiledFunc,
     constants: Vec[ScriptValue],
@@ -361,7 +498,7 @@ pub fn build_ssa_from_kbc(
             if i + 1 < n {
                 let _ = is_leader.set(i + 1, 1)
             }
-        } else if ins.op == OP_RETURN || ins.op == OP_THROW {
+        } else if ins.op == OP_RETURN || ins.op == OP_THROW || !is_supported_kbc_op(ins.op) {
             if i + 1 < n {
                 let _ = is_leader.set(i + 1, 1)
             }
@@ -369,8 +506,7 @@ pub fn build_ssa_from_kbc(
         i += 1
     }
 
-    // Create entry block (block 0) which initializes params/vregs and jumps into
-    // the first KBC block (giving even PC=0 loops a dedicated preheader!).
+    // Create dedicated entry block (block 0) which initializes params/vregs and jumps into PC=0.
     let entry_blk = g.new_block(0)
     let mut pc_to_blk = HashMap[i64, i64].with_capacity(32)
     let mut blk_start_pcs = Vec[i32].new()
@@ -390,7 +526,6 @@ pub fn build_ssa_from_kbc(
             let _ = pc_to_blk.insert(i, bid as i64)
             blk_start_pcs.push(i as i32)
             blk_ids.push(bid)
-            // Find end PC of this basic block.
             let mut end_pc = i + 1
             while end_pc < n && is_leader.as_slice()[end_pc] == 0 {
                 end_pc += 1
@@ -401,14 +536,32 @@ pub fn build_ssa_from_kbc(
         i += 1
     }
 
-    // Pass 2: Pre-wire CFG edges so Braun sealed-block & loop preheader detection work cleanly.
+    // Pass 2: Pre-wire CFG edges (stopping early at THROW / unsupported deopt opcodes).
     let first_kbc_blk = blk_ids.as_slice()[0]
     g.add_edge(entry_blk, first_kbc_blk)
 
     let mut bi = 0
     while bi < blk_ids.len() {
         let bid = blk_ids.as_slice()[bi]
+        let start_pc = blk_start_pcs.as_slice()[bi] as i64
         let end_pc = blk_end_pcs.as_slice()[bi] as i64
+
+        // Check if this block contains a deopting THROW / unsupported op before end_pc.
+        let mut aborts_early = false
+        let mut scan_pc = start_pc
+        while scan_pc < end_pc {
+            let sop = code[scan_pc].op
+            if sop == OP_THROW || !is_supported_kbc_op(sop) {
+                aborts_early = true
+                break
+            }
+            scan_pc += 1
+        }
+        if aborts_early {
+            bi += 1
+            continue
+        }
+
         let last_ins = code[end_pc - 1]
         if last_ins.op == OP_JUMP || last_ins.op == OP_LOOP_BACKEDGE {
             if let Some(tbid) = pc_to_blk.get_copy(last_ins.imm) {
@@ -426,7 +579,7 @@ pub fn build_ssa_from_kbc(
                     g.add_edge(bid, fbid as i32)
                 }
             }
-        } else if last_ins.op != OP_RETURN && last_ins.op != OP_THROW {
+        } else if last_ins.op != OP_RETURN {
             if end_pc < n {
                 if let Some(fbid) = pc_to_blk.get_copy(end_pc) {
                     g.add_edge(bid, fbid as i32)
@@ -436,7 +589,50 @@ pub fn build_ssa_from_kbc(
         bi += 1
     }
 
-    // Pass 3: Emit entry block parameter definitions + initial undefined registers.
+    // Pass 2b (P1-3): Compute reachability from entry_blk and prune unreachable blocks/edges
+    // BEFORE Braun SSA construction so unreachable blocks NEVER leak into reachable Phis!
+    let nb = g.blocks.len()
+    let mut reachable = Vec[u8].with_capacity(nb)
+    let mut ri = 0
+    while ri < nb {
+        reachable.push(0)
+        ri += 1
+    }
+    let mut bfs = Vec[i32].new()
+    let _ = reachable.set(0, 1)
+    bfs.push(0)
+    let mut bhead: i64 = 0
+    while bhead < bfs.len() {
+        let cur_b = bfs.as_slice()[bhead]
+        bhead += 1
+        let succs = g.blocks.as_slice()[cur_b as i64].succs.as_slice()
+        let mut si = 0
+        while si < succs.len() {
+            let s = succs[si]
+            if s >= 0 && (s as i64) < nb && reachable.as_slice()[s as i64] == 0 {
+                let _ = reachable.set(s as i64, 1)
+                bfs.push(s)
+            }
+            si += 1
+        }
+    }
+    // Strip all outgoing edges from unreachable blocks.
+    ri = 0
+    while ri < nb {
+        if reachable.as_slice()[ri] == 0 {
+            let dead_succs = g.blocks.as_slice()[ri].succs.clone()
+            let mut si = 0
+            while si < dead_succs.len() {
+                g.remove_edge(ri as i32, dead_succs.as_slice()[si])
+                si += 1
+            }
+            g.blocks.as_mut_slice()[ri].is_loop_header = false
+        }
+        ri += 1
+    }
+
+    // Pass 3: Compute KBC liveness and emit entry block params + PC=0 entry FrameState (P0-1).
+    let live_in = compute_kbc_liveness(func)
     let mut st = SsaBuilderState.new(func.reg_count as i64)
     st.mark_sealed(entry_blk)
 
@@ -444,26 +640,32 @@ pub fn build_ssa_from_kbc(
     while r < (func.reg_count as i64) {
         if r < (func.param_count as i64) {
             let pnode = g.append_node(entry_blk, SSA_PARAM, TY_ANY, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, r as u32, 0, 0, SSA_INVALID_FS, 0)
+            if pnode < 0 { return Err(g.bailout_reason) }
             st.write_var(entry_blk, r as u16, pnode)
         } else {
             let unode = g.append_node(entry_blk, SSA_CONST_TAGGED, TY_ANY, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, TAG_UNDEFINED as u32, 0, 0, SSA_INVALID_FS, 0)
+            if unode < 0 { return Err(g.bailout_reason) }
             st.write_var(entry_blk, r as u16, unode)
         }
         r += 1
     }
+    let entry_fs = snapshot_framestate(mut g, mut st, entry_blk, 0, false, 0, live_in.as_slice()[0], -1)
+    g.entry_fs_id = entry_fs
+    g.blocks.as_mut_slice()[entry_blk as i64].entry_fs_id = entry_fs
+    g.blocks.as_mut_slice()[entry_blk as i64].exit_fs_id = entry_fs
     let _ = g.append_node(entry_blk, SSA_JUMP, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, first_kbc_blk as u32, 0, 0, SSA_INVALID_FS, 0)
 
-    // Pass 3b: Compute exact KBC backward liveness bitmasks per PC.
-    let live_in = compute_kbc_liveness(func)
-
-    // Pass 4: Lower each KBC basic block in PC order (leaving loop headers unsealed until backedges are processed).
+    // Pass 4: Lower each reachable KBC basic block in PC order.
     bi = 0
     while bi < blk_ids.len() {
         let bid = blk_ids.as_slice()[bi]
+        if reachable.as_slice()[bid as i64] == 0 {
+            bi += 1
+            continue
+        }
         let start_pc = blk_start_pcs.as_slice()[bi] as i64
         let end_pc = blk_end_pcs.as_slice()[bi] as i64
 
-        // Non-loop-header blocks whose predecessors are all earlier can be sealed immediately.
         if !g.blocks.as_slice()[bid as i64].is_loop_header {
             let preds = g.blocks.as_slice()[bid as i64].preds.as_slice()
             let mut all_earlier = true
@@ -480,7 +682,13 @@ pub fn build_ssa_from_kbc(
             }
         }
 
+        // Capture valid block-entry FrameState (P0-1).
+        let blk_entry_fs = snapshot_framestate(mut g, mut st, bid, start_pc as i32, false, start_pc, live_in.as_slice()[start_pc], -1)
+        g.blocks.as_mut_slice()[bid as i64].entry_fs_id = blk_entry_fs
+        g.blocks.as_mut_slice()[bid as i64].exit_fs_id = blk_entry_fs
+
         let mut pc = start_pc
+        let mut terminated = false
         while pc < end_pc {
             if g.bailed_out {
                 return Err(g.bailout_reason)
@@ -503,7 +711,6 @@ pub fn build_ssa_from_kbc(
                 let n_id = g.append_node(bid, SSA_CONST_BOOL, TY_BOOL, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, ins.b as i64, SSA_INVALID_FS, pc32)
                 st.write_var(bid, ins.a, n_id)
             } else if op == OP_LOAD_INT {
-                // Emit raw i32 + BoxI32 (modeling 16B ScriptValue register ABI before specialization).
                 let c_id = g.append_node(bid, SSA_CONST_I32, TY_I32, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, ins.imm, SSA_INVALID_FS, pc32)
                 let box_id = g.append_node(bid, SSA_BOX_I32, TY_ANY, c_id, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, pc32)
                 st.write_var(bid, ins.a, box_id)
@@ -531,35 +738,35 @@ pub fn build_ssa_from_kbc(
                     st.write_var(bid, ins.a, n_id)
                 }
             } else if op == OP_MOVE {
-                let src = read_var_rec(mut g, mut st, bid, ins.b, 0)
+                let src = read_var_iter(mut g, mut st, bid, ins.b)
                 st.write_var(bid, ins.a, src)
             } else if op == OP_BINARY {
-                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m)
-                let lhs = read_var_rec(mut g, mut st, bid, ins.b, 0)
-                let rhs = read_var_rec(mut g, mut st, bid, ins.c, 0)
+                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m, -1)
+                let lhs = read_var_iter(mut g, mut st, bid, ins.b)
+                let rhs = read_var_iter(mut g, mut st, bid, ins.c)
                 let subop = ins.imm as u32
                 let res = g.append_node(bid, SSA_GENERIC_BINARY, TY_ANY, lhs, rhs, SSA_INVALID_NODE, subop, 0, 0, fs_id, pc32)
                 st.write_var(bid, ins.a, res)
             } else if op == OP_UNARY {
-                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m)
-                let src = read_var_rec(mut g, mut st, bid, ins.b, 0)
+                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m, -1)
+                let src = read_var_iter(mut g, mut st, bid, ins.b)
                 let subop = ins.imm as u32
                 let res = g.append_node(bid, SSA_GENERIC_UNARY, TY_ANY, src, SSA_INVALID_NODE, SSA_INVALID_NODE, subop, 0, 0, fs_id, pc32)
                 st.write_var(bid, ins.a, res)
             } else if op == OP_NEW_OBJ {
-                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m)
-                // Optional shape hint in ins.b (0 = empty root shape), alloc kind in ins.c.
+                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m, -1)
                 let shape_hint = ins.b as u32
                 let alloc_kind = ins.c as u32
                 let obj = g.append_node(bid, SSA_ALLOC_VIRTUAL_OBJ, TY_OBJ, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, shape_hint, alloc_kind, pc, fs_id, pc32)
                 st.write_var(bid, ins.a, obj)
             } else if op == OP_NEW_ARR {
-                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m)
-                let arr = g.append_node(bid, SSA_ALLOC_VIRTUAL_OBJ, TY_OBJ, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, ins.b as u32, pc, fs_id, pc32)
+                // Dedicated VOBJ_ARRAY alloc_kind; initial length hint kept in imm_i64 (P1-4).
+                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m, -1)
+                let arr = g.append_node(bid, SSA_ALLOC_VIRTUAL_OBJ, TY_OBJ, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, VOBJ_ARRAY as u32, ins.b as i64, fs_id, pc32)
                 st.write_var(bid, ins.a, arr)
             } else if op == OP_GET_PROP_IC {
-                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m)
-                let obj = read_var_rec(mut g, mut st, bid, ins.b, 0)
+                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m, -1)
+                let obj = read_var_iter(mut g, mut st, bid, ins.b)
                 let prop_key = ins.imm as u32
                 let mut exp_shape: u32 = 0
                 let mut slot: u32 = ins.c as u32
@@ -578,9 +785,9 @@ pub fn build_ssa_from_kbc(
                     st.write_var(bid, ins.a, ld)
                 }
             } else if op == OP_SET_PROP_IC {
-                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m)
-                let obj = read_var_rec(mut g, mut st, bid, ins.a, 0)
-                let val = read_var_rec(mut g, mut st, bid, ins.b, 0)
+                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m, -1)
+                let obj = read_var_iter(mut g, mut st, bid, ins.a)
+                let val = read_var_iter(mut g, mut st, bid, ins.b)
                 let prop_key = ins.imm as u32
                 let mut exp_shape: u32 = 0
                 let mut slot: u32 = ins.c as u32
@@ -597,40 +804,47 @@ pub fn build_ssa_from_kbc(
                     let _ = g.append_node(bid, SSA_STORE_FIELD, TY_VOID, obj, val, SSA_INVALID_NODE, slot, prop_key, 0, fs_id, pc32)
                 }
             } else if op == OP_GET_ELEM {
-                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m)
-                let arr = read_var_rec(mut g, mut st, bid, ins.b, 0)
-                let idx = read_var_rec(mut g, mut st, bid, ins.c, 0)
+                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m, -1)
+                let arr = read_var_iter(mut g, mut st, bid, ins.b)
+                let idx = read_var_iter(mut g, mut st, bid, ins.c)
                 let len_node = g.append_node(bid, SSA_ARRAY_LEN, TY_I32, arr, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, fs_id, pc32)
                 let _ = g.append_node(bid, SSA_GUARD_RANGE, TY_VOID, idx, len_node, SSA_INVALID_NODE, 0, 0, 0, fs_id, pc32)
                 let res = g.append_node(bid, SSA_LOAD_ELEM, TY_ANY, arr, idx, SSA_INVALID_NODE, 0, 0, 0, fs_id, pc32)
                 st.write_var(bid, ins.a, res)
             } else if op == OP_SET_ELEM {
-                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m)
-                let arr = read_var_rec(mut g, mut st, bid, ins.a, 0)
-                let idx = read_var_rec(mut g, mut st, bid, ins.b, 0)
-                let val = read_var_rec(mut g, mut st, bid, ins.c, 0)
+                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m, -1)
+                let arr = read_var_iter(mut g, mut st, bid, ins.a)
+                let idx = read_var_iter(mut g, mut st, bid, ins.b)
+                let val = read_var_iter(mut g, mut st, bid, ins.c)
                 let len_node = g.append_node(bid, SSA_ARRAY_LEN, TY_I32, arr, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, fs_id, pc32)
                 let _ = g.append_node(bid, SSA_GUARD_RANGE, TY_VOID, idx, len_node, SSA_INVALID_NODE, 0, 0, 0, fs_id, pc32)
                 let _ = g.append_node(bid, SSA_STORE_ELEM, TY_VOID, arr, idx, val, 0, 0, 0, fs_id, pc32)
             } else if op == OP_CLOSURE {
-                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m)
+                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m, -1)
                 let child_fn = ins.imm as u32
                 let upval_cnt = ins.b as u32
                 let clo = g.append_node(bid, SSA_ALLOC_CLOSURE, TY_OBJ, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, child_fn, upval_cnt, pc, fs_id, pc32)
-                // Capture upvalue registers starting at ins.c if specified.
+                if clo < 0 { return Err(g.bailout_reason) }
                 let mut ui: u32 = 0
                 while ui < upval_cnt {
                     let ur = (ins.c as u32) + ui
                     if (ur as i64) < (func.reg_count as i64) {
-                        let uv = read_var_rec(mut g, mut st, bid, ur as u16, 0)
+                        let uv = read_var_iter(mut g, mut st, bid, ur as u16)
                         g.add_extra_input(clo, uv)
                     }
                     ui += 1
                 }
                 st.write_var(bid, ins.a, clo)
             } else if op == OP_CALL || op == OP_CALL_METHOD {
-                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m)
-                let callee = read_var_rec(mut g, mut st, bid, ins.b, 0)
+                // Attach destination vreg `ins.a` on the call FrameState so inlining can construct
+                // exact post-call `resume_after = true` caller FrameStates (P0-10).
+                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m, ins.a as i32)
+                let callee = read_var_iter(mut g, mut st, bid, ins.b)
+                let this_recv = if op == OP_CALL_METHOD {
+                    read_var_iter(mut g, mut st, bid, ins.b + 1)
+                } else {
+                    SSA_INVALID_NODE
+                }
                 let argc = ins.c as i64
                 let arg_base: i64 = if op == OP_CALL_METHOD { (ins.b as i64) + 2 } else { (ins.b as i64) + 1 }
                 let mut call_kind = CALL_KIND_GENERIC
@@ -646,50 +860,79 @@ pub fn build_ssa_from_kbc(
                         builtin_or_poly = cfb.poly_target2 as i64
                     }
                 }
-                let call_node = g.append_node(bid, SSA_CALL, TY_ANY, callee, SSA_INVALID_NODE, SSA_INVALID_NODE, target_id, call_kind, builtin_or_poly, fs_id, pc32)
+                let call_node = g.append_node(bid, SSA_CALL, TY_ANY, callee, this_recv, SSA_INVALID_NODE, target_id, call_kind, builtin_or_poly, fs_id, pc32)
+                if call_node < 0 { return Err(g.bailout_reason) }
+                if op == OP_CALL_METHOD {
+                    g.nodes.as_mut_slice()[call_node as i64].flags = 1
+                }
                 let mut ai: i64 = 0
                 while ai < argc {
                     let ar = arg_base + ai
                     if ar >= 0 && ar < (func.reg_count as i64) {
-                        let av = read_var_rec(mut g, mut st, bid, ar as u16, 0)
+                        let av = read_var_iter(mut g, mut st, bid, ar as u16)
                         g.add_extra_input(call_node, av)
                     }
                     ai += 1
                 }
                 st.write_var(bid, ins.a, call_node)
-                // Record post-call FrameState (`resume_after = true`) so Deopt after call never re-executes callee!
-                let _ = snapshot_framestate(mut g, mut st, bid, pc32, true, pc + 1, live_after)
-            } else if op == OP_GET_GLOBAL || op == OP_GET_THIS || op == OP_GET_UPVAL {
-                let n_id = g.append_node(bid, SSA_PARAM, TY_ANY, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, (func.reg_count as u32) + (ins.a as u32), op as u32, ins.imm, SSA_INVALID_FS, pc32)
+                let _ = snapshot_framestate(mut g, mut st, bid, pc32, true, pc + 1, live_after, ins.a as i32)
+            } else if op == OP_GET_GLOBAL {
+                // Real runtime op with FrameState (P0-6; never 0-instruction SSA_PARAM).
+                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m, -1)
+                let n_id = g.append_node(bid, SSA_GET_GLOBAL, TY_ANY, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, ins.imm as u32, 0, ins.imm, fs_id, pc32)
+                st.write_var(bid, ins.a, n_id)
+            } else if op == OP_GET_THIS {
+                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m, -1)
+                let n_id = g.append_node(bid, SSA_GET_THIS, TY_ANY, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, fs_id, pc32)
+                st.write_var(bid, ins.a, n_id)
+            } else if op == OP_GET_UPVAL {
+                // Canonical KBC upvalue index is `ins.b` (OPROLE_UPVAL), NOT `ins.imm` (P0-6)!
+                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m, -1)
+                let n_id = g.append_node(bid, SSA_GET_UPVAL, TY_ANY, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, ins.b as u32, 0, ins.b as i64, fs_id, pc32)
                 st.write_var(bid, ins.a, n_id)
             } else if op == OP_ARR_PUSH {
-                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m)
-                let arr = read_var_rec(mut g, mut st, bid, ins.a, 0)
-                let val = read_var_rec(mut g, mut st, bid, ins.b, 0)
+                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m, -1)
+                let arr = read_var_iter(mut g, mut st, bid, ins.a)
+                let val = read_var_iter(mut g, mut st, bid, ins.b)
                 let _ = g.append_node(bid, SSA_STORE_ELEM, TY_VOID, arr, SSA_INVALID_NODE, val, 0, 0, 0, fs_id, pc32)
             } else if op == OP_LOOP_BACKEDGE {
-                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m)
-                let fuel_cost = (end_pc - start_pc)
+                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m, -1)
+                g.blocks.as_mut_slice()[bid as i64].exit_fs_id = fs_id
+                let fuel_cost = end_pc - start_pc
                 let _ = g.append_node(bid, SSA_SAFEPOINT_POLL, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, fuel_cost, fs_id, pc32)
                 if let Some(tbid) = pc_to_blk.get_copy(ins.imm) {
                     let _ = g.append_node(bid, SSA_JUMP, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, tbid as u32, 0, 0, SSA_INVALID_FS, pc32)
                 }
+                terminated = true
             } else if op == OP_JUMP {
+                let exit_fs = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m, -1)
+                g.blocks.as_mut_slice()[bid as i64].exit_fs_id = exit_fs
                 if let Some(tbid) = pc_to_blk.get_copy(ins.imm) {
                     let _ = g.append_node(bid, SSA_JUMP, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, tbid as u32, 0, 0, SSA_INVALID_FS, pc32)
                 }
+                terminated = true
             } else if op == OP_JUMP_IF_TRUE || op == OP_JUMP_IF_FALSE || op == OP_JUMP_IF_NULLISH || op == OP_JUMP_IF_NOT_UNDEF {
-                let cond = read_var_rec(mut g, mut st, bid, ins.a, 0)
+                let exit_fs = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m, -1)
+                g.blocks.as_mut_slice()[bid as i64].exit_fs_id = exit_fs
+                let raw_val = read_var_iter(mut g, mut st, bid, ins.a)
                 let tbid = (pc_to_blk.get_copy(ins.imm) ?? -1) as i32
                 let fbid = (pc_to_blk.get_copy(end_pc) ?? -1) as i32
-                let mut true_blk = tbid
-                let mut false_blk = fbid
-                if op == OP_JUMP_IF_FALSE || op == OP_JUMP_IF_NULLISH {
-                    // Branch jumps to target when condition is false -> swap true/false edges.
-                    true_blk = fbid
-                    false_blk = tbid
+
+                // Exact predicate semantics (P0-6):
+                // - OP_JUMP_IF_NULLISH: branch true iff `SSA_IS_NULLISH(raw_val)`
+                // - OP_JUMP_IF_NOT_UNDEF: branch true iff `SSA_IS_NOT_UNDEF(raw_val)`
+                // - OP_JUMP_IF_TRUE: branch true -> tbid, false -> fbid
+                // - OP_JUMP_IF_FALSE: branch true -> fbid, false -> tbid
+                let cond = if op == OP_JUMP_IF_NULLISH {
+                    g.append_node(bid, SSA_IS_NULLISH, TY_BOOL, raw_val, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, pc32)
+                } else if op == OP_JUMP_IF_NOT_UNDEF {
+                    g.append_node(bid, SSA_IS_NOT_UNDEF, TY_BOOL, raw_val, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, pc32)
+                } else {
+                    raw_val
                 }
-                // Mark cold branch based on BranchFeedback (< 5% probability).
+                let true_blk = if op == OP_JUMP_IF_FALSE { fbid } else { tbid }
+                let false_blk = if op == OP_JUMP_IF_FALSE { tbid } else { fbid }
+
                 if let Some(bfb) = feedback.get_branch(pc32) {
                     let total = bfb.taken_count + bfb.not_taken_count
                     if total >= 20 {
@@ -701,25 +944,27 @@ pub fn build_ssa_from_kbc(
                     }
                 }
                 let _ = g.append_node(bid, SSA_BRANCH, TY_VOID, cond, SSA_INVALID_NODE, SSA_INVALID_NODE, true_blk as u32, false_blk as u32, 0, SSA_INVALID_FS, pc32)
+                terminated = true
             } else if op == OP_RETURN {
-                let rv = read_var_rec(mut g, mut st, bid, ins.a, 0)
+                let rv = read_var_iter(mut g, mut st, bid, ins.a)
                 let _ = g.append_node(bid, SSA_RETURN, TY_VOID, rv, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, pc32)
-            } else if op == OP_THROW {
-                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m)
-                let _ = g.append_node(bid, SSA_DEOPT, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, DEOPT_UNSUPPORTED_OP, 0, 0, fs_id, pc32)
+                terminated = true
             } else {
-                // Unknown/unsupported KBC op fails closed via explicit Deopt with precise FrameState.
-                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m)
+                // OP_THROW or unsupported KBC op: fail closed with full-frame Deopt terminator (P0-6).
+                let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, all_regs_mask(func.reg_count), -1)
+                g.blocks.as_mut_slice()[bid as i64].exit_fs_id = fs_id
                 let _ = g.append_node(bid, SSA_DEOPT, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, DEOPT_UNSUPPORTED_OP, 0, 0, fs_id, pc32)
+                terminated = true
+                break
             }
 
             pc += 1
         }
 
-        // Fallthrough block without explicit terminator gets an explicit SSA_JUMP.
-        let bnodes = g.blocks.as_slice()[bid as i64].nodes.as_slice()
-        let has_term = bnodes.len() > 0 && ssa_op_is_terminator(g.nodes.as_slice()[bnodes[bnodes.len() - 1] as i64].op)
-        if !has_term && end_pc < n {
+        // Fallthrough block without explicit terminator gets an explicit exit_fs_id and SSA_JUMP.
+        if !terminated && end_pc < n {
+            let exit_fs = snapshot_framestate(mut g, mut st, bid, end_pc as i32, false, end_pc, live_in.as_slice()[end_pc], -1)
+            g.blocks.as_mut_slice()[bid as i64].exit_fs_id = exit_fs
             if let Some(fbid) = pc_to_blk.get_copy(end_pc) {
                 let _ = g.append_node(bid, SSA_JUMP, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, fbid as u32, 0, 0, SSA_INVALID_FS, (end_pc - 1) as i32)
             }
@@ -728,10 +973,13 @@ pub fn build_ssa_from_kbc(
         bi += 1
     }
 
-    // Pass 5: Seal all remaining blocks (loop headers & merge blocks) and remove trivial Phis.
+    // Pass 5: Seal all remaining reachable blocks and remove trivial Phis.
     bi = 0
     while bi < blk_ids.len() {
-        seal_block(mut g, mut st, blk_ids.as_slice()[bi])
+        let bid = blk_ids.as_slice()[bi]
+        if reachable.as_slice()[bid as i64] != 0 {
+            seal_block(mut g, mut st, bid)
+        }
         bi += 1
     }
 

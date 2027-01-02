@@ -7,17 +7,23 @@
 //!   re-executing side effects after a call/store completes.
 //! - Scalar-replaced VirtualObjects attach `VirtualObjDesc` recipes to live
 //!   FrameStates so Deopt materializes exact JS objects with identical shape,
-//!   field values, and shared object identity on the fly.
-//! - StackMaps record exact GC-reference bitmasks (GPRs + spill slots) at every
-//!   safepoint independently of FrameState value-recovery recipes.
+//!   field values, cyclic references, and shared object identity on the fly.
+//! - StackMaps are keyed by `ssa_node_id` (not `fs_id`) so multiple safepoints
+//!   sharing a FrameState each carry their own exact native byte offset.
+//! - 16-byte tagged `ScriptValue` (`TY_ANY`) slots preserve full `(tag, aux, payload)`
+//!   across spills and Deopt recovery without truncating to `TAG_INT`.
 
 package x.script.jit.optimizing
 
 import std.collections.{HashMap, Vec}
-import x.script.{ScriptValue, TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_OBJECT, TAG_UNDEFINED, bits_to_f64}
+import x.script.{
+    ScriptValue,
+    TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NULL, TAG_OBJECT, TAG_UNDEFINED,
+    bits_to_f64,
+}
 
 // SSA value representation types (shared across optimizing JIT modules).
-pub const TY_ANY: u8 = 0      // 16B tagged ScriptValue (may be GC ref)
+pub const TY_ANY: u8 = 0      // 16B tagged ScriptValue (may be GC ref, 2 spill slots)
 pub const TY_I32: u8 = 1      // Unboxed 32-bit signed integer (not GC ref)
 pub const TY_F64: u8 = 2      // Unboxed 64-bit IEEE-754 float (not GC ref)
 pub const TY_BOOL: u8 = 3     // Unboxed boolean 0/1 (not GC ref)
@@ -31,6 +37,12 @@ pub fn ty_is_gc_ref(ty: u8) -> bool {
 
 pub fn ty_is_fp(ty: u8) -> bool {
     return ty == TY_F64
+}
+
+pub fn ty_spill_slot_width(ty: u8) -> i32 {
+    // 16B tagged ScriptValue requires 2 consecutive 8B spill slots (payload + tag/aux).
+    if ty == TY_ANY { return 2 }
+    return 1
 }
 
 // Physical / constant / virtual location encodings for FrameState & RegAlloc.
@@ -48,6 +60,7 @@ pub const LOC_VIRTUAL_OBJ: u8 = 8
 pub const VOBJ_ORDINARY: u8 = 0
 pub const VOBJ_ITER_RESULT: u8 = 1
 pub const VOBJ_CLOSURE: u8 = 2
+pub const VOBJ_ARRAY: u8 = 3
 
 // Canonical Deopt reason codes.
 pub const DEOPT_NONE: u32 = 0
@@ -65,6 +78,7 @@ pub const DEOPT_FORCED_TEST: u32 = 9
 pub struct ValLoc {
     pub kind: u8,
     pub tag: u8,
+    pub slot_width: u8,
     pub reg_or_slot: i32,
     pub imm_i64: i64,
     pub aux_u32: u32,
@@ -72,39 +86,51 @@ pub struct ValLoc {
 
 impl ValLoc {
     pub fn unassigned() -> ValLoc {
-        return ValLoc { kind: LOC_UNASSIGNED, tag: 0, reg_or_slot: -1, imm_i64: 0, aux_u32: 0 }
+        return ValLoc { kind: LOC_UNASSIGNED, tag: 0, slot_width: 1, reg_or_slot: -1, imm_i64: 0, aux_u32: 0 }
     }
 
     pub fn gpr(reg: i32) -> ValLoc {
-        return ValLoc { kind: LOC_GPR, tag: 0, reg_or_slot: reg, imm_i64: 0, aux_u32: 0 }
+        return ValLoc { kind: LOC_GPR, tag: 0, slot_width: 1, reg_or_slot: reg, imm_i64: 0, aux_u32: 0 }
     }
 
     pub fn fpr(reg: i32) -> ValLoc {
-        return ValLoc { kind: LOC_FPR, tag: 0, reg_or_slot: reg, imm_i64: 0, aux_u32: 0 }
+        return ValLoc { kind: LOC_FPR, tag: 0, slot_width: 1, reg_or_slot: reg, imm_i64: 0, aux_u32: 0 }
     }
 
     pub fn spill(slot: i32) -> ValLoc {
-        return ValLoc { kind: LOC_SPILL, tag: 0, reg_or_slot: slot, imm_i64: 0, aux_u32: 0 }
+        return ValLoc { kind: LOC_SPILL, tag: 0, slot_width: 1, reg_or_slot: slot, imm_i64: 0, aux_u32: 0 }
+    }
+
+    pub fn spill_wide(slot: i32, width: u8) -> ValLoc {
+        return ValLoc { kind: LOC_SPILL, tag: 0, slot_width: width, reg_or_slot: slot, imm_i64: 0, aux_u32: 0 }
     }
 
     pub fn const_i32(v: i64) -> ValLoc {
-        return ValLoc { kind: LOC_CONST_I32, tag: TAG_INT, reg_or_slot: -1, imm_i64: v, aux_u32: 0 }
+        return ValLoc { kind: LOC_CONST_I32, tag: TAG_INT, slot_width: 1, reg_or_slot: -1, imm_i64: v, aux_u32: 0 }
     }
 
     pub fn const_f64_bits(bits: i64) -> ValLoc {
-        return ValLoc { kind: LOC_CONST_F64, tag: TAG_FLOAT, reg_or_slot: -1, imm_i64: bits, aux_u32: 0 }
+        return ValLoc { kind: LOC_CONST_F64, tag: TAG_FLOAT, slot_width: 1, reg_or_slot: -1, imm_i64: bits, aux_u32: 0 }
     }
 
     pub fn const_bool(b: bool) -> ValLoc {
-        return ValLoc { kind: LOC_CONST_BOOL, tag: TAG_BOOL, reg_or_slot: -1, imm_i64: if b { 1 } else { 0 }, aux_u32: 0 }
+        return ValLoc { kind: LOC_CONST_BOOL, tag: TAG_BOOL, slot_width: 1, reg_or_slot: -1, imm_i64: if b { 1 } else { 0 }, aux_u32: 0 }
     }
 
     pub fn const_tagged(tag: u8, payload: i64, aux: u32) -> ValLoc {
-        return ValLoc { kind: LOC_CONST_TAGGED, tag: tag, reg_or_slot: -1, imm_i64: payload, aux_u32: aux }
+        return ValLoc { kind: LOC_CONST_TAGGED, tag: tag, slot_width: 2, reg_or_slot: -1, imm_i64: payload, aux_u32: aux }
     }
 
     pub fn virtual_obj(vobj_id: i32) -> ValLoc {
-        return ValLoc { kind: LOC_VIRTUAL_OBJ, tag: TAG_OBJECT, reg_or_slot: vobj_id, imm_i64: 0, aux_u32: 0 }
+        return ValLoc { kind: LOC_VIRTUAL_OBJ, tag: TAG_OBJECT, slot_width: 1, reg_or_slot: vobj_id, imm_i64: 0, aux_u32: 0 }
+    }
+
+    pub fn same_storage(self, other: ValLoc) -> bool {
+        if self.kind != other.kind { return false }
+        if self.kind == LOC_GPR || self.kind == LOC_FPR || self.kind == LOC_SPILL || self.kind == LOC_VIRTUAL_OBJ {
+            return self.reg_or_slot == other.reg_or_slot
+        }
+        return self.imm_i64 == other.imm_i64 && self.tag == other.tag && self.aux_u32 == other.aux_u32
     }
 }
 
@@ -260,7 +286,7 @@ impl FrameStateTable {
         return new_id
     }
 
-    /// Replace all SSA node references `old_node` -> `new_node` (and optional `new_ty`)
+    /// Replace all SSA node references `old_node` -> `new_node` (and `new_ty`)
     /// across all FrameStates and attached VirtualObject field recipes.
     pub fn patch_ssa_node(mut self, old_node: i32, new_node: i32, new_ty: u8) -> void {
         let mut i = 0
@@ -341,11 +367,12 @@ impl FrameStateTable {
 }
 
 // ============================================================================
-// Precise GC StackMap metadata (§2.17)
+// Precise GC StackMap metadata (§2.17) — keyed by `ssa_node_id` (P0-12)
 // ============================================================================
 
 pub struct StackMapEntry {
     pub safepoint_id: i32,
+    pub ssa_node_id: i32,
     pub code_offset: i32,
     pub kbc_pc: i32,
     pub fs_id: i32,
@@ -396,6 +423,18 @@ impl StackMapTable {
         return id
     }
 
+    pub fn find_by_node(self, ssa_node_id: i32) -> Option[i64] {
+        let es = self.entries.as_slice()
+        let mut i = 0
+        while i < es.len() {
+            if es[i].ssa_node_id == ssa_node_id {
+                return Some(i)
+            }
+            i += 1
+        }
+        return None
+    }
+
     pub fn find_by_fs(self, fs_id: i32) -> Option[i64] {
         let es = self.entries.as_slice()
         let mut i = 0
@@ -414,19 +453,29 @@ impl StackMapTable {
 // ============================================================================
 
 /// Snapshot of physical registers and stack spill slots captured at a Deopt exit.
+/// Preserves full 16-byte `ScriptValue` `(tag, aux, payload)` metadata for `TY_ANY`
+/// slots alongside raw 64-bit unboxed GPR/FPR values (P0-12).
 pub struct DeoptMachineState {
     pub gpr_vals: Vec[i64],
+    pub gpr_tags: Vec[u8],
+    pub gpr_aux: Vec[u32],
     pub fpr_bits: Vec[i64],
     pub spill_vals: Vec[i64],
+    pub spill_tags: Vec[u8],
+    pub spill_aux: Vec[u32],
     pub next_obj_id: u32,
 }
 
 impl DeoptMachineState {
     pub fn new(gpr_count: i64, fpr_count: i64, spill_count: i64, next_obj_id: u32) -> DeoptMachineState {
         let mut gprs = Vec[i64].with_capacity(gpr_count)
+        let mut gtags = Vec[u8].with_capacity(gpr_count)
+        let mut gaux = Vec[u32].with_capacity(gpr_count)
         let mut i = 0
         while i < gpr_count {
             gprs.push(0)
+            gtags.push(TAG_UNDEFINED)
+            gaux.push(0)
             i += 1
         }
         let mut fprs = Vec[i64].with_capacity(fpr_count)
@@ -436,15 +485,23 @@ impl DeoptMachineState {
             i += 1
         }
         let mut spills = Vec[i64].with_capacity(spill_count)
+        let mut stags = Vec[u8].with_capacity(spill_count)
+        let mut saux = Vec[u32].with_capacity(spill_count)
         i = 0
         while i < spill_count {
             spills.push(0)
+            stags.push(TAG_UNDEFINED)
+            saux.push(0)
             i += 1
         }
         return DeoptMachineState {
             gpr_vals: gprs,
+            gpr_tags: gtags,
+            gpr_aux: gaux,
             fpr_bits: fprs,
             spill_vals: spills,
+            spill_tags: stags,
+            spill_aux: saux,
             next_obj_id: next_obj_id,
         }
     }
@@ -452,6 +509,17 @@ impl DeoptMachineState {
     pub fn set_gpr(mut self, reg: i32, val: i64) -> void {
         if reg >= 0 && (reg as i64) < self.gpr_vals.len() {
             let _ = self.gpr_vals.set(reg as i64, val)
+            let _ = self.gpr_tags.set(reg as i64, TAG_INT)
+            let _ = self.gpr_aux.set(reg as i64, 0)
+        }
+    }
+
+    /// Store a full 16-byte tagged `ScriptValue` (`TY_ANY`) into a GPR / paired ABI register.
+    pub fn set_gpr_value(mut self, reg: i32, val: ScriptValue) -> void {
+        if reg >= 0 && (reg as i64) < self.gpr_vals.len() {
+            let _ = self.gpr_vals.set(reg as i64, val.payload)
+            let _ = self.gpr_tags.set(reg as i64, val.tag)
+            let _ = self.gpr_aux.set(reg as i64, val.aux)
         }
     }
 
@@ -464,6 +532,22 @@ impl DeoptMachineState {
     pub fn set_spill(mut self, slot: i32, val: i64) -> void {
         if slot >= 0 && (slot as i64) < self.spill_vals.len() {
             let _ = self.spill_vals.set(slot as i64, val)
+            let _ = self.spill_tags.set(slot as i64, TAG_INT)
+            let _ = self.spill_aux.set(slot as i64, 0)
+        }
+    }
+
+    /// Store a full 16-byte tagged `ScriptValue` (`TY_ANY`) into a 2-slot spill pair (`slot`, `slot+1`).
+    pub fn set_spill_value(mut self, slot: i32, val: ScriptValue) -> void {
+        if slot >= 0 && (slot as i64) < self.spill_vals.len() {
+            let _ = self.spill_vals.set(slot as i64, val.payload)
+            let _ = self.spill_tags.set(slot as i64, val.tag)
+            let _ = self.spill_aux.set(slot as i64, val.aux)
+            // Encode packed (tag | (aux << 32)) into companion slot `slot + 1` as well.
+            if (slot as i64) + 1 < self.spill_vals.len() {
+                let packed_meta = (val.tag as i64) | ((val.aux as i64) << 32)
+                let _ = self.spill_vals.set((slot as i64) + 1, packed_meta)
+            }
         }
     }
 }
@@ -524,12 +608,12 @@ pub struct DeoptRecoveryResult {
     pub materialized: Vec[MaterializedObject],
 }
 
-fn box_raw_by_ty(raw: i64, val_ty: u8) -> ScriptValue {
+fn box_raw_by_ty(raw: i64, tag: u8, aux: u32, val_ty: u8) -> ScriptValue {
     if val_ty == TY_I32 {
         return ScriptValue.from_i64(raw)
     }
     if val_ty == TY_F64 {
-        return ScriptValue.from_f64(bits_to_f64(raw))
+        return ScriptValue.from_f64_raw(bits_to_f64(raw))
     }
     if val_ty == TY_BOOL {
         return ScriptValue.from_bool(raw != 0)
@@ -537,7 +621,8 @@ fn box_raw_by_ty(raw: i64, val_ty: u8) -> ScriptValue {
     if val_ty == TY_OBJ {
         return ScriptValue.from_object(raw as u32)
     }
-    return ScriptValue.from_i64(raw)
+    // TY_ANY: preserve exact 16-byte ScriptValue (tag, aux, payload) without truncating!
+    return ScriptValue { tag: tag, flags: 0, extra: 0, aux: aux, payload: raw }
 }
 
 fn read_loc_value(
@@ -550,7 +635,7 @@ fn read_loc_value(
         return ScriptValue.from_i64(loc.imm_i64)
     }
     if loc.kind == LOC_CONST_F64 {
-        return ScriptValue.from_f64(bits_to_f64(loc.imm_i64))
+        return ScriptValue.from_f64_raw(bits_to_f64(loc.imm_i64))
     }
     if loc.kind == LOC_CONST_BOOL {
         return ScriptValue.from_bool(loc.imm_i64 != 0)
@@ -567,21 +652,31 @@ fn read_loc_value(
     if loc.kind == LOC_GPR {
         let idx = loc.reg_or_slot as i64
         if idx >= 0 && idx < machine.gpr_vals.len() {
-            return box_raw_by_ty(machine.gpr_vals.as_slice()[idx], val_ty)
+            return box_raw_by_ty(
+                machine.gpr_vals.as_slice()[idx],
+                machine.gpr_tags.as_slice()[idx],
+                machine.gpr_aux.as_slice()[idx],
+                val_ty,
+            )
         }
         return ScriptValue.undefined()
     }
     if loc.kind == LOC_FPR {
         let idx = loc.reg_or_slot as i64
         if idx >= 0 && idx < machine.fpr_bits.len() {
-            return ScriptValue.from_f64(bits_to_f64(machine.fpr_bits.as_slice()[idx]))
+            return ScriptValue.from_f64_raw(bits_to_f64(machine.fpr_bits.as_slice()[idx]))
         }
         return ScriptValue.undefined()
     }
     if loc.kind == LOC_SPILL {
         let idx = loc.reg_or_slot as i64
         if idx >= 0 && idx < machine.spill_vals.len() {
-            return box_raw_by_ty(machine.spill_vals.as_slice()[idx], val_ty)
+            return box_raw_by_ty(
+                machine.spill_vals.as_slice()[idx],
+                machine.spill_tags.as_slice()[idx],
+                machine.spill_aux.as_slice()[idx],
+                val_ty,
+            )
         }
         return ScriptValue.undefined()
     }
@@ -589,8 +684,9 @@ fn read_loc_value(
 }
 
 /// Reconstruct the complete inline `ExecFrame` chain and materialize all
-/// scalar-replaced `VirtualObjDesc` objects with exact shape, fields, and
-/// deduplicated object identity from a captured `DeoptMachineState`.
+/// scalar-replaced `VirtualObjDesc` objects (including cyclic object graphs!)
+/// with exact shape, fields, and deduplicated object identity from a captured
+/// `DeoptMachineState`.
 pub fn recover_from_deopt(
     fs_table: FrameStateTable,
     fs_id: i32,
@@ -645,11 +741,10 @@ pub fn recover_from_deopt(
         ci -= 1
     }
 
-    // Phase 2: Populate every materialized object's fields (now all nested vobj IDs resolve!).
+    // Phase 2: Populate every materialized object's fields (cyclic vobj references resolve via vobj_to_oid!).
     let mut mi = 0
     while mi < materialized.len() {
         let target_vid = materialized.as_slice()[mi].vobj_id
-        // Locate its recipe in the chain (innermost wins if refined).
         let mut found = false
         let mut k = 0
         while k < chain_ids.len() && !found {

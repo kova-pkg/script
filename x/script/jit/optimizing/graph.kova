@@ -1,6 +1,7 @@
 //! Compact CFG + SSA IR (bounded <= 8,192 nodes), FeedbackProfile inputs,
-//! Graal Assumption dependency table, dominator tree, natural loop detection,
-//! and strict FrameState/CFG invariant verification (§2.5.3, §2.8, §2.10).
+//! Graal Assumption dependency table, dominator tree, natural loop detection
+//! with strict exclusive preheaders, critical-edge splitting, and FrameState/CFG
+//! invariant verification (§2.5.3, §2.8, §2.10).
 
 package x.script.jit.optimizing
 
@@ -33,6 +34,7 @@ pub const SSA_GUARD_TAG: u8 = 10
 pub const SSA_GUARD_SHAPE: u8 = 11
 pub const SSA_GUARD_ASSUMPTION: u8 = 12
 pub const SSA_GUARD_RANGE: u8 = 13
+pub const SSA_GUARD_CALLEE: u8 = 14
 
 // Boxing / Unboxing (eliminating 16B ScriptValue overhead inside hot loops)
 pub const SSA_UNBOX_I32: u8 = 16
@@ -40,7 +42,7 @@ pub const SSA_BOX_I32: u8 = 17
 pub const SSA_UNBOX_F64: u8 = 18
 pub const SSA_BOX_F64: u8 = 19
 
-// Unboxed Arithmetic & Comparisons
+// Unboxed Arithmetic, Comparisons & Tag Predicates
 pub const SSA_ADD_I32_OVF: u8 = 20
 pub const SSA_SUB_I32_OVF: u8 = 21
 pub const SSA_MUL_I32_OVF: u8 = 22
@@ -50,6 +52,7 @@ pub const SSA_MUL_F64: u8 = 25
 pub const SSA_DIV_F64: u8 = 26
 pub const SSA_CMP_I32: u8 = 27
 pub const SSA_CMP_F64: u8 = 28
+pub const SSA_IS_NULLISH: u8 = 29
 
 // Generic fallback arithmetic / unary (specializable via FeedbackProfile)
 pub const SSA_GENERIC_BINARY: u8 = 30
@@ -60,6 +63,12 @@ pub const SSA_MATH_ABS_F64: u8 = 32
 pub const SSA_MATH_MIN_F64: u8 = 33
 pub const SSA_MATH_MAX_F64: u8 = 34
 pub const SSA_MATH_IMUL_I32: u8 = 35
+pub const SSA_IS_NOT_UNDEF: u8 = 36
+
+// Runtime environment loads (distinct from SSA_PARAM; carry FrameState)
+pub const SSA_GET_GLOBAL: u8 = 37
+pub const SSA_GET_THIS: u8 = 38
+pub const SSA_GET_UPVAL: u8 = 39
 
 // Object, Slot, Element, VirtualObject & Materialization ops (§2.8, §2.12)
 pub const SSA_LOAD_SLOT: u8 = 40
@@ -80,6 +89,7 @@ pub const SSA_DEOPT: u8 = 52
 pub const SSA_BRANCH: u8 = 53
 pub const SSA_JUMP: u8 = 54
 pub const SSA_RETURN: u8 = 55
+pub const SSA_CMP_CALLEE: u8 = 56
 
 pub fn ssa_op_is_terminator(op: u8) -> bool {
     return op == SSA_BRANCH || op == SSA_JUMP || op == SSA_RETURN || op == SSA_DEOPT
@@ -90,6 +100,7 @@ pub fn ssa_op_requires_framestate(op: u8) -> bool {
         op == SSA_GUARD_SHAPE ||
         op == SSA_GUARD_ASSUMPTION ||
         op == SSA_GUARD_RANGE ||
+        op == SSA_GUARD_CALLEE ||
         op == SSA_UNBOX_I32 ||
         op == SSA_UNBOX_F64 ||
         op == SSA_ADD_I32_OVF ||
@@ -97,6 +108,9 @@ pub fn ssa_op_requires_framestate(op: u8) -> bool {
         op == SSA_MUL_I32_OVF ||
         op == SSA_GENERIC_BINARY ||
         op == SSA_GENERIC_UNARY ||
+        op == SSA_GET_GLOBAL ||
+        op == SSA_GET_THIS ||
+        op == SSA_GET_UPVAL ||
         op == SSA_LOAD_SLOT ||
         op == SSA_STORE_SLOT ||
         op == SSA_LOAD_ELEM ||
@@ -117,11 +131,13 @@ pub fn ssa_op_has_side_effect(op: u8) -> bool {
         op == SSA_GUARD_SHAPE ||
         op == SSA_GUARD_ASSUMPTION ||
         op == SSA_GUARD_RANGE ||
+        op == SSA_GUARD_CALLEE ||
         op == SSA_ADD_I32_OVF ||
         op == SSA_SUB_I32_OVF ||
         op == SSA_MUL_I32_OVF ||
         op == SSA_GENERIC_BINARY ||
         op == SSA_GENERIC_UNARY ||
+        op == SSA_GET_GLOBAL ||
         op == SSA_STORE_SLOT ||
         op == SSA_STORE_ELEM ||
         op == SSA_STORE_FIELD ||
@@ -147,6 +163,9 @@ pub fn ssa_op_is_pure_gvn(op: u8) -> bool {
         op == SSA_DIV_F64 ||
         op == SSA_CMP_I32 ||
         op == SSA_CMP_F64 ||
+        op == SSA_IS_NULLISH ||
+        op == SSA_IS_NOT_UNDEF ||
+        op == SSA_CMP_CALLEE ||
         op == SSA_MATH_ABS_F64 ||
         op == SSA_MATH_MIN_F64 ||
         op == SSA_MATH_MAX_F64 ||
@@ -155,13 +174,41 @@ pub fn ssa_op_is_pure_gvn(op: u8) -> bool {
         op == SSA_BOX_F64
 }
 
+/// Returns true if the op can mutate heap objects, shapes, or array lengths.
 pub fn ssa_op_may_mutate_heap(op: u8) -> bool {
     return op == SSA_CALL ||
         op == SSA_STORE_SLOT ||
         op == SSA_STORE_FIELD ||
         op == SSA_STORE_ELEM ||
         op == SSA_GENERIC_BINARY ||
-        op == SSA_GENERIC_UNARY
+        op == SSA_GENERIC_UNARY ||
+        op == SSA_GET_GLOBAL
+}
+
+/// Returns true if the op can mutate object shapes (including unguarded stores,
+/// calls, generic ops, or element stores). A shape-guarded in-place slot store
+/// (`imm_i64 > 0` with `flags == 0`) updates an existing slot without transitioning.
+pub fn node_may_mutate_shapes(node: NodeView) -> bool {
+    if node.op == SSA_CALL || node.op == SSA_GENERIC_BINARY || node.op == SSA_GENERIC_UNARY ||
+       node.op == SSA_STORE_ELEM || node.op == SSA_GET_GLOBAL {
+        return true
+    }
+    if (node.op == SSA_STORE_FIELD || node.op == SSA_STORE_SLOT) && node.imm_i64 <= 0 {
+        return true
+    }
+    return false
+}
+
+/// Returns true if the op can mutate any array's length (calls, generic ops,
+/// element stores, or property stores such as `arr.length = k`).
+pub fn node_may_mutate_array_len(node: NodeView) -> bool {
+    return node.op == SSA_CALL ||
+        node.op == SSA_GENERIC_BINARY ||
+        node.op == SSA_GENERIC_UNARY ||
+        node.op == SSA_STORE_ELEM ||
+        node.op == SSA_STORE_FIELD ||
+        node.op == SSA_STORE_SLOT ||
+        node.op == SSA_GET_GLOBAL
 }
 
 pub fn ssa_op_name(op: u8) -> String {
@@ -176,6 +223,7 @@ pub fn ssa_op_name(op: u8) -> String {
     if op == SSA_GUARD_SHAPE { return "GuardShape" }
     if op == SSA_GUARD_ASSUMPTION { return "GuardAssumption" }
     if op == SSA_GUARD_RANGE { return "GuardRange" }
+    if op == SSA_GUARD_CALLEE { return "GuardCallee" }
     if op == SSA_UNBOX_I32 { return "UnboxI32" }
     if op == SSA_BOX_I32 { return "BoxI32" }
     if op == SSA_UNBOX_F64 { return "UnboxF64" }
@@ -189,8 +237,13 @@ pub fn ssa_op_name(op: u8) -> String {
     if op == SSA_DIV_F64 { return "DivF64" }
     if op == SSA_CMP_I32 { return "CmpI32" }
     if op == SSA_CMP_F64 { return "CmpF64" }
+    if op == SSA_IS_NULLISH { return "IsNullish" }
+    if op == SSA_IS_NOT_UNDEF { return "IsNotUndef" }
     if op == SSA_GENERIC_BINARY { return "GenericBinary" }
     if op == SSA_GENERIC_UNARY { return "GenericUnary" }
+    if op == SSA_GET_GLOBAL { return "GetGlobal" }
+    if op == SSA_GET_THIS { return "GetThis" }
+    if op == SSA_GET_UPVAL { return "GetUpval" }
     if op == SSA_MATH_ABS_F64 { return "MathAbsF64" }
     if op == SSA_MATH_MIN_F64 { return "MathMinF64" }
     if op == SSA_MATH_MAX_F64 { return "MathMaxF64" }
@@ -211,6 +264,7 @@ pub fn ssa_op_name(op: u8) -> String {
     if op == SSA_BRANCH { return "Branch" }
     if op == SSA_JUMP { return "Jump" }
     if op == SSA_RETURN { return "Return" }
+    if op == SSA_CMP_CALLEE { return "CmpCallee" }
     return "Unknown"
 }
 
@@ -431,7 +485,6 @@ impl AssumptionTable {
     }
 
     pub fn register(mut self, kind: u8, target_id: u32) -> AssumptionEntry {
-        // Deduplicate existing valid assumption for (kind, target_id).
         let es = self.entries.as_slice()
         let mut i = 0
         while i < es.len() {
@@ -523,6 +576,8 @@ pub struct SsaBlock {
     pub id: i32,
     pub kbc_start_pc: i32,
     pub kbc_end_pc: i32,
+    pub entry_fs_id: i32,
+    pub exit_fs_id: i32,
     pub is_loop_header: bool,
     pub is_cold: bool,
     pub loop_depth: i32,
@@ -540,6 +595,8 @@ impl SsaBlock {
             id: id,
             kbc_start_pc: kbc_start_pc,
             kbc_end_pc: kbc_start_pc,
+            entry_fs_id: SSA_INVALID_FS,
+            exit_fs_id: SSA_INVALID_FS,
             is_loop_header: false,
             is_cold: false,
             loop_depth: 0,
@@ -577,6 +634,7 @@ pub struct SsaGraph {
     pub func_id: u32,
     pub param_count: u16,
     pub reg_count: u16,
+    pub entry_fs_id: i32,
     pub node_budget: i64,
     pub bailed_out: bool,
     pub bailout_reason: String,
@@ -593,6 +651,7 @@ impl SsaGraph {
             func_id: func_id,
             param_count: param_count,
             reg_count: reg_count,
+            entry_fs_id: SSA_INVALID_FS,
             node_budget: SSA_MAX_NODES,
             bailed_out: false,
             bailout_reason: "",
@@ -605,6 +664,24 @@ impl SsaGraph {
     }
 
     pub fn node_view(self, nid: i32) -> NodeView {
+        if nid < 0 || (nid as i64) >= self.nodes.len() {
+            return NodeView {
+                id: SSA_INVALID_NODE,
+                op: SSA_NOP,
+                ty: TY_VOID,
+                flags: 0,
+                block_id: SSA_INVALID_BLOCK,
+                in0: SSA_INVALID_NODE,
+                in1: SSA_INVALID_NODE,
+                in2: SSA_INVALID_NODE,
+                aux_u32: 0,
+                aux2_u32: 0,
+                imm_i64: 0,
+                fs_id: SSA_INVALID_FS,
+                kbc_pc: 0,
+                dead: true,
+            }
+        }
         let s = self.nodes.as_slice()
         let i = nid as i64
         return NodeView {
@@ -623,6 +700,21 @@ impl SsaGraph {
             kbc_pc: s[i].kbc_pc,
             dead: s[i].dead,
         }
+    }
+
+    /// Return the 0-based schedule index of `nid` inside `blocks[block_id].nodes`,
+    /// or `-1` if absent. Used everywhere instead of unsafe `cand.id < nid` (P0-2).
+    pub fn node_schedule_index(self, block_id: i32, nid: i32) -> i64 {
+        if block_id < 0 || (block_id as i64) >= self.blocks.len() {
+            return -1
+        }
+        let ns = self.blocks.as_slice()[block_id as i64].nodes.as_slice()
+        let mut i: i64 = 0
+        while i < ns.len() {
+            if ns[i] == nid { return i }
+            i += 1
+        }
+        return -1
     }
 
     pub fn new_block(mut self, kbc_start_pc: i32) -> i32 {
@@ -649,6 +741,7 @@ impl SsaGraph {
 
     pub fn remove_edge(mut self, from_blk: i32, to_blk: i32) -> void {
         if from_blk < 0 || to_blk < 0 { return }
+        if (from_blk as i64) >= self.blocks.len() || (to_blk as i64) >= self.blocks.len() { return }
         let mut new_succs = Vec[i32].new()
         let ss = self.blocks.as_slice()[from_blk as i64].succs.as_slice()
         let mut i = 0
@@ -682,6 +775,11 @@ impl SsaGraph {
         fs_id: i32,
         kbc_pc: i32,
     ) -> i32 {
+        if block_id < 0 || (block_id as i64) >= self.blocks.len() {
+            self.bailed_out = true
+            self.bailout_reason = "invalid block_id during node allocation"
+            return SSA_INVALID_NODE
+        }
         if self.nodes.len() >= self.node_budget {
             self.bailed_out = true
             self.bailout_reason = "SSA node budget (8192) exceeded"
@@ -729,7 +827,6 @@ impl SsaGraph {
         return id
     }
 
-    /// Insert a node right before a block's terminator (or at end if none).
     pub fn insert_before_terminator(
         mut self,
         block_id: i32,
@@ -770,7 +867,6 @@ impl SsaGraph {
         return id
     }
 
-    /// Insert a node at the start of `block_id` immediately after any `SSA_PHI` nodes.
     pub fn insert_after_phis(
         mut self,
         block_id: i32,
@@ -813,7 +909,6 @@ impl SsaGraph {
         return id
     }
 
-    /// Insert a node right before `anchor_node_id` in its owning block.
     pub fn insert_before_node(
         mut self,
         anchor_node_id: i32,
@@ -828,6 +923,9 @@ impl SsaGraph {
         fs_id: i32,
         kbc_pc: i32,
     ) -> i32 {
+        if anchor_node_id < 0 || (anchor_node_id as i64) >= self.nodes.len() {
+            return SSA_INVALID_NODE
+        }
         let block_id = self.nodes.as_slice()[anchor_node_id as i64].block_id
         let id = self.alloc_node_raw(block_id, op, ty, in0, in1, in2, aux_u32, aux2_u32, imm_i64, fs_id, kbc_pc)
         if id < 0 { return id }
@@ -851,7 +949,6 @@ impl SsaGraph {
         return id
     }
 
-    /// Insert a node immediately after `anchor_node_id` in its owning block.
     pub fn insert_after_node(
         mut self,
         anchor_node_id: i32,
@@ -866,6 +963,9 @@ impl SsaGraph {
         fs_id: i32,
         kbc_pc: i32,
     ) -> i32 {
+        if anchor_node_id < 0 || (anchor_node_id as i64) >= self.nodes.len() {
+            return SSA_INVALID_NODE
+        }
         let block_id = self.nodes.as_slice()[anchor_node_id as i64].block_id
         let id = self.alloc_node_raw(block_id, op, ty, in0, in1, in2, aux_u32, aux2_u32, imm_i64, fs_id, kbc_pc)
         if id < 0 { return id }
@@ -889,7 +989,6 @@ impl SsaGraph {
         return id
     }
 
-    /// Insert a `SSA_PHI` at the very start of `block_id`.
     pub fn insert_phi(mut self, block_id: i32, ty: u8, vreg: u32, kbc_pc: i32) -> i32 {
         let id = self.alloc_node_raw(block_id, SSA_PHI, ty, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, vreg, 0, 0, SSA_INVALID_FS, kbc_pc)
         if id < 0 { return id }
@@ -906,19 +1005,21 @@ impl SsaGraph {
     }
 
     pub fn add_phi_operand(mut self, phi_id: i32, pred_blk: i32, val_id: i32) -> void {
+        if phi_id < 0 || (phi_id as i64) >= self.nodes.len() { return }
         self.nodes.as_mut_slice()[phi_id as i64].phi_preds.push(pred_blk)
         self.nodes.as_mut_slice()[phi_id as i64].extra_inputs.push(val_id)
     }
 
     pub fn add_extra_input(mut self, node_id: i32, val_id: i32) -> void {
+        if node_id < 0 || (node_id as i64) >= self.nodes.len() { return }
         self.nodes.as_mut_slice()[node_id as i64].extra_inputs.push(val_id)
     }
 
-    /// Move an existing node to before the terminator of `target_block`.
     pub fn move_node_before_terminator(mut self, node_id: i32, target_block: i32) -> void {
+        if node_id < 0 || (node_id as i64) >= self.nodes.len() { return }
+        if target_block < 0 || (target_block as i64) >= self.blocks.len() { return }
         let old_block = self.nodes.as_slice()[node_id as i64].block_id
         if old_block == target_block { return }
-        // Remove from old_block.
         let mut stripped = Vec[i32].new()
         let old_nodes = self.blocks.as_slice()[old_block as i64].nodes.as_slice()
         let mut i = 0
@@ -930,7 +1031,6 @@ impl SsaGraph {
         }
         self.blocks.as_mut_slice()[old_block as i64].nodes = stripped
 
-        // Insert before terminator in target_block.
         let dst = self.blocks.as_slice()[target_block as i64].nodes.as_slice()
         let n = dst.len()
         let mut insert_at = n
@@ -955,9 +1055,9 @@ impl SsaGraph {
         self.nodes.as_mut_slice()[node_id as i64].block_id = target_block
     }
 
-    /// Replace all uses of `old_id` with `new_id` across all SSA nodes and FrameStates.
     pub fn replace_all_uses(mut self, old_id: i32, new_id: i32) -> void {
         if old_id == new_id || old_id < 0 || new_id < 0 { return }
+        if (old_id as i64) >= self.nodes.len() || (new_id as i64) >= self.nodes.len() { return }
         let new_ty = self.nodes.as_slice()[new_id as i64].ty
         let mut i = 0
         while i < self.nodes.len() {
@@ -1006,6 +1106,86 @@ impl SsaGraph {
             self.blocks.as_mut_slice()[bi].nodes = next
             bi += 1
         }
+    }
+
+    /// Split all CFG critical edges (`u -> v` where `u.succs.len() > 1` AND `v.preds.len() > 1`)
+    /// by inserting dedicated trampoline blocks `mid` (`u -> mid -> v`) and updating
+    /// `SSA_BRANCH` targets and `SSA_PHI` predecessor lists (P0-7, P0-11).
+    pub fn split_critical_edges(mut self) -> i64 {
+        let mut splits: i64 = 0
+        let orig_nb = self.blocks.len()
+        let mut u: i64 = 0
+        while u < orig_nb {
+            if self.bailed_out { return splits }
+            let u_succs = self.blocks.as_slice()[u].succs.clone()
+            if u_succs.len() <= 1 {
+                u += 1
+                continue
+            }
+            let u_nlen = self.blocks.as_slice()[u].nodes.len()
+            if u_nlen == 0 {
+                u += 1
+                continue
+            }
+            let term_id = self.blocks.as_slice()[u].nodes.as_slice()[u_nlen - 1]
+            let term_op = self.nodes.as_slice()[term_id as i64].op
+            if term_op != SSA_BRANCH {
+                u += 1
+                continue
+            }
+
+            let mut si = 0
+            while si < u_succs.len() {
+                let v = u_succs.as_slice()[si]
+                if v >= 0 && (v as i64) < self.blocks.len() && self.blocks.as_slice()[v as i64].preds.len() > 1 {
+                    let v_pc = self.blocks.as_slice()[v as i64].kbc_start_pc
+                    let mid = self.new_block(v_pc)
+                    if mid < 0 { return splits }
+                    self.blocks.as_mut_slice()[mid as i64].is_cold = self.blocks.as_slice()[u].is_cold || self.blocks.as_slice()[v as i64].is_cold
+                    self.blocks.as_mut_slice()[mid as i64].entry_fs_id = self.blocks.as_slice()[u].exit_fs_id
+                    self.blocks.as_mut_slice()[mid as i64].exit_fs_id = self.blocks.as_slice()[u].exit_fs_id
+                    let _ = self.append_node(mid, SSA_JUMP, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, v as u32, 0, 0, SSA_INVALID_FS, v_pc)
+
+                    // Rewire CFG edges: u -> mid -> v.
+                    self.remove_edge(u as i32, v)
+                    self.add_edge(u as i32, mid)
+                    self.add_edge(mid, v)
+
+                    // Retarget branch arm in `u`.
+                    if self.nodes.as_slice()[term_id as i64].aux_u32 == (v as u32) {
+                        self.nodes.as_mut_slice()[term_id as i64].aux_u32 = mid as u32
+                    }
+                    if self.nodes.as_slice()[term_id as i64].aux2_u32 == (v as u32) {
+                        self.nodes.as_mut_slice()[term_id as i64].aux2_u32 = mid as u32
+                    }
+
+                    // Update Phi predecessor references in `v` from `u` -> `mid`.
+                    let v_nodes = self.blocks.as_slice()[v as i64].nodes.clone()
+                    let mut ni = 0
+                    while ni < v_nodes.len() {
+                        let vn = v_nodes.as_slice()[ni]
+                        if self.nodes.as_slice()[vn as i64].op == SSA_PHI {
+                            let mut pi = 0
+                            while pi < self.nodes.as_slice()[vn as i64].phi_preds.len() {
+                                if self.nodes.as_slice()[vn as i64].phi_preds.as_slice()[pi] == (u as i32) {
+                                    let _ = self.nodes.as_mut_slice()[vn as i64].phi_preds.set(pi, mid)
+                                }
+                                pi += 1
+                            }
+                        }
+                        ni += 1
+                    }
+                    splits += 1
+                }
+                si += 1
+            }
+            u += 1
+        }
+        if splits > 0 {
+            self.compute_dominators()
+            self.detect_natural_loops()
+        }
+        return splits
     }
 
     pub fn live_node_count(self) -> i64 {
@@ -1064,7 +1244,6 @@ impl SsaGraph {
         return count
     }
 
-    /// Compute reverse post-order (RPO) of reachable CFG blocks starting at block 0.
     pub fn compute_rpo(self) -> Vec[i32] {
         let nb = self.blocks.len()
         if nb == 0 {
@@ -1077,7 +1256,6 @@ impl SsaGraph {
             i += 1
         }
         let mut postorder = Vec[i32].with_capacity(nb)
-        // Iterative DFS using explicit (block_id, next_succ_idx) stack.
         let mut stk_blk = Vec[i32].with_capacity(nb)
         let mut stk_idx = Vec[i64].with_capacity(nb)
         stk_blk.push(0)
@@ -1113,7 +1291,6 @@ impl SsaGraph {
         return rpo
     }
 
-    /// Compute immediate dominators via Cooper-Harvey-Kennedy iterative algorithm.
     pub fn compute_dominators(mut self) -> void {
         let nb = self.blocks.len()
         if nb == 0 { return }
@@ -1150,7 +1327,6 @@ impl SsaGraph {
                         if new_idom == SSA_INVALID_BLOCK {
                             new_idom = p
                         } else {
-                            // Intersect(p, new_idom)
                             let mut f1 = p
                             let mut f2 = new_idom
                             let mut guard = 0
@@ -1179,9 +1355,13 @@ impl SsaGraph {
         }
     }
 
+    /// True iff reachable block `a` dominates reachable block `b` (P1-3: unreachable blocks NEVER dominate).
     pub fn dominates(self, a: i32, b: i32) -> bool {
-        if a == b { return true }
         if a < 0 || b < 0 { return false }
+        if (a as i64) >= self.blocks.len() || (b as i64) >= self.blocks.len() { return false }
+        if self.blocks.as_slice()[a as i64].idom == SSA_INVALID_BLOCK { return false }
+        if self.blocks.as_slice()[b as i64].idom == SSA_INVALID_BLOCK { return false }
+        if a == b { return true }
         let mut cur = b
         let mut steps = 0
         while cur >= 0 && steps < 1024 {
@@ -1194,8 +1374,8 @@ impl SsaGraph {
         return false
     }
 
-    /// Identify natural loops from backedges (tail -> header where header dominates tail),
-    /// populate `is_loop_header`, `loop_depth`, `loop_header_id`, and `preheader_id`.
+    /// Identify natural loops from reachable backedges and ONLY assign `preheader_id`
+    /// when a single outside predecessor jumps EXCLUSIVELY to the loop header (P0-1, P1-3).
     pub fn detect_natural_loops(mut self) -> void {
         let nb = self.blocks.len()
         let mut i = 0
@@ -1207,16 +1387,18 @@ impl SsaGraph {
             i += 1
         }
 
-        // Scan every edge b -> h where h dominates b.
         let mut b: i64 = 0
         while b < nb {
+            if self.blocks.as_slice()[b].idom == SSA_INVALID_BLOCK {
+                b += 1
+                continue
+            }
             let succs = self.blocks.as_slice()[b].succs.clone()
             let mut si = 0
             while si < succs.len() {
                 let h = succs.as_slice()[si]
                 if self.dominates(h, b as i32) {
                     self.blocks.as_mut_slice()[h as i64].is_loop_header = true
-                    // Walk backwards from b to h to collect natural loop body.
                     let mut in_loop = Vec[u8].with_capacity(nb)
                     let mut k = 0
                     while k < nb {
@@ -1244,7 +1426,6 @@ impl SsaGraph {
                         }
                     }
 
-                    // Mark depth and header for all blocks in this loop.
                     k = 0
                     while k < nb {
                         if in_loop.as_slice()[k] == 1 {
@@ -1257,21 +1438,26 @@ impl SsaGraph {
                         k += 1
                     }
 
-                    // Identify single preheader (a predecessor of h outside the loop).
+                    // Strict exclusive preheader check (P0-1):
+                    // 1. Exactly 1 reachable predecessor outside the loop.
+                    // 2. That predecessor's ONLY outgoing successor is `h`!
                     let h_preds = self.blocks.as_slice()[h as i64].preds.as_slice()
                     let mut outside_count = 0
                     let mut candidate_preheader = SSA_INVALID_BLOCK
                     let mut pi = 0
                     while pi < h_preds.len() {
                         let p = h_preds[pi]
-                        if p >= 0 && in_loop.as_slice()[p as i64] == 0 {
+                        if p >= 0 && in_loop.as_slice()[p as i64] == 0 && self.blocks.as_slice()[p as i64].idom != SSA_INVALID_BLOCK {
                             outside_count += 1
                             candidate_preheader = p
                         }
                         pi += 1
                     }
-                    if outside_count == 1 {
-                        self.blocks.as_mut_slice()[h as i64].preheader_id = candidate_preheader
+                    if outside_count == 1 && candidate_preheader >= 0 {
+                        let p_succs = self.blocks.as_slice()[candidate_preheader as i64].succs.as_slice()
+                        if p_succs.len() == 1 && p_succs[0] == h {
+                            self.blocks.as_mut_slice()[h as i64].preheader_id = candidate_preheader
+                        }
                     }
                 }
                 si += 1
@@ -1280,11 +1466,6 @@ impl SsaGraph {
         }
     }
 
-    /// Verify hard Graal P2/P3a invariants:
-    /// 1. Node count <= 8,192 (bounded IR budget).
-    /// 2. Every live side-effecting / guarding / deopting op has a valid `fs_id`.
-    /// 3. Every live operand references an in-bounds live node.
-    /// 4. Every reachable block ends with a terminator.
     pub fn verify(self) -> Result[void, String] {
         if self.bailed_out {
             return Err("graph bailed out: " + self.bailout_reason)
