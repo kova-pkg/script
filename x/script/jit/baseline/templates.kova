@@ -296,6 +296,11 @@ fn a64_emit_pic_prop_access(
 
     // Load receiver ScriptValue: ins.b for GET, ins.a for SET.
     let recv_reg = if is_store { ins.a } else { ins.b }
+    // P0-13: If `recv_reg` is currently cached as TAG_INT in LocalRegCache, it is provably
+    // NOT a TAG_OBJECT (and canonical regs[recv_reg] may hold a stale pre-overwrite object!).
+    if cache.find_int(recv_reg) != None {
+        return a64_emit_b(mut buf, miss_lbl)
+    }
     a64_emit_load_sv_pair(mut buf, X20, recv_reg as i64, X9, X10)?
     // Reload X15 in case recv_reg * 16 > 504 clobbered X15.
     if (recv_reg as i64) * SV_SIZE > 504 {
@@ -641,6 +646,7 @@ fn mark_block_starts(func: CompiledFunc, entry_pc: i64) -> Vec[u8] {
 pub fn emit_baseline_aarch64(
     func: CompiledFunc,
     consts_len: i64,
+    has_f64_ops: bool,
     target: Target,
     entry_pc: i64,
     is_osr: bool,
@@ -791,7 +797,9 @@ pub fn emit_baseline_aarch64(
                     mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
                     ABI_EXIT_DEOPT, ABI_DEOPT_TYPE_GUARD, false, cache.snapshot_dirty_spills(),
                 )
-                if let Some(src_slot) = cache.find_int(ins.b) {
+                if !has_f64_ops || cache.find_int(ins.b) != None {
+                    // P1-1: Keep LocalRegCache hot on integer loops!
+                    let src_slot = a64_load_int_operand(mut buf, mut cache, ins.b, -1, type_deopt)?
                     let dst_acq = cache.acquire_slot(ins.a, TAG_INT, true, src_slot, -1)
                     if dst_acq.has_evict_spill {
                         a64_emit_spill_single(mut buf, dst_acq.slot_idx, dst_acq.evict_vreg, dst_acq.evict_tag)?
@@ -878,20 +886,6 @@ pub fn emit_baseline_aarch64(
                     a64_emit_spill_single(mut buf, dst_acq.slot_idx, dst_acq.evict_vreg, dst_acq.evict_tag)?
                 }
                 buf.emit_a64(a64_enc_mov_reg(a64_cache_reg(dst_acq.slot_idx), X9))?
-            } else if uop == UN_BIT_NOT {
-                let type_deopt = a64_register_deopt_stub(
-                    mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
-                    ABI_EXIT_DEOPT, ABI_DEOPT_TYPE_GUARD, false, Vec[CacheSpillOp].new(),
-                )
-                buf.emit_x64(x64_enc_load_mem(R10, Mem.at(RBX, (ins.b as i64) * SV_SIZE + SV_OFF_TAG), 1, false))?
-                buf.emit_x64(x64_enc_cmp_imm(R10, TAG_INT as i64))?
-                x64_emit_jcc(mut buf, X64Cond.Ne, type_deopt)?
-                buf.emit_x64(x64_enc_mov_rm(R8, Mem.at(RBX, (ins.b as i64) * SV_SIZE)))?
-                buf.emit_x64(x64_enc_not(R8, 32))?
-                buf.emit_x64(x64_enc_shl(R8, 32))?
-                buf.emit_x64(x64_enc_sar(R8, 32))?
-                buf.emit_x64(x64_enc_mov_ri64(R10, sv_scalar_meta_word(TAG_INT)))?
-                x64_emit_store_sv(mut buf, RBX, ins.a as i64, R10, R8)?
             } else if uop == UN_NOT {
                 if let Some(src_slot) = cache.find_int(ins.b) {
                     buf.emit_a64(a64_enc_cmp_imm(a64_cache_reg(src_slot), 0))?
@@ -982,7 +976,7 @@ pub fn emit_baseline_aarch64(
                     a64_emit_spill_single(mut buf, dst_acq.slot_idx, dst_acq.evict_vreg, dst_acq.evict_tag)?
                 }
                 buf.emit_a64(a64_enc_mov_reg(a64_cache_reg(dst_acq.slot_idx), X9))?
-            } else if supports_f64 && (cache.find_int(ins.b) == None || cache.find_int(ins.c) == None) {
+            } else if has_f64_ops && supports_f64 && (cache.find_int(ins.b) == None || cache.find_int(ins.c) == None) {
                 // Dual i32-fastpath + inline hardware f64 path (zero LocalRegCache divergence!).
                 let type_deopt = a64_register_deopt_stub(
                     mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
@@ -1754,15 +1748,22 @@ pub fn emit_baseline_x86_64(
     }
     let epilogue_lbl = buf.new_label()
 
-    // Prologue: CALL pushes 8B return address (RSP % 16 == 8). 6 pushes = 48B (still 8 mod 16).
-    // Subtract 8B (SysV) or 40B (Win64 = 8B alignment + 32B shadow space) so RSP % 16 == 0!
-    let stack_adj: i64 = if target == Target.X86_64Windows { 40 } else { 8 }
+    // Prologue: CALL pushes 8B return address (RSP % 16 == 8).
+    // SysV: 6 pushes = 48B (56B total -> sub 8B = 64B, RSP % 16 == 0).
+    // Win64 (P0-14): RDI and RSI are callee-saved! 8 pushes = 64B (72B total -> sub 40B = 112B,
+    // RSP % 16 == 0 with 32B Win64 shadow space!).
+    let is_win = target == Target.X86_64Windows
+    let stack_adj: i64 = if is_win { 40 } else { 8 }
     buf.emit_x64(x64_enc_push(RBP))?
     buf.emit_x64(x64_enc_push(RBX))?
     buf.emit_x64(x64_enc_push(R12))?
     buf.emit_x64(x64_enc_push(R13))?
     buf.emit_x64(x64_enc_push(R14))?
     buf.emit_x64(x64_enc_push(R15))?
+    if is_win {
+        buf.emit_x64(x64_enc_push(RDI))?
+        buf.emit_x64(x64_enc_push(RSI))?
+    }
     buf.emit_x64(x64_enc_sub_imm(RSP, stack_adj))?
 
     // Normalize arg0 (`RCX` on Win64, `RDI` on SysV) -> `RBP`.
@@ -1838,9 +1839,13 @@ pub fn emit_baseline_x86_64(
                     mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
                     ABI_EXIT_DEOPT, ABI_DEOPT_TYPE_GUARD, false, Vec[CacheSpillOp].new(),
                 )
+                let ok_num = buf.new_label()
                 buf.emit_x64(x64_enc_load_mem(R10, Mem.at(RBX, (ins.b as i64) * SV_SIZE + SV_OFF_TAG), 1, false))?
                 buf.emit_x64(x64_enc_cmp_imm(R10, TAG_INT as i64))?
+                x64_emit_jcc(mut buf, X64Cond.E, ok_num)?
+                buf.emit_x64(x64_enc_cmp_imm(R10, TAG_FLOAT as i64))?
                 x64_emit_jcc(mut buf, X64Cond.Ne, type_deopt)?
+                buf.bind_label(ok_num)?
                 x64_emit_load_sv(mut buf, RBX, ins.b as i64, R8, R9)?
                 x64_emit_store_sv(mut buf, RBX, ins.a as i64, R8, R9)?
             } else if uop == UN_NEG {
@@ -1852,7 +1857,11 @@ pub fn emit_baseline_x86_64(
                     mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
                     ABI_EXIT_DEOPT, ABI_DEOPT_INT32_OVERFLOW, false, Vec[CacheSpillOp].new(),
                 )
+                let fneg_lbl = buf.new_label()
+                let done_lbl = buf.new_label()
                 buf.emit_x64(x64_enc_load_mem(R10, Mem.at(RBX, (ins.b as i64) * SV_SIZE + SV_OFF_TAG), 1, false))?
+                buf.emit_x64(x64_enc_cmp_imm(R10, TAG_FLOAT as i64))?
+                x64_emit_jcc(mut buf, X64Cond.E, fneg_lbl)?
                 buf.emit_x64(x64_enc_cmp_imm(R10, TAG_INT as i64))?
                 x64_emit_jcc(mut buf, X64Cond.Ne, type_deopt)?
                 buf.emit_x64(x64_enc_mov_rm(R9, Mem.at(RBX, (ins.b as i64) * SV_SIZE)))?
@@ -1869,6 +1878,15 @@ pub fn emit_baseline_x86_64(
                 x64_emit_jcc(mut buf, X64Cond.G, ovf_deopt)?
                 buf.emit_x64(x64_enc_mov_ri64(R10, sv_scalar_meta_word(TAG_INT)))?
                 x64_emit_store_sv(mut buf, RBX, ins.a as i64, R10, R8)?
+                x64_emit_jmp(mut buf, done_lbl)?
+                // P2-3: IEEE-754 f64 negation flips sign bit 63 cleanly (`-0.0`, `-NaN` exact).
+                buf.bind_label(fneg_lbl)?
+                buf.emit_x64(x64_enc_mov_rm(R8, Mem.at(RBX, (ins.b as i64) * SV_SIZE)))?
+                buf.emit_x64(x64_enc_mov_ri64(R9, -9223372036854775807 - 1))?
+                buf.emit_x64(x64_enc_xor(R8, R9))?
+                buf.emit_x64(x64_enc_mov_ri64(R10, sv_scalar_meta_word(TAG_FLOAT)))?
+                x64_emit_store_sv(mut buf, RBX, ins.a as i64, R10, R8)?
+                buf.bind_label(done_lbl)?
             } else if uop == UN_BIT_NOT {
                 let type_deopt = a64_register_deopt_stub(
                     mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
@@ -2067,20 +2085,38 @@ pub fn emit_baseline_x86_64(
                 mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
                 ABI_EXIT_DEOPT, ABI_DEOPT_TYPE_GUARD, false, Vec[CacheSpillOp].new(),
             )
+            let taken_lbl = buf.new_label()
+            let fall_lbl = buf.new_label()
+            let flt_lbl = buf.new_label()
             buf.emit_x64(x64_enc_load_mem(R10, Mem.at(RBX, (ins.a as i64) * SV_SIZE + SV_OFF_TAG), 1, false))?
+            buf.emit_x64(x64_enc_cmp_imm(R10, TAG_FLOAT as i64))?
+            x64_emit_jcc(mut buf, X64Cond.E, flt_lbl)?
             buf.emit_x64(x64_enc_cmp_imm(R10, TAG_INT as i64))?
             x64_emit_jcc(mut buf, X64Cond.G, type_deopt)?
             buf.emit_x64(x64_enc_mov_rm(R9, Mem.at(RBX, (ins.a as i64) * SV_SIZE)))?
             buf.emit_x64(x64_enc_test(R9, R9))?
-
-            let taken_lbl = buf.new_label()
-            let fall_lbl = buf.new_label()
             if ins.op == OP_JUMP_IF_FALSE {
                 x64_emit_jcc(mut buf, X64Cond.E, taken_lbl)?
             } else {
                 x64_emit_jcc(mut buf, X64Cond.Ne, taken_lbl)?
             }
             x64_emit_jmp(mut buf, fall_lbl)?
+            // P2-3: IEEE-754 f64 truthiness (NaN -> PF=1 -> falsy; +-0.0 -> ZF=1 -> falsy).
+            buf.bind_label(flt_lbl)?
+            buf.emit_x64(x64_enc_mov_rm(R9, Mem.at(RBX, (ins.a as i64) * SV_SIZE)))?
+            buf.emit_x64(x64_enc_movq_xmm_r64(XMM0, R9))?
+            buf.emit_x64(x64_enc_mov_ri64(RAX, 0))?
+            buf.emit_x64(x64_enc_movq_xmm_r64(XMM1, RAX))?
+            buf.emit_x64(x64_enc_ucomisd(XMM0, XMM1))?
+            if ins.op == OP_JUMP_IF_FALSE {
+                x64_emit_jcc(mut buf, X64Cond.P, taken_lbl)?
+                x64_emit_jcc(mut buf, X64Cond.E, taken_lbl)?
+                x64_emit_jmp(mut buf, fall_lbl)?
+            } else {
+                x64_emit_jcc(mut buf, X64Cond.P, fall_lbl)?
+                x64_emit_jcc(mut buf, X64Cond.Ne, taken_lbl)?
+                x64_emit_jmp(mut buf, fall_lbl)?
+            }
             buf.bind_label(taken_lbl)?
             if ins.imm <= pc {
                 x64_emit_fuel_and_interrupt(mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count)?
@@ -2153,6 +2189,10 @@ pub fn emit_baseline_x86_64(
     // Epilogue.
     buf.bind_label(epilogue_lbl)?
     buf.emit_x64(x64_enc_add_imm(RSP, stack_adj))?
+    if is_win {
+        buf.emit_x64(x64_enc_pop(RSI))?
+        buf.emit_x64(x64_enc_pop(RDI))?
+    }
     buf.emit_x64(x64_enc_pop(R15))?
     buf.emit_x64(x64_enc_pop(R14))?
     buf.emit_x64(x64_enc_pop(R13))?

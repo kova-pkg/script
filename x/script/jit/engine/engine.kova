@@ -148,6 +148,7 @@ fn graal_compile_t2_native(
     constants: []ScriptValue,
     func_idx: u32,
     semantics_id: u64,
+    realm_id: u64,
     arith_sites: []ArithFeedback,
     prop_sites: []PropFeedback,
 ) -> Option[CodeImage] {
@@ -159,7 +160,7 @@ fn graal_compile_t2_native(
     }
     let prof = feedback_slices_to_t2_profile(arith_sites, prop_sites)
     let target = jit_host_target()
-    return match compile_kbc_t2_native(func, move const_vec, func_idx, semantics_id, prof, CalleeRegistry.new(), target) {
+    return match compile_kbc_t2_native(func, move const_vec, func_idx, semantics_id, realm_id, prof, CalleeRegistry.new(), target) {
         Ok(move out) => move out.image,
         Err(_) => None,
     }

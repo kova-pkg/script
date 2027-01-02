@@ -245,10 +245,12 @@ pub struct RegisterVm {
     susp_tokens: Vec[SuspTokenEntry],
     stat_temp_arg_vec_allocs: Vec[i64],
     stat_arguments_array_allocs: Vec[i64],
+    last_global_write_epoch: u64,
 }
 
 impl RegisterVm {
     pub fn create(move realm: Realm, lang: dyn LangSemantics) -> RegisterVm {
+        let init_g_epoch = realm.global_write_epoch
         let mut intr = Vec[Option[InterruptHandle]].with_capacity(1)
         intr.push(None)
         let mut dt = Vec[i64].with_capacity(1)
@@ -283,6 +285,7 @@ impl RegisterVm {
             susp_tokens: Vec[SuspTokenEntry].with_capacity(0),
             stat_temp_arg_vec_allocs: stat_vec,
             stat_arguments_array_allocs: stat_args,
+            last_global_write_epoch: init_g_epoch,
         }
     }
 
@@ -444,6 +447,10 @@ impl RegisterVm {
     }
 
     pub fn sync_assumptions(mut self) -> i64 {
+        if self.realm.global_write_epoch != self.last_global_write_epoch {
+            self.last_global_write_epoch = self.realm.global_write_epoch
+            let _ = self.assumptions.on_all_globals_mutated()
+        }
         let _ = self.assumptions.sync_shape_table_epochs(
             self.realm.shapes.proto_epoch(),
             self.realm.shapes.mutation_epoch(),
@@ -782,17 +789,33 @@ impl RegisterVm {
             let link_f = self.jit_regions.iter_get(target_link_fast)
             if !link_f.is_osr && link_f.entry_pc == 0 && !link_f.t2_native_ready {
                 let host_tid_fn = compiler.host_target_id
-                let t2_key_fast = CodeCacheKey.new(
+                let tid = host_tid_fn()
+                let t2_key_shared = CodeCacheKey.new(
                     link_f.unit_hash,
                     CODE_CACHE_KBC_VER_V1,
                     BRIDGE_SEMANTICS_TS_V1,
                     CODE_CACHE_ABI_VER_V1,
                     0,
                     false,
-                    host_tid_fn(),
+                    tid,
                     2,
                 )
-                if let Some(existing_t2) = self.jit_store_slot.as_mut_slice()[0].cache.lookup(t2_key_fast) {
+                let realm_sem = BRIDGE_SEMANTICS_TS_V1 ^ (((self.realm.realm_id & 0xffffffffu64) << 32) | ((self.realm.realm_id + 1u64) & 0xffffffffu64))
+                let t2_key_realm = CodeCacheKey.new(
+                    link_f.unit_hash,
+                    CODE_CACHE_KBC_VER_V1,
+                    realm_sem,
+                    CODE_CACHE_ABI_VER_V1,
+                    0,
+                    false,
+                    tid,
+                    2,
+                )
+                let hit_opt = match self.jit_store_slot.as_mut_slice()[0].cache.lookup(t2_key_shared) {
+                    Some(idx) => Some(idx),
+                    None => self.jit_store_slot.as_mut_slice()[0].cache.lookup(t2_key_realm),
+                }
+                if let Some(existing_t2) = hit_opt {
                     let t2_id = self.jit_store_slot.as_slice()[0].cache.entries.as_slice()[existing_t2].image_id
                     self.jit_regions.as_mut_slice()[target_link_fast].t2_cache_entry_idx = existing_t2
                     self.jit_regions.as_mut_slice()[target_link_fast].t2_cache_image_id = t2_id
@@ -850,17 +873,33 @@ impl RegisterVm {
             let link_cur = self.jit_regions.iter_get(target_link_idx)
             if !link_cur.is_osr && link_cur.entry_pc == 0 && !link_cur.t2_native_ready && self.tiering.platform_wx_supported {
                 let host_tid_fn = compiler.host_target_id
-                let t2_key = CodeCacheKey.new(
+                let tid = host_tid_fn()
+                let t2_key_s = CodeCacheKey.new(
                     link_cur.unit_hash,
                     CODE_CACHE_KBC_VER_V1,
                     BRIDGE_SEMANTICS_TS_V1,
                     CODE_CACHE_ABI_VER_V1,
                     0,
                     false,
-                    host_tid_fn(),
+                    tid,
                     2,
                 )
-                if let Some(existing_t2) = self.jit_store_slot.as_mut_slice()[0].cache.lookup(t2_key) {
+                let realm_sem = BRIDGE_SEMANTICS_TS_V1 ^ (((self.realm.realm_id & 0xffffffffu64) << 32) | ((self.realm.realm_id + 1u64) & 0xffffffffu64))
+                let t2_key_r = CodeCacheKey.new(
+                    link_cur.unit_hash,
+                    CODE_CACHE_KBC_VER_V1,
+                    realm_sem,
+                    CODE_CACHE_ABI_VER_V1,
+                    0,
+                    false,
+                    tid,
+                    2,
+                )
+                let hit_opt = match self.jit_store_slot.as_mut_slice()[0].cache.lookup(t2_key_s) {
+                    Some(idx) => Some(idx),
+                    None => self.jit_store_slot.as_mut_slice()[0].cache.lookup(t2_key_r),
+                }
+                if let Some(existing_t2) = hit_opt {
                     let t2_id = self.jit_store_slot.as_slice()[0].cache.entries.as_slice()[existing_t2].image_id
                     self.jit_regions.as_mut_slice()[target_link_idx].t2_cache_entry_idx = existing_t2
                     self.jit_regions.as_mut_slice()[target_link_idx].t2_cache_image_id = t2_id
@@ -876,6 +915,7 @@ impl RegisterVm {
                             self.realm.modules.as_slice()[mi].module.constants.as_slice(),
                             func_idx,
                             BRIDGE_SEMANTICS_TS_V1,
+                            self.realm.realm_id,
                             self.feedback.vectors.as_slice()[fb_idx].arith.as_slice(),
                             self.feedback.vectors.as_slice()[fb_idx].props.as_slice(),
                         )
@@ -885,6 +925,7 @@ impl RegisterVm {
                             self.realm.modules.as_slice()[mi].module.constants.as_slice(),
                             func_idx,
                             BRIDGE_SEMANTICS_TS_V1,
+                            self.realm.realm_id,
                             empty_arith,
                             empty_prop,
                         )
@@ -1383,8 +1424,10 @@ impl RegisterVm {
             self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].is_derived_ctor {
             return T1DispatchOutcome.NotTaken
         }
+        let is_top_level_entry = func_idx == self.realm.modules.as_slice()[mi].module.entry_func
         let link_idx = self.find_or_create_jit_region(mod_idx, func_idx, header_pc, backedge_pc, true)
-        if self.jit_regions.as_slice()[link_idx].t1_unsupported && (!self.t2_enabled || self.jit_regions.as_slice()[link_idx].t2_attempted) {
+        if self.jit_regions.as_slice()[link_idx].t1_unsupported &&
+            (!self.t2_enabled || is_top_level_entry || self.jit_regions.as_slice()[link_idx].t2_attempted) {
             return T1DispatchOutcome.NotTaken
         }
         if !self.jit_regions.as_slice()[link_idx].t1_osr_checked {
@@ -1398,7 +1441,8 @@ impl RegisterVm {
                     backedge_pc,
                 ) {
                     self.jit_regions.as_mut_slice()[link_idx].t1_unsupported = true
-                    if !self.t2_enabled {
+                    if !self.t2_enabled || is_top_level_entry {
+                        self.jit_regions.as_mut_slice()[link_idx].t2_attempted = true
                         return T1DispatchOutcome.NotTaken
                     }
                 }
@@ -1407,7 +1451,6 @@ impl RegisterVm {
         let rid = self.jit_regions.as_slice()[link_idx].region_id
         self.tiering.record_backedges(rid, 16)
 
-        let is_top_level_entry = func_idx == self.realm.modules.as_slice()[mi].module.entry_func
         if self.t2_enabled && self.tier_policy == TierPolicy.Adaptive &&
             !is_top_level_entry &&
             total_be >= self.tiering.params.t2_backedge_threshold &&
@@ -1882,6 +1925,9 @@ impl RegisterVm {
 
     @no_suspend
     pub fn eval_module(mut self, mod_idx: u32) -> Result[ScriptValue, ScriptError] {
+        if self.assumptions.cell_count() > 0 && self.realm.global_write_epoch != self.last_global_write_epoch {
+            let _ = self.sync_assumptions()
+        }
         self.link_module(mod_idx)?
         self.instantiate_linked_module(mod_idx)?
         let mut stack = Vec[u32].new()
@@ -2358,8 +2404,8 @@ impl RegisterVm {
         let a1 = if argc >= 2 { st[arg_base + 1] } else { u }
         let a2 = if argc >= 3 { st[arg_base + 2] } else { u }
         let a3 = if argc >= 4 { st[arg_base + 3] } else { u }
-        let clamped: u8 = if argc <= 0 { 0 } else if argc >= 4 { 4 } else { argc as u8 }
-        return FastNativeArgs { count: clamped, a0: a0, a1: a1, a2: a2, a3: a3 }
+        let cnt: u8 = if argc <= 0 { 0 } else if argc > 255 { 255 } else { argc as u8 }
+        return FastNativeArgs { count: cnt, a0: a0, a1: a1, a2: a2, a3: a3 }
     }
 
     // Zero-heap-allocation fast native invocation helper (`S54-1`).
@@ -2400,6 +2446,7 @@ impl RegisterVm {
         let res = self.realm.call_fast_native_by_id(nf.fast_host_id as u32, eff_this, args)
         if has_assump {
             if self.realm.global_write_epoch != prev_g_epoch {
+                self.last_global_write_epoch = self.realm.global_write_epoch
                 self.on_all_globals_assumption_mutated()
             }
             if self.realm.shapes.proto_epoch() != prev_p_epoch {
@@ -2447,7 +2494,7 @@ impl RegisterVm {
         defer {
             if self.assumptions.cell_count() > 0 {
                 let _ = self.sync_assumptions()
-                if nf.host_idx >= 0 {
+                if nf.host_idx >= 0 || nf.fast_host_id >= 0 {
                     self.on_all_globals_assumption_mutated()
                     self.on_proto_assumption_mutated(-1)
                 } else if arg0_oid >= 0 {
@@ -2470,6 +2517,18 @@ impl RegisterVm {
                 self.realm.exec_state.native_depth = prev_nd
             }
             self.unpin_reg_stack(saved_nr)
+        }
+        if nf.fast_host_id >= 0 {
+            // P0-11: Support fast native callbacks through indirect paths (.call/.apply/spread/Array.map/getters/Promise.then)!
+            let u = ScriptValue.undefined()
+            let argc = args.len()
+            let a0 = if argc >= 1 { args.iter_get(0) } else { u }
+            let a1 = if argc >= 2 { args.iter_get(1) } else { u }
+            let a2 = if argc >= 3 { args.iter_get(2) } else { u }
+            let a3 = if argc >= 4 { args.iter_get(3) } else { u }
+            let cnt: u8 = if argc <= 0 { 0 } else if argc > 255 { 255 } else { argc as u8 }
+            let fargs = FastNativeArgs { count: cnt, a0: a0, a1: a1, a2: a2, a3: a3 }
+            return self.realm.call_fast_native_by_id(nf.fast_host_id as u32, eff_this, fargs)
         }
         if nf.host_idx >= 0 {
             let ctx = HostCallCtx { this_val: eff_this }
@@ -4459,6 +4518,7 @@ impl RegisterVm {
         let mut hot_quick_hits: i64 = 0
         let mut hot_super_hits: i64 = 0
         let mut hot_backedges: i64 = 0
+        let mut osr_be_count: i64 = 0
         while self.realm.exec_state.frames.len() > floor {
             if reload_frame {
                 ticks = self.dispatch_ticks.iter_get(0)
@@ -5022,93 +5082,6 @@ impl RegisterVm {
                         }
                         self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_GENERIC)
                         self.p0_metrics.quickened_despecs += 1
-                    } else if qop == QOP_CALL_FAST_NATIVE {
-                        let is_method_q = q.flags != 0
-                        let rb_q = base + (q.b as i64)
-                        let callee_q = self.realm.exec_state.reg_stack.iter_get(if is_method_q { rb_q + 1 } else { rb_q })
-                        let exp_oid = q.aux0 as u32
-                        if callee_q.tag == TAG_OBJECT && callee_q.aux == exp_oid {
-                            let prev_nd_q = self.realm.exec_state.native_depth
-                            if prev_nd_q < NATIVE_REENTRY_LIMIT {
-                                let arg_base_q = if is_method_q { rb_q + 2 } else { rb_q + 1 }
-                                let argc_q = q.c as i64
-                                let fast_id_q = q.aux1 as i64
-                                let recv_q = if is_method_q {
-                                    self.realm.exec_state.reg_stack.iter_get(rb_q)
-                                } else if q.subop != 0 {
-                                    self.realm.native_fns.as_slice()[q.aux2 as i64].bound_recv
-                                } else {
-                                    ScriptValue.undefined()
-                                }
-                                let st_q = self.realm.exec_state.reg_stack.as_slice()
-                                let u_q = ScriptValue.undefined()
-                                let a0_q = if argc_q >= 1 { st_q[arg_base_q] } else { u_q }
-                                let a1_q = if argc_q >= 2 { st_q[arg_base_q + 1] } else { u_q }
-                                let a2_q = if argc_q >= 3 { st_q[arg_base_q + 2] } else { u_q }
-                                let a3_q = if argc_q >= 4 { st_q[arg_base_q + 3] } else { u_q }
-                                let prim_only = !recv_q.is_object() && !recv_q.is_heap_string() &&
-                                    (argc_q < 1 || (!a0_q.is_object() && !a0_q.is_heap_string())) &&
-                                    (argc_q < 2 || (!a1_q.is_object() && !a1_q.is_heap_string())) &&
-                                    (argc_q < 3 || (!a2_q.is_object() && !a2_q.is_heap_string())) &&
-                                    (argc_q < 4 || (!a3_q.is_object() && !a3_q.is_heap_string()))
-                                if prim_only && fast_id_q >= 0 && fast_id_q < self.realm.fast_host_fns.len() {
-                                    self.realm.exec_state.native_depth = prev_nd_q + 1
-                                    let prev_g_ep = self.realm.global_write_epoch
-                                    let fast_args_q = FastNativeArgs { count: argc_q as u8, a0: a0_q, a1: a1_q, a2: a2_q, a3: a3_q }
-                                    let call_res = self.realm.call_fast_native_by_id(fast_id_q as u32, recv_q, fast_args_q)
-                                    self.realm.exec_state.native_depth = prev_nd_q
-                                    if self.realm.global_write_epoch != prev_g_ep && self.assumptions.cell_count() > 0 {
-                                        self.on_all_globals_assumption_mutated()
-                                        if !self.quickening.plans.as_slice()[plan_idx].valid {
-                                            plan_idx = -1
-                                        }
-                                    }
-                                    match call_res {
-                                        Ok(v) => {
-                                            let _ = self.realm.exec_state.reg_stack.set(base + (q.a as i64), v)
-                                            hot_quick_hits += 1
-                                            pc += 1
-                                            continue
-                                        },
-                                        Err(e) => {
-                                            self.set_frame_pending_err(top_idx, e.clone())
-                                            pc += 1
-                                            continue
-                                        },
-                                    }
-                                } else if self.realm.is_object_alive(exp_oid) {
-                                    let fast_args_q = FastNativeArgs { count: argc_q as u8, a0: a0_q, a1: a1_q, a2: a2_q, a3: a3_q }
-                                    let nf_q = NativeFnCell {
-                                        name_atom: 0,
-                                        builtin_id: -1,
-                                        host_idx: -1,
-                                        fast_host_id: q.aux1,
-                                        has_bound_recv: false,
-                                        bound_recv: ScriptValue.undefined(),
-                                        aux_i64: 0,
-                                        aux_val: ScriptValue.undefined(),
-                                    }
-                                    match self.invoke_fast_native_guarded(callee_q, nf_q, recv_q, fast_args_q, true) {
-                                        Ok(v) => {
-                                            let _ = self.realm.exec_state.reg_stack.set(base + (q.a as i64), v)
-                                            if plan_idx >= 0 && !self.quickening.plans.as_slice()[plan_idx].valid {
-                                                plan_idx = -1
-                                            }
-                                            hot_quick_hits += 1
-                                            pc += 1
-                                            continue
-                                        },
-                                        Err(e) => {
-                                            self.set_frame_pending_err(top_idx, e)
-                                            pc += 1
-                                            continue
-                                        },
-                                    }
-                                }
-                            }
-                        }
-                        self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_GENERIC)
-                        self.p0_metrics.quickened_despecs += 1
                     } else if qop == QOP_SET_GLOBAL_LEX {
                         if !is_isolated && (self.realm.lexical_const_globals.get_copy(q.imm) ?? 0) == 0 {
                             if let Some(cur_lex) = self.realm.lexical_globals.get_copy(q.imm) {
@@ -5455,6 +5428,118 @@ impl RegisterVm {
                                     hot_quick_hits += 1
                                     pc += 1
                                     continue
+                                }
+                            }
+                        }
+                        self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_GENERIC)
+                        self.p0_metrics.quickened_despecs += 1
+                    } else if qop == QOP_CALL_FAST_NATIVE {
+                        // P1-2: Placed after hot arithmetic/property QOPs to avoid slowing non-native loops.
+                        // P0-8/P0-9/P0-10/P0-12: Full GC slot-reuse validation, bound-this priority,
+                        // exception reload_frame propagation, and global+proto epoch invalidation!
+                        let is_method_q = q.flags != 0
+                        let rb_q = base + (q.b as i64)
+                        let callee_q = self.realm.exec_state.reg_stack.iter_get(if is_method_q { rb_q + 1 } else { rb_q })
+                        let exp_oid = q.aux0 as u32
+                        let eidx_q = q.aux2 as i64
+                        let exp_bound = q.subop != 0
+                        if callee_q.tag == TAG_OBJECT && callee_q.aux == exp_oid &&
+                           self.realm.is_object_alive(exp_oid) &&
+                           self.realm.objects.as_slice()[exp_oid as i64].exotic_kind == EXOTIC_NATIVE_FN &&
+                           (self.realm.objects.as_slice()[exp_oid as i64].exotic_idx as i64) == eidx_q &&
+                           eidx_q >= 0 && eidx_q < self.realm.native_fns.len() &&
+                           self.realm.native_fns.as_slice()[eidx_q].fast_host_id == q.aux1 &&
+                           self.realm.native_fns.as_slice()[eidx_q].has_bound_recv == exp_bound {
+                            let prev_nd_q = self.realm.exec_state.native_depth
+                            if prev_nd_q < NATIVE_REENTRY_LIMIT {
+                                let arg_base_q = if is_method_q { rb_q + 2 } else { rb_q + 1 }
+                                let argc_q = q.c as i64
+                                let fast_id_q = q.aux1 as i64
+                                // P0-9: Bound `this` MUST take priority over `is_method_q` receiver!
+                                let recv_q = if exp_bound {
+                                    self.realm.native_fns.as_slice()[eidx_q].bound_recv
+                                } else if is_method_q {
+                                    self.realm.exec_state.reg_stack.iter_get(rb_q)
+                                } else {
+                                    ScriptValue.undefined()
+                                }
+                                let st_q = self.realm.exec_state.reg_stack.as_slice()
+                                let u_q = ScriptValue.undefined()
+                                let a0_q = if argc_q >= 1 { st_q[arg_base_q] } else { u_q }
+                                let a1_q = if argc_q >= 2 { st_q[arg_base_q + 1] } else { u_q }
+                                let a2_q = if argc_q >= 3 { st_q[arg_base_q + 2] } else { u_q }
+                                let a3_q = if argc_q >= 4 { st_q[arg_base_q + 3] } else { u_q }
+                                let prim_only = !recv_q.is_object() && !recv_q.is_heap_string() &&
+                                    (argc_q < 1 || (!a0_q.is_object() && !a0_q.is_heap_string())) &&
+                                    (argc_q < 2 || (!a1_q.is_object() && !a1_q.is_heap_string())) &&
+                                    (argc_q < 3 || (!a2_q.is_object() && !a2_q.is_heap_string())) &&
+                                    (argc_q < 4 || (!a3_q.is_object() && !a3_q.is_heap_string()))
+                                if prim_only && fast_id_q >= 0 && fast_id_q < self.realm.fast_host_fns.len() {
+                                    self.realm.exec_state.native_depth = prev_nd_q + 1
+                                    let prev_g_ep = self.realm.global_write_epoch
+                                    let prev_p_ep = self.realm.shapes.proto_epoch()
+                                    let fast_args_q = FastNativeArgs { count: argc_q as u8, a0: a0_q, a1: a1_q, a2: a2_q, a3: a3_q }
+                                    let call_res = self.realm.call_fast_native_by_id(fast_id_q as u32, recv_q, fast_args_q)
+                                    self.realm.exec_state.native_depth = prev_nd_q
+                                    if self.assumptions.cell_count() > 0 {
+                                        if self.realm.global_write_epoch != prev_g_ep {
+                                            self.last_global_write_epoch = self.realm.global_write_epoch
+                                            self.on_all_globals_assumption_mutated()
+                                        }
+                                        if self.realm.shapes.proto_epoch() != prev_p_ep {
+                                            self.on_proto_assumption_mutated(-1)
+                                        }
+                                        if !self.quickening.plans.as_slice()[plan_idx].valid {
+                                            plan_idx = -1
+                                        }
+                                    }
+                                    match call_res {
+                                        Ok(v) => {
+                                            let _ = self.realm.exec_state.reg_stack.set(base + (q.a as i64), v)
+                                            hot_quick_hits += 1
+                                            pc += 1
+                                            continue
+                                        },
+                                        Err(e) => {
+                                            // P0-8: Flush pc + reload_frame so pending error is immediately dispatched!
+                                            self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = pc + 1
+                                            let _ = self.dispatch_ticks.set(0, ticks)
+                                            self.set_frame_pending_err(top_idx, e.clone())
+                                            reload_frame = true
+                                            continue
+                                        },
+                                    }
+                                } else {
+                                    let fast_args_q = FastNativeArgs { count: argc_q as u8, a0: a0_q, a1: a1_q, a2: a2_q, a3: a3_q }
+                                    let nf_q = NativeFnCell {
+                                        name_atom: 0,
+                                        builtin_id: -1,
+                                        host_idx: -1,
+                                        fast_host_id: q.aux1,
+                                        has_bound_recv: exp_bound,
+                                        bound_recv: recv_q,
+                                        aux_i64: 0,
+                                        aux_val: ScriptValue.undefined(),
+                                    }
+                                    match self.invoke_fast_native_guarded(callee_q, nf_q, recv_q, fast_args_q, true) {
+                                        Ok(v) => {
+                                            let _ = self.realm.exec_state.reg_stack.set(base + (q.a as i64), v)
+                                            if plan_idx >= 0 && !self.quickening.plans.as_slice()[plan_idx].valid {
+                                                plan_idx = -1
+                                            }
+                                            hot_quick_hits += 1
+                                            pc += 1
+                                            continue
+                                        },
+                                        Err(e) => {
+                                            // P0-8: Flush pc + reload_frame so pending error is immediately dispatched!
+                                            self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = pc + 1
+                                            let _ = self.dispatch_ticks.set(0, ticks)
+                                            self.set_frame_pending_err(top_idx, e)
+                                            reload_frame = true
+                                            continue
+                                        },
+                                    }
                                 }
                             }
                         }
@@ -5862,24 +5947,24 @@ impl RegisterVm {
                     }
                     let _ = self.realm.counters.set(CNT_FUEL, fuel - 1)
                     hot_backedges += 1
-                    if unit_idx >= 0 {
-                        if plan_idx < 0 {
-                            if self.feedback.record_backedge(unit_idx, self.tier_policy) {
-                                self.promote_unit_to_profile(unit_idx, mod_idx, fi as u32, ic_base)
-                                let u = self.feedback.units.iter_get(unit_idx)
-                                fb_idx = u.feedback_idx
-                                plan_idx = if u.plan_idx >= 0 && u.plan_idx < self.quickening.plans.len() && self.quickening.plans.as_slice()[u.plan_idx].valid { u.plan_idx } else { -1 }
-                            }
-                        } else {
-                            self.feedback.units.as_mut_slice()[unit_idx].backedge_count += 1
+                    osr_be_count += 1
+                    if unit_idx >= 0 && plan_idx < 0 {
+                        if self.feedback.record_backedge(unit_idx, self.tier_policy) {
+                            self.promote_unit_to_profile(unit_idx, mod_idx, fi as u32, ic_base)
+                            let u = self.feedback.units.iter_get(unit_idx)
+                            fb_idx = u.feedback_idx
+                            plan_idx = if u.plan_idx >= 0 && u.plan_idx < self.quickening.plans.len() && self.quickening.plans.as_slice()[u.plan_idx].valid { u.plan_idx } else { -1 }
                         }
                     }
-                    let total_be = if unit_idx >= 0 { self.feedback.units.as_slice()[unit_idx].backedge_count } else { hot_backedges }
-                    if (total_be & 15) == 0 && self.tier_policy != TierPolicy.InterpreterOnly &&
+                    if (osr_be_count & 15) == 0 && self.tier_policy != TierPolicy.InterpreterOnly &&
                         self.jit_compiler != None && !is_isolated &&
                         self.realm.exec_state.handlers.len() == handler_base &&
                         self.realm.exec_state.disposals.len() == dispose_base &&
                         self.realm.exec_state.open_upvals.is_empty() {
+                        if unit_idx >= 0 && plan_idx >= 0 {
+                            self.feedback.units.as_mut_slice()[unit_idx].backedge_count += 16
+                        }
+                        let total_be = if unit_idx >= 0 { self.feedback.units.as_slice()[unit_idx].backedge_count } else { osr_be_count }
                         if self.code_cache_len() > 0 || total_be >= self.tiering.params.t1_backedge_threshold {
                             match self.try_run_t1_osr(top_idx, mod_idx, fi as u32, ins.imm, ins_pc, base, f_rcount, unit_idx, fb_idx, ticks, total_be) {
                                 T1DispatchOutcome.NotTaken => {},
@@ -5916,24 +6001,24 @@ impl RegisterVm {
                 if fuel >= 1 {
                     let _ = self.realm.counters.set(CNT_FUEL, fuel - 1)
                     hot_backedges += 1
-                    if unit_idx >= 0 {
-                        if plan_idx < 0 {
-                            if self.feedback.record_backedge(unit_idx, self.tier_policy) {
-                                self.promote_unit_to_profile(unit_idx, mod_idx, fi as u32, ic_base)
-                                let u = self.feedback.units.iter_get(unit_idx)
-                                fb_idx = u.feedback_idx
-                                plan_idx = if u.plan_idx >= 0 && u.plan_idx < self.quickening.plans.len() && self.quickening.plans.as_slice()[u.plan_idx].valid { u.plan_idx } else { -1 }
-                            }
-                        } else {
-                            self.feedback.units.as_mut_slice()[unit_idx].backedge_count += 1
+                    osr_be_count += 1
+                    if unit_idx >= 0 && plan_idx < 0 {
+                        if self.feedback.record_backedge(unit_idx, self.tier_policy) {
+                            self.promote_unit_to_profile(unit_idx, mod_idx, fi as u32, ic_base)
+                            let u = self.feedback.units.iter_get(unit_idx)
+                            fb_idx = u.feedback_idx
+                            plan_idx = if u.plan_idx >= 0 && u.plan_idx < self.quickening.plans.len() && self.quickening.plans.as_slice()[u.plan_idx].valid { u.plan_idx } else { -1 }
                         }
                     }
-                    let total_be = if unit_idx >= 0 { self.feedback.units.as_slice()[unit_idx].backedge_count } else { hot_backedges }
-                    if (total_be & 15) == 0 && self.tier_policy != TierPolicy.InterpreterOnly &&
+                    if (osr_be_count & 15) == 0 && self.tier_policy != TierPolicy.InterpreterOnly &&
                         self.jit_compiler != None && !is_isolated &&
                         self.realm.exec_state.handlers.len() == handler_base &&
                         self.realm.exec_state.disposals.len() == dispose_base &&
                         self.realm.exec_state.open_upvals.is_empty() {
+                        if unit_idx >= 0 && plan_idx >= 0 {
+                            self.feedback.units.as_mut_slice()[unit_idx].backedge_count += 16
+                        }
+                        let total_be = if unit_idx >= 0 { self.feedback.units.as_slice()[unit_idx].backedge_count } else { osr_be_count }
                         if self.code_cache_len() > 0 || total_be >= self.tiering.params.t1_backedge_threshold {
                             match self.try_run_t1_osr(top_idx, mod_idx, fi as u32, ins.imm, ins_pc, base, f_rcount, unit_idx, fb_idx, ticks, total_be) {
                                 T1DispatchOutcome.NotTaken => {},

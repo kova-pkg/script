@@ -31,7 +31,7 @@ import x.isa.{
     Cond, IsaError, RelocationKind, SP, Target, VReg, W14, W15, W16,
     X0, X14, X15, X16, X17, X19, X20, X21, X22, X23, X24, X25, X26, X27, X28,
     X29, X30, XReg, XZR,
-    a64_enc_add, a64_enc_add_imm, a64_enc_adds, a64_enc_and_imm,
+    a64_enc_add, a64_enc_add_ext_sp, a64_enc_add_imm, a64_enc_adds, a64_enc_and_imm,
     a64_enc_b_cond_placeholder, a64_enc_b_placeholder, a64_enc_cbnz_placeholder,
     a64_enc_cbz_placeholder, a64_enc_cmp, a64_enc_cmp_imm, a64_enc_cset,
     a64_enc_eor, a64_enc_fadd, a64_enc_fcmp, a64_enc_fcmp_zero, a64_enc_fdiv,
@@ -47,7 +47,7 @@ import x.script.{
     CODE_CACHE_ABI_VER_V1, CODE_CACHE_KBC_VER_V1, CodeCacheKey, CodeImage,
     CompiledFunc, DeoptExitDesc, DeoptReason, DeoptValueSource, EXOTIC_ARRAY,
     PcMap, ResumeMode, SafepointStackMap, ScriptValue, StackMapTable,
-    TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_OBJECT,
+    TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NULL, TAG_OBJECT, TAG_UNDEFINED,
     compute_code_digest, compute_func_unit_hash,
 }
 import x.script.jit.{
@@ -127,22 +127,38 @@ fn t2_a64_cbnz(mut buf: IsaCodeBuf, reg: XReg, lbl: IsaLabel) -> Result[void, Is
     return buf.emit_a64_branch_placeholder(w, RelocationKind.B19, lbl)
 }
 
+// Uses X17 as the out-of-range address scratch (NEVER X16, since callers pass base == X16!),
+// and uses `a64_enc_add_ext_sp` when `base == SP` (P0-2 & P1-7).
 fn t2_a64_load_sv_pair(mut buf: IsaCodeBuf, base: XReg, byte_off: i64, dst_meta: XReg, dst_pay: XReg) -> Result[void, IsaError] {
     if byte_off >= 0 && byte_off <= 504 {
         return buf.emit_a64(a64_enc_ldp(dst_pay, dst_meta, base, byte_off))
     }
-    t2_a64_mov_imm64(mut buf, X16, byte_off)?
-    buf.emit_a64(a64_enc_add(X16, base, X16))?
-    return buf.emit_a64(a64_enc_ldp(dst_pay, dst_meta, X16, 0))
+    if base == X17 {
+        return Err(IsaError.InvalidOperand)
+    }
+    t2_a64_mov_imm64(mut buf, X17, byte_off)?
+    if base == SP {
+        buf.emit_a64(a64_enc_add_ext_sp(X17, SP, X17))?
+    } else {
+        buf.emit_a64(a64_enc_add(X17, base, X17))?
+    }
+    return buf.emit_a64(a64_enc_ldp(dst_pay, dst_meta, X17, 0))
 }
 
 fn t2_a64_store_sv_pair(mut buf: IsaCodeBuf, base: XReg, byte_off: i64, src_meta: XReg, src_pay: XReg) -> Result[void, IsaError] {
     if byte_off >= 0 && byte_off <= 504 {
         return buf.emit_a64(a64_enc_stp(src_pay, src_meta, base, byte_off))
     }
-    t2_a64_mov_imm64(mut buf, X16, byte_off)?
-    buf.emit_a64(a64_enc_add(X16, base, X16))?
-    return buf.emit_a64(a64_enc_stp(src_pay, src_meta, X16, 0))
+    if base == X17 {
+        return Err(IsaError.InvalidOperand)
+    }
+    t2_a64_mov_imm64(mut buf, X17, byte_off)?
+    if base == SP {
+        buf.emit_a64(a64_enc_add_ext_sp(X17, SP, X17))?
+    } else {
+        buf.emit_a64(a64_enc_add(X17, base, X17))?
+    }
+    return buf.emit_a64(a64_enc_stp(src_pay, src_meta, X17, 0))
 }
 
 fn t2_a64_extract_tag(mut buf: IsaCodeBuf, dst: XReg, src_meta: XReg) -> Result[void, IsaError] {
@@ -295,7 +311,6 @@ fn t2_a64_load_any_pair(
             t2_a64_load_scalar_into(mut buf, ra.loc_of(nid), dst_pay)?
             // Build TAG_OBJECT meta word: (TAG_OBJECT << 48) | (oid & 0xffffffff)
             t2_a64_mov_imm64(mut buf, dst_meta, sv_scalar_meta_word(TAG_OBJECT))?
-            buf.emit_a64(a64_enc_uxtw(W16, W14))?
             // Note: dst_pay may be X14 or X15; zero-extend low 32 bits cleanly via LSL+LSR.
             buf.emit_a64(a64_enc_lsl_imm(dst_pay, dst_pay, 32))?
             buf.emit_a64(a64_enc_lsr_imm(dst_pay, dst_pay, 32))?
@@ -306,6 +321,73 @@ fn t2_a64_load_any_pair(
         break
     }
     return Err(IsaError.InvalidOperand)
+}
+
+/// Returns `true` if `g` embeds any Realm-private `shape_id`/`slot` immediates
+/// (P0-1: such T2 images MUST be Realm-scoped in `CodeCacheKey`, NEVER shared cross-Realm!).
+pub fn t2_graph_has_realm_shape_imms(g: SsaGraph) -> bool {
+    let nn = g.nodes.len()
+    let mut i: i64 = 0
+    while i < nn {
+        let nv = g.node_view(i as i32)
+        if !nv.dead && (nv.op == SSA_GUARD_SHAPE || nv.op == SSA_LOAD_FIELD || nv.op == SSA_LOAD_SLOT) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+/// Compute Realm-scoped `semantics_id` for T2 images embedding Realm-private shape IDs.
+@no_suspend
+pub fn t2_realm_scoped_semantics_id(base_semantics_id: u64, realm_id: u64) -> u64 {
+    let tag: u64 = ((realm_id & 0xffffffffu64) << 32) | ((realm_id + 1u64) & 0xffffffffu64)
+    return base_semantics_id ^ tag
+}
+
+/// Resolve an SSA node (following GuardTag chains) to its `SSA_PARAM` vreg index, or -1.
+fn t2_resolve_param_vreg(g: SsaGraph, node_id: i32) -> i32 {
+    let mut nid = node_id
+    let mut steps = 0
+    while nid >= 0 && (nid as i64) < g.nodes.len() && steps < 32 {
+        let nv = g.node_view(nid)
+        if nv.op == SSA_PARAM {
+            return nv.aux_u32 as i32
+        }
+        if nv.op == SSA_GUARD_TAG {
+            nid = nv.in0
+            steps += 1
+            continue
+        }
+        break
+    }
+    return -1
+}
+
+/// Returns true if any FrameState in `g` writes to a param slot `p` while another
+/// entry in the same FrameState reads `SSA_PARAM(p)` (P0-5 clobber hazard).
+fn t2_has_param_clobber_hazard(g: SsaGraph) -> bool {
+    let n = g.framestates.len()
+    let mut fi: i64 = 0
+    while fi < n {
+        let es = g.framestates.states.as_slice()[fi].entries.as_slice()
+        let mut i: i64 = 0
+        while i < es.len() {
+            let pv = t2_resolve_param_vreg(g, es[i].ssa_node)
+            if pv >= 0 && (pv as u16) != es[i].vreg {
+                let mut j: i64 = 0
+                while j < es.len() {
+                    if es[j].vreg == (pv as u16) {
+                        return true
+                    }
+                    j += 1
+                }
+            }
+            i += 1
+        }
+        fi += 1
+    }
+    return false
 }
 
 /// Fail-closed eligibility gate: returns true ONLY when EVERY live SSA node and
@@ -340,6 +422,28 @@ pub fn can_emit_t2_native(func: CompiledFunc, unit: T2CompiledUnit) -> bool {
             }
             if op == SSA_PHI && nv.ty == TY_ANY {
                 return false
+            }
+            if op == SSA_CONST_I32 && (nv.imm_i64 < -2147483648 || nv.imm_i64 > 2147483647) {
+                return false
+            }
+            if op == SSA_UNBOX_I32 && (nv.fs_id < 0 || (nv.fs_id as i64) >= unit.graph.framestates.len()) {
+                return false
+            }
+            if op == SSA_BRANCH {
+                if nv.in0 < 0 || (nv.in0 as i64) >= nn {
+                    return false
+                }
+                let cond_nv = unit.graph.node_view(nv.in0)
+                if cond_nv.dead {
+                    return false
+                }
+                if cond_nv.ty == TY_ANY && (nv.fs_id < 0 || (nv.fs_id as i64) >= unit.graph.framestates.len()) {
+                    return false
+                }
+                if cond_nv.ty != TY_BOOL && cond_nv.ty != TY_I32 && cond_nv.ty != TY_F64 &&
+                   cond_nv.ty != TY_OBJ && cond_nv.ty != TY_ANY {
+                    return false
+                }
             }
             if (op == SSA_LOAD_FIELD || op == SSA_LOAD_SLOT) && nv.imm_i64 <= 0 {
                 return false
@@ -513,6 +617,7 @@ pub fn emit_t2_native_aarch64(
     func: CompiledFunc,
     constants: []ScriptValue,
     semantics_id: u64,
+    realm_id: u64,
     target: Target,
     unit: T2CompiledUnit,
 ) -> Result[CodeImage, String] {
@@ -525,13 +630,14 @@ pub fn emit_t2_native_aarch64(
     if !can_emit_t2_native(func, unit) {
         return Err("T2 graph not eligible for native codegen")
     }
-    return emit_t2_native_aarch64_parts(func, constants, semantics_id, target, unit.graph, unit.regalloc)
+    return emit_t2_native_aarch64_parts(func, constants, semantics_id, realm_id, target, unit.graph, unit.regalloc)
 }
 
 fn emit_t2_native_aarch64_parts(
     func: CompiledFunc,
     constants: []ScriptValue,
     semantics_id: u64,
+    realm_id: u64,
     target: Target,
     g: SsaGraph,
     ra: RegAllocResult,
@@ -554,9 +660,12 @@ fn emit_t2_native_aarch64_parts(
         }
         i += 1
     }
-    let total_frame_bytes = ((next_any_off + 15) / 16) * 16
-    if total_frame_bytes > 2048 {
-        return Err("T2 stack frame exceeds 2048B budget")
+    let param_clobber_hazard = t2_has_param_clobber_hazard(g) && func.param_count > 0
+    let param_snap_base: i64 = next_any_off
+    let param_snap_bytes: i64 = if param_clobber_hazard { (func.param_count as i64) * SV_SIZE } else { 0 }
+    let total_frame_bytes = ((param_snap_base + param_snap_bytes + 15) / 16) * 16
+    if total_frame_bytes > 4080 {
+        return Err("T2 stack frame exceeds 4080B budget")
     }
 
     let mut buf = match IsaCodeBuf.with_capacity(target, T2_MAX_NATIVE_CODE_BYTES) {
@@ -634,10 +743,17 @@ fn emit_t2_native_aarch64_parts(
                 let fail_cond = if (node.flags & SSA_FLAG_GUARD_NOT_TAG) != 0 { Cond.Eq } else { Cond.Ne }
                 if let Err(_) = t2_a64_b_cond(mut buf, fail_cond, deopt_lbl) { return Err("guard_tag branch failed") }
             } else if op == SSA_UNBOX_I32 {
+                // P0-4: Guard full signed 32-bit range before unboxing (never silently truncate u32/i64!).
+                let ovf_lbl = t2_register_stub(
+                    mut buf, mut stubs, mut deopt_exits, mut stack_maps, g,
+                    node.fs_id, func.reg_count, ABI_EXIT_DEOPT, ABI_DEOPT_INT32_OVERFLOW, false,
+                )
                 if let Err(_) = t2_a64_load_any_pair(mut buf, g, ra, any_slot_offs.as_slice(), node.in0, X15, X14) {
                     return Err("unbox_i32 load failed")
                 }
-                if let Err(_) = buf.emit_a64(a64_enc_sxtw(X14, X14)) { return Err("unbox_i32 sxtw failed") }
+                if let Err(_) = buf.emit_a64(a64_enc_sxtw(X16, X14)) { return Err("unbox_i32 sxtw failed") }
+                if let Err(_) = buf.emit_a64(a64_enc_cmp(X14, X16)) { return Err("unbox_i32 cmp failed") }
+                if let Err(_) = t2_a64_b_cond(mut buf, Cond.Ne, ovf_lbl) { return Err("unbox_i32 b.ne failed") }
                 if let Err(_) = t2_a64_store_scalar_from(mut buf, dst_loc, X14) { return Err("unbox_i32 store failed") }
             } else if op == SSA_UNBOX_F64 {
                 if let Err(_) = t2_a64_load_any_pair(mut buf, g, ra, any_slot_offs.as_slice(), node.in0, X15, X14) {
@@ -875,13 +991,58 @@ fn emit_t2_native_aarch64_parts(
                 let true_blk = node.aux_u32 as i32
                 let false_blk = node.aux2_u32 as i32
                 let cond_nv = g.node_view(node.in0)
-                if cond_nv.ty == TY_F64 {
+                if cond_nv.ty == TY_OBJ {
+                    // P0-3: Every JS object is truthy (even oid == 0!).
+                    if let Err(_) = t2_a64_b(mut buf, blk_labels.iter_get(true_blk as i64)) { return Err("branch obj true") }
+                } else if cond_nv.ty == TY_F64 {
                     let v0 = a64_vreg_from_id(30)
                     if let Err(_) = t2_a64_load_fp_into(mut buf, s0_loc, v0) { return Err("branch f64 load") }
                     if let Err(_) = buf.emit_a64(a64_enc_fcmp_zero(v0)) { return Err("branch fcmp0") }
                     if let Err(_) = t2_a64_b_cond(mut buf, Cond.Vs, blk_labels.iter_get(false_blk as i64)) { return Err("branch vs") }
                     if let Err(_) = t2_a64_b_cond(mut buf, Cond.Eq, blk_labels.iter_get(false_blk as i64)) { return Err("branch eq") }
                     if let Err(_) = t2_a64_b(mut buf, blk_labels.iter_get(true_blk as i64)) { return Err("branch true") }
+                } else if cond_nv.ty == TY_ANY {
+                    // P0-3: Exact JS truthiness for tagged TY_ANY (deopt on string/symbol/bigint).
+                    let deopt_lbl = t2_register_stub(
+                        mut buf, mut stubs, mut deopt_exits, mut stack_maps, g,
+                        node.fs_id, func.reg_count, ABI_EXIT_DEOPT, ABI_DEOPT_TYPE_GUARD, false,
+                    )
+                    if let Err(_) = t2_a64_load_any_pair(mut buf, g, ra, any_slot_offs.as_slice(), node.in0, X15, X14) {
+                        return Err("branch any load")
+                    }
+                    if let Err(_) = t2_a64_extract_tag(mut buf, X16, X15) { return Err("branch any tag") }
+                    let check_int = buf.new_label()
+                    let check_undef = buf.new_label()
+                    let check_null = buf.new_label()
+                    let check_obj = buf.new_label()
+                    let check_flt = buf.new_label()
+                    if let Err(_) = buf.emit_a64(a64_enc_cmp_imm(X16, TAG_BOOL as i64)) { return Err("br cmp bool") }
+                    if let Err(_) = t2_a64_b_cond(mut buf, Cond.Ne, check_int) { return Err("br b int") }
+                    if let Err(_) = t2_a64_cbnz(mut buf, X14, blk_labels.iter_get(true_blk as i64)) { return Err("br bool t") }
+                    if let Err(_) = t2_a64_b(mut buf, blk_labels.iter_get(false_blk as i64)) { return Err("br bool f") }
+                    if let Err(_) = buf.bind_label(check_int) { return Err("br bind int") }
+                    if let Err(_) = buf.emit_a64(a64_enc_cmp_imm(X16, TAG_INT as i64)) { return Err("br cmp int") }
+                    if let Err(_) = t2_a64_b_cond(mut buf, Cond.Ne, check_undef) { return Err("br b undef") }
+                    if let Err(_) = t2_a64_cbnz(mut buf, X14, blk_labels.iter_get(true_blk as i64)) { return Err("br int t") }
+                    if let Err(_) = t2_a64_b(mut buf, blk_labels.iter_get(false_blk as i64)) { return Err("br int f") }
+                    if let Err(_) = buf.bind_label(check_undef) { return Err("br bind undef") }
+                    if let Err(_) = buf.emit_a64(a64_enc_cmp_imm(X16, TAG_UNDEFINED as i64)) { return Err("br cmp undef") }
+                    if let Err(_) = t2_a64_b_cond(mut buf, Cond.Eq, blk_labels.iter_get(false_blk as i64)) { return Err("br undef f") }
+                    if let Err(_) = buf.bind_label(check_null) { return Err("br bind null") }
+                    if let Err(_) = buf.emit_a64(a64_enc_cmp_imm(X16, TAG_NULL as i64)) { return Err("br cmp null") }
+                    if let Err(_) = t2_a64_b_cond(mut buf, Cond.Eq, blk_labels.iter_get(false_blk as i64)) { return Err("br null f") }
+                    if let Err(_) = buf.bind_label(check_obj) { return Err("br bind obj") }
+                    if let Err(_) = buf.emit_a64(a64_enc_cmp_imm(X16, TAG_OBJECT as i64)) { return Err("br cmp obj") }
+                    if let Err(_) = t2_a64_b_cond(mut buf, Cond.Eq, blk_labels.iter_get(true_blk as i64)) { return Err("br obj t") }
+                    if let Err(_) = buf.bind_label(check_flt) { return Err("br bind flt") }
+                    if let Err(_) = buf.emit_a64(a64_enc_cmp_imm(X16, TAG_FLOAT as i64)) { return Err("br cmp flt") }
+                    if let Err(_) = t2_a64_b_cond(mut buf, Cond.Ne, deopt_lbl) { return Err("br deopt") }
+                    let v0 = a64_vreg_from_id(30)
+                    if let Err(_) = buf.emit_a64(a64_enc_fmov_gp_to_fp(v0, X14, true)) { return Err("br flt fmov") }
+                    if let Err(_) = buf.emit_a64(a64_enc_fcmp_zero(v0)) { return Err("br flt fcmp0") }
+                    if let Err(_) = t2_a64_b_cond(mut buf, Cond.Vs, blk_labels.iter_get(false_blk as i64)) { return Err("br flt vs") }
+                    if let Err(_) = t2_a64_b_cond(mut buf, Cond.Eq, blk_labels.iter_get(false_blk as i64)) { return Err("br flt eq") }
+                    if let Err(_) = t2_a64_b(mut buf, blk_labels.iter_get(true_blk as i64)) { return Err("br flt t") }
                 } else {
                     if let Err(_) = t2_a64_load_scalar_into(mut buf, s0_loc, X14) { return Err("branch load") }
                     if let Err(_) = t2_a64_cbnz(mut buf, X14, blk_labels.iter_get(true_blk as i64)) { return Err("branch cbnz") }
@@ -922,18 +1083,38 @@ fn emit_t2_native_aarch64_parts(
         }
 
         // Materialize EVERY live virtual register from FrameState into canonical regs[vreg]!
+        // P0-5: If this function has any param-clobber hazard, snapshot `regs[0..param_count]`
+        // into our pre-reserved stack buffer FIRST so writes to `regs[p]` never clobber
+        // another entry reading `SSA_PARAM(p)`!
         let mut resume_pc: i64 = 0
         if st.fs_id >= 0 && (st.fs_id as i64) < g.framestates.len() {
             resume_pc = g.framestates.states.as_slice()[st.fs_id as i64].kbc_pc as i64
+            if param_clobber_hazard {
+                let mut pi: i64 = 0
+                while pi < (func.param_count as i64) {
+                    if let Err(_) = t2_a64_load_sv_pair(mut buf, X20, pi * SV_SIZE, X15, X14) {
+                        return Err("stub snap load param failed")
+                    }
+                    if let Err(_) = t2_a64_store_sv_pair(mut buf, SP, param_snap_base + pi * SV_SIZE, X15, X14) {
+                        return Err("stub snap store param failed")
+                    }
+                    pi += 1
+                }
+            }
             let es = g.framestates.states.as_slice()[st.fs_id as i64].entries.as_slice()
             let mut ei: i64 = 0
             while ei < es.len() {
                 let entry = es[ei]
-                let en = g.node_view(entry.ssa_node)
-                // If an SSA_PARAM lives in the exact same vreg, it's already canonical in regs[vreg].
-                if !(en.op == SSA_PARAM && (en.aux_u32 as u16) == entry.vreg) {
-                    if let Err(_) = t2_a64_load_any_pair(mut buf, g, ra, any_slot_offs.as_slice(), entry.ssa_node, X15, X14) {
-                        return Err("stub materialize entry failed")
+                let pv = t2_resolve_param_vreg(g, entry.ssa_node)
+                if !(pv >= 0 && (pv as u16) == entry.vreg) {
+                    if param_clobber_hazard && pv >= 0 && (pv as i64) < (func.param_count as i64) {
+                        if let Err(_) = t2_a64_load_sv_pair(mut buf, SP, param_snap_base + (pv as i64) * SV_SIZE, X15, X14) {
+                            return Err("stub load snapped param failed")
+                        }
+                    } else {
+                        if let Err(_) = t2_a64_load_any_pair(mut buf, g, ra, any_slot_offs.as_slice(), entry.ssa_node, X15, X14) {
+                            return Err("stub materialize entry failed")
+                        }
                     }
                     if let Err(_) = t2_a64_store_sv_pair(mut buf, X20, (entry.vreg as i64) * SV_SIZE, X15, X14) {
                         return Err("stub store sv failed")
@@ -975,10 +1156,17 @@ fn emit_t2_native_aarch64_parts(
     }
     let code_len = bytes.len()
     let unit_hash = compute_func_unit_hash(func, constants)
+    // P0-1: If this T2 image embeds Realm-private `shape_id`/`slot` immediates, scope
+    // its `CodeCacheKey.semantics_id` to `realm_id` so NO other Realm can ever reuse it!
+    let eff_semantics_id = if t2_graph_has_realm_shape_imms(g) {
+        t2_realm_scoped_semantics_id(semantics_id, realm_id)
+    } else {
+        semantics_id
+    }
     let key = CodeCacheKey.new(
         unit_hash,
         CODE_CACHE_KBC_VER_V1,
-        semantics_id,
+        eff_semantics_id,
         CODE_CACHE_ABI_VER_V1,
         0,
         false,
@@ -1021,6 +1209,7 @@ pub fn compile_kbc_t2_native(
     move constants: Vec[ScriptValue],
     func_id: u32,
     semantics_id: u64,
+    realm_id: u64,
     feedback: FeedbackProfile,
     callees: CalleeRegistry,
     target: Target,
@@ -1047,7 +1236,7 @@ pub fn compile_kbc_t2_native(
     }
     let unit = compile_kbc_t2(func, move constants, func_id, feedback, callees, opts)?
     let img_opt = if is_arm64 && can_emit_t2_native(func, unit) {
-        match emit_t2_native_aarch64(func, const_slice_copy.as_slice(), semantics_id, target, unit) {
+        match emit_t2_native_aarch64(func, const_slice_copy.as_slice(), semantics_id, realm_id, target, unit) {
             Ok(move img) => Some(move img),
             Err(_) => None,
         }

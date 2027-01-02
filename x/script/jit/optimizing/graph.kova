@@ -197,10 +197,12 @@ pub fn ssa_op_may_mutate_heap(op: u8) -> bool {
 /// (`imm_i64 > 0` with `flags == 0`) updates an existing slot without transitioning.
 pub fn node_may_mutate_shapes(node: NodeView) -> bool {
     if node.op == SSA_CALL || node.op == SSA_GENERIC_BINARY || node.op == SSA_GENERIC_UNARY ||
-       node.op == SSA_STORE_ELEM || node.op == SSA_GET_GLOBAL {
+       node.op == SSA_STORE_ELEM || node.op == SSA_LOAD_ELEM || node.op == SSA_ARRAY_LEN ||
+       node.op == SSA_GET_GLOBAL {
         return true
     }
-    if (node.op == SSA_STORE_FIELD || node.op == SSA_STORE_SLOT) && node.imm_i64 <= 0 {
+    if (node.op == SSA_STORE_FIELD || node.op == SSA_STORE_SLOT ||
+        node.op == SSA_LOAD_FIELD || node.op == SSA_LOAD_SLOT) && node.imm_i64 <= 0 {
         return true
     }
     return false

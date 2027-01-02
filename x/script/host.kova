@@ -158,6 +158,28 @@ impl Realm {
         if idx < 0 || idx >= self.fast_host_fns.len() {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid fast native_id"))
         }
+        // P1-6: GC-root any heap object/string receiver or arguments during direct host
+        // invocation while performing ZERO heap allocations for primitive arguments!
+        let needs_root = this_val.is_object() || this_val.is_heap_string() ||
+            (args.count >= 1 && (args.a0.is_object() || args.a0.is_heap_string())) ||
+            (args.count >= 2 && (args.a1.is_object() || args.a1.is_heap_string())) ||
+            (args.count >= 3 && (args.a2.is_object() || args.a2.is_heap_string())) ||
+            (args.count >= 4 && (args.a3.is_object() || args.a3.is_heap_string()))
+        let saved_pin = if needs_root { self.pinned_roots.len() } else { -1 }
+        if needs_root {
+            if this_val.is_object() || this_val.is_heap_string() { self.pinned_roots.push(this_val) }
+            if args.count >= 1 && (args.a0.is_object() || args.a0.is_heap_string()) { self.pinned_roots.push(args.a0) }
+            if args.count >= 2 && (args.a1.is_object() || args.a1.is_heap_string()) { self.pinned_roots.push(args.a1) }
+            if args.count >= 3 && (args.a2.is_object() || args.a2.is_heap_string()) { self.pinned_roots.push(args.a2) }
+            if args.count >= 4 && (args.a3.is_object() || args.a3.is_heap_string()) { self.pinned_roots.push(args.a3) }
+        }
+        defer {
+            if saved_pin >= 0 {
+                while self.pinned_roots.len() > saved_pin {
+                    let _ = self.pinned_roots.pop()
+                }
+            }
+        }
         let cb = self.fast_host_fns.as_slice()[idx].callback
         let ctx = HostCallCtx { this_val: this_val }
         return match cb {

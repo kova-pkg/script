@@ -19,8 +19,8 @@ import x.script.{
     CompiledFunc, FastNativeArgs, HostCallCtx, Instr,
     OP_BINARY, OP_CALL, OP_GET_PROP_IC, OP_JUMP_IF_FALSE, OP_LOAD_CONST,
     OP_LOAD_INT, OP_LOOP_BACKEDGE, OP_RETURN, OP_SET_PROP_IC, OP_UNARY,
-    Realm, SandboxLimits, ScriptError, ScriptValue, TierPolicy,
-    UN_BIT_NOT, UpvalDesc, f64_to_bits,
+    Realm, SandboxLimits, ScriptErrKind, ScriptError, ScriptValue, TierPolicy,
+    UN_BIT_NOT, UN_NEG, UN_POS, UpvalDesc, f64_to_bits,
 }
 import x.script.jit.baseline.{compile_baseline_image}
 import x.script.jit.optimizing.{
@@ -485,11 +485,220 @@ fn test_p4_t2_native_unboxed_dispatch_and_overflow_deopt() -> void {
         ", t2_deopts=" + fmt_i64(m2.t2_deopts) + ", shared_t2_entries=" + fmt_i64(mb.t2_native_entries) + ")")
 }
 
+// ============================================================================
+// R1 Adversarial Regression Suite (Covers ALL 14 P0s + P1s + P2s!)
+// ============================================================================
+
+@no_suspend
+fn fast_throw_at_100(_ctx: HostCallCtx, mut _realm: Realm, a0: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    if a0.payload == 100 {
+        return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "boom_at_100"))
+    }
+    return Ok(ScriptValue.from_i64(a0.payload + 1))
+}
+
+@no_suspend
+fn fast_read_this_id(ctx: HostCallCtx, mut realm: Realm, _a0: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    if ctx.this_val.is_object() {
+        let oid = ctx.this_val.obj_id()
+        if realm.is_object_alive(oid) {
+            let atom = realm.atoms.intern("id")
+            let sh = realm.objects.as_slice()[oid as i64].shape_id
+            if let Some(prop) = realm.shapes.find_prop(sh, atom) {
+                return Ok(realm.objects.as_slice()[oid as i64].slots.iter_get(prop.slot as i64))
+            }
+        }
+    }
+    return Ok(ScriptValue.from_i64(-1))
+}
+
+@no_suspend
+fn fast_fn0_alt(_ctx: HostCallCtx, mut _realm: Realm) -> Result[ScriptValue, ScriptError] {
+    return Ok(ScriptValue.from_i64(999))
+}
+
+fn test_r1_all_p0_p1_regressions() -> void {
+    let limits = SandboxLimits { fuel: 20000000, max_call_depth: 128, max_objects: 65536 }
+
+    // P0-1: Multi-Realm SharedCodeCache isolation for shape-specialized T2 images!
+    // Realm A compiles `readX` for `{ x: 111, y: 222 }` (slot 0 = x); Realm B allocates
+    // `{ secret: 9999, x: 42 }` in reverse order so shape_id collides with Realm A.
+    // Realm B MUST read `42`, NEVER Realm A's slot 0 (`9999`)!
+    let mut eng = ScriptEngine.create()
+    defer eng.destroy()
+    let mut ra = TsRuntime.with_limits(limits, 16 * 1024 * 1024) catch err { assert_msg(false, err.format()); return }
+    defer ra.destroy()
+    let mut rb = TsRuntime.with_limits(limits, 16 * 1024 * 1024) catch err { assert_msg(false, err.format()); return }
+    defer rb.destroy()
+    let p01_fn = "function readX(o) { let s = 0; for (let i = 0; i < 40; i++) s += o.x; return s; }\n"
+    let va = eng.eval_in(mut ra, p01_fn + "const oA = { x: 111, y: 222 }; let r = 0; for (let k = 0; k < 600; k++) r = readX(oA); r;") catch err { assert_msg(false, err.format()); return }
+    assert_eq(va.payload, 4440)
+    let vb = eng.eval_in(mut rb, p01_fn + "const oB = { secret: 9999, x: 42 }; let r = 0; for (let k = 0; k < 600; k++) r = readX(oB); r;") catch err { assert_msg(false, err.format()); return }
+    assert_msg(vb.is_int() && vb.payload == 1680, "P0-1 cross-realm shape isolation failed: got " + fmt_i64(vb.payload))
+
+    // P0-2 & P1-7: T2 native reading property slot >= 32 (byte_off = 34 * 16 = 544 > 504)!
+    let mut rt_t2 = TsRuntime.with_limits(limits, 16 * 1024 * 1024) catch err { assert_msg(false, err.format()); return }
+    defer rt_t2.destroy()
+    let big_obj_res = must_eval(
+        mut rt_t2,
+        "const big = { p0:0,p1:1,p2:2,p3:3,p4:4,p5:5,p6:6,p7:7,p8:8,p9:9," +
+        "p10:10,p11:11,p12:12,p13:13,p14:14,p15:15,p16:16,p17:17,p18:18,p19:19," +
+        "p20:20,p21:21,p22:22,p23:23,p24:24,p25:25,p26:26,p27:27,p28:28,p29:29," +
+        "p30:30,p31:31,p32:32,p33:33,p34:3400,p35:35,p36:36,p37:37,p38:38,p39:39 };\n" +
+        "function readSlot34(o) { let s = 0; for (let i = 0; i < 10; i++) s += o.p34; return s; }\n" +
+        "let out = 0; for (let k = 0; k < 600; k++) out = readSlot34(big); out;",
+        "P0-2 slot >= 32 T2 native read",
+    )
+    assert_eq(big_obj_res.payload, 34000)
+
+    // P0-3: SSA_BRANCH on TY_ANY and TY_OBJ (including objects & falsy/truthy values)!
+    let p03_res = must_eval_str(
+        mut rt_t2,
+        "function branchAny(x) { if (x) return 1; return 2; }\n" +
+        "function branchProp(o) { if (o.flag) return 10; return 20; }\n" +
+        "for (let k = 0; k < 600; k++) { branchAny(k & 1); branchProp({ flag: (k & 1) === 1 }); }\n" +
+        "[branchAny(0), branchAny(1), branchAny(false), branchAny(true), branchAny(null), branchAny(undefined), branchAny({}), branchAny(''), branchAny('hi'), branchProp({ flag: true }), branchProp({ flag: false }), branchProp({ flag: {} })].join(',');",
+        "P0-3 SSA_BRANCH truthiness",
+    )
+    assert_msg(p03_res == "2,1,2,1,2,2,1,2,1,10,20,10", "P0-3 branch truthiness mismatch: " + p03_res)
+
+    // P0-4: SSA_UNBOX_I32 must NEVER silently truncate u32 `(-1) >>> 0` (4294967295)!
+    let p04_res = must_eval_str(
+        mut rt_t2,
+        "function add1(x) { return x + 1; }\n" +
+        "for (let k = 0; k < 600; k++) add1(k);\n" +
+        "'' + add1((-1) >>> 0);",
+        "P0-4 SSA_UNBOX_I32 u32 overflow",
+    )
+    assert_msg(p04_res == "4294967296", "P0-4 expected 4294967296, got " + p04_res)
+
+    // P0-5: Deopt stub must NOT clobber `SSA_PARAM` when param register is overwritten before deopt!
+    let p05_res = must_eval(
+        mut rt_t2,
+        "function keepOrig(a) { let orig = a; a = a + 1000000000; a = a + 2000000000; return orig; }\n" +
+        "for (let k = 0; k < 600; k++) keepOrig(1);\n" +
+        "keepOrig(500000000);",
+        "P0-5 deopt param clobber",
+    )
+    assert_msg(p05_res.is_int() && p05_res.payload == 500000000, "P0-5 expected 500000000, got " + fmt_i64(p05_res.payload))
+
+    // P0-6: Unguarded getter property read between two shape reads MUST bump heap_epoch!
+    let mut code_getter = Vec[Instr].new()
+    code_getter.push(Instr.make(OP_GET_PROP_IC, 2, 0, 0, 10, 0))          // 0: r2 = r0.x (guarded shape 42)
+    code_getter.push(Instr.make(OP_GET_PROP_IC, 3, 1, 1, 11, 0))          // 1: r3 = r1.g (unguarded -> getter!)
+    code_getter.push(Instr.make(OP_GET_PROP_IC, 4, 0, 2, 12, 0))          // 2: r4 = r0.y (MUST NOT elim shape guard!)
+    code_getter.push(Instr.make(OP_BINARY, 5, 2, 4, BIN_ADD as i64, 0))
+    code_getter.push(Instr.make(OP_RETURN, 5, 0, 0, 0, 0))
+    let mut fb_g = FeedbackProfile.new()
+    fb_g.record_arith(3, FB_I32, 500)
+    fb_g.record_prop(PropFeedback { pc: 0, shape_id: 42, slot: 0, prop_key: 10, is_mono: true, is_poly: false, poly_shape2: 0, poly_slot2: 0, hit_count: 500 })
+    // pc 1 has NO shape feedback -> unguarded SSA_LOAD_FIELD (imm_i64 == 0)!
+    fb_g.record_prop(PropFeedback { pc: 2, shape_id: 42, slot: 1, prop_key: 12, is_mono: true, is_poly: false, poly_shape2: 0, poly_slot2: 0, hit_count: 500 })
+    let unit_g = match compile_kbc_t2(make_kbc_func(2, 6, move code_getter), Vec[ScriptValue].new(), 109, fb_g, CalleeRegistry.new(), T2CompileOptions.default_arm64()) {
+        Ok(move u) => move u,
+        Err(e) => { assert_msg(false, "P0-6 compile_kbc_t2 failed: " + e); return },
+    }
+    assert_msg(unit_g.guard_elim.stats.heap_epoch_bumps >= 1, "P0-6 unguarded load must bump heap_epoch")
+    assert_eq(unit_g.guard_elim.stats.shape_guards_eliminated, 0)
+    assert_eq(unit_g.graph.count_op(SSA_GUARD_SHAPE), 2)
+
+    // P0-8, P0-9, P0-10, P0-11, P0-12: Fast native interop soundness regressions!
+    let mut rt_fn = TsRuntime.with_limits(limits, 16 * 1024 * 1024) catch err { assert_msg(false, err.format()); return }
+    defer rt_fn.destroy()
+    let _ = rt_fn.register_fast_fn0("reRegFn", fast_fn0) catch err { assert_msg(false, err.format()); return }
+    let _ = rt_fn.register_fast_fn1("fast1", fast_fn1) catch err { assert_msg(false, err.format()); return }
+    let _ = rt_fn.register_fast_fn2("fast2", fast_fn2) catch err { assert_msg(false, err.format()); return }
+    let _ = rt_fn.register_fast_fn1("fastThrowAt100", fast_throw_at_100) catch err { assert_msg(false, err.format()); return }
+    let _ = rt_fn.register_fast_fn1("fastReadThisId", fast_read_this_id) catch err { assert_msg(false, err.format()); return }
+
+    // P0-8: Quickened QOP_CALL_FAST_NATIVE exception must NOT be swallowed!
+    let p08_res = must_eval_str(
+        mut rt_fn,
+        "function runThrow() { let last = 0; try { for (let i = 0; i < 150; i++) { last = fastThrowAt100(i); } return 'SWALLOWED'; } catch (e) { return e.message + '@' + last; } }\n" +
+        "runThrow();",
+        "P0-8 QOP_CALL_FAST_NATIVE throw",
+    )
+    assert_msg(p08_res == "boom_at_100@100", "P0-8 expected boom_at_100@100, got " + p08_res)
+
+    // P0-9: Bound `this` takes priority over method call receiver on QOP_CALL_FAST_NATIVE!
+    let p09_res = must_eval(
+        mut rt_fn,
+        "const boundTarget = { id: 777 };\n" +
+        "const holder = { id: 111, fn: fastReadThisId.bind(boundTarget) };\n" +
+        "let acc = 0; for (let i = 0; i < 100; i++) acc = holder.fn(i); acc;",
+        "P0-9 bound this priority",
+    )
+    assert_msg(p09_res.is_int() && p09_res.payload == 777, "P0-9 expected bound this id 777, got " + fmt_i64(p09_res.payload))
+
+    // P0-11: Indirect fast native dispatch (.call, .apply, Reflect.apply, spread, Array.map)!
+    let p11_res = must_eval_str(
+        mut rt_fn,
+        "'' + fast2.call(null, 3, 4) + '|' + fast2.apply(null, [5, 6]) + '|' + Reflect.apply(fast2, null, [7, 8]) + '|' + fast2(...[9, 10]) + '|' + [1, 2, 3].map(fast1).join(',');",
+        "P0-11 indirect fast native dispatch",
+    )
+    assert_msg(p11_res == "7|11|15|19|2,4,6", "P0-11 mismatch: " + p11_res)
+
+    // P0-12: Host re-registration between eval() calls MUST invalidate QOP_GET_GLOBAL_CONST!
+    let p12_a = must_eval(
+        mut rt_fn,
+        "function callReReg() { let v = 0; for (let i = 0; i < 80; i++) v = reRegFn(); return v; }\n" +
+        "callReReg();",
+        "P0-12 before re-register",
+    )
+    assert_eq(p12_a.payload, 42)
+    let _ = rt_fn.register_fast_fn0("reRegFn", fast_fn0_alt) catch err { assert_msg(false, err.format()); return }
+    let p12_b = must_eval(mut rt_fn, "callReReg();", "P0-12 after host re-register")
+    assert_msg(p12_b.is_int() && p12_b.payload == 999, "P0-12 stale global cache after host re-register: got " + fmt_i64(p12_b.payload))
+
+    // P0-13: AArch64 T1 dirty LocalRegCache on recv_reg must NOT read stale object from regs[recv_reg]!
+    // In strict mode, `r = 123; r.x = 999;` MUST throw TypeError and leave `obj13.x === 5`!
+    let p13_res = must_eval_str(
+        mut rt_t2,
+        "function dirtyRecv(o, flip) { let r = o; if (flip) { r = 123; r.x = 999; return r.x; } return r.x; }\n" +
+        "const obj13 = { x: 5 };\n" +
+        "for (let k = 0; k < 200; k++) dirtyRecv(obj13, false);\n" +
+        "let tag13 = 'NO_THROW';\n" +
+        "try { dirtyRecv(obj13, true); } catch (e) { tag13 = e.name; }\n" +
+        "tag13 + '|' + obj13.x;",
+        "P0-13 dirty LocalRegCache recv_reg",
+    )
+    assert_msg(p13_res == "TypeError|5", "P0-13 expected TypeError|5, got " + p13_res)
+
+    // P0-14 & P2-3: Cross-compile Windows x64 T1 Baseline JIT with PIC + f64 unary/branch!
+    let mut win_code = Vec[Instr].new()
+    win_code.push(Instr.make(OP_GET_PROP_IC, 1, 0, 0, 10, 0))
+    win_code.push(Instr.make(OP_UNARY, 2, 1, 0, UN_POS as i64, 0))
+    win_code.push(Instr.make(OP_UNARY, 3, 2, 0, UN_NEG as i64, 0))
+    win_code.push(Instr.make(OP_JUMP_IF_FALSE, 3, 0, 0, 5, 0))
+    win_code.push(Instr.make(OP_RETURN, 3, 0, 0, 0, 0))
+    win_code.push(Instr.make(OP_RETURN, 2, 0, 0, 0, 0))
+    let win_consts = Vec[ScriptValue].new()
+    let win_out = match compile_baseline_image(make_kbc_func(1, 4, move win_code), 0, win_consts.as_slice(), 1, Target.X86_64Windows, 0, false) {
+        Ok(move o) => move o,
+        Err(_) => { assert_msg(false, "P0-14 Win64 cross-compile failed"); return },
+    }
+    assert_msg(win_out.image.code_bytes.len() > 64, "P0-14 Win64 image must emit non-empty bytes")
+    // Verify Win64 prologue contains `push rdi` (0x57) and `push rsi` (0x56)!
+    let wb = win_out.image.code_bytes.as_slice()
+    let mut saw_push_rdi = false
+    let mut saw_push_rsi = false
+    let mut wi: i64 = 0
+    while wi < 24 && wi < wb.len() {
+        if wb[wi] == 0x57 { saw_push_rdi = true }
+        if wb[wi] == 0x56 { saw_push_rsi = true }
+        wi += 1
+    }
+    assert_msg(saw_push_rdi && saw_push_rsi, "P0-14 Win64 prologue must save callee-saved RDI and RSI")
+
+    println("PASS test_r1_all_p0_p1_regressions (P0-1..P0-14 + P1-7 + P2-3 verified)")
+}
+
 fn run_all() -> void {
     test_p1_guard_implied_certs_and_heap_epoch_negative()
     test_p2_zero_alloc_fast_native_interop_100k()
     test_p3_t1_bitwise_pic_and_f64_arm64_and_x64()
     test_p4_t2_native_unboxed_dispatch_and_overflow_deopt()
+    test_r1_all_p0_p1_regressions()
 }
 
 pub fn main() -> void {

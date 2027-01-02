@@ -26,7 +26,7 @@ import x.script.{
     OP_LOAD_INT, OP_LOAD_NULL, OP_LOAD_UNDEF, OP_LOAD_UNINIT,
     OP_LOOP_BACKEDGE, OP_MOVE, OP_NOP, OP_RETURN, OP_SET_PROP_IC, OP_UNARY,
     OsrEntryPlan, RealmBinding, RecoveredExecFrame,
-    ScriptValue, SharedCodeCache, TAG_STRING, TieringController,
+    ScriptValue, SharedCodeCache, TAG_FLOAT, TAG_STRING, TieringController,
     UN_BIT_NOT, UN_NEG, UN_NOT, UN_POS,
     build_osr_entry_plan, compute_code_digest, compute_func_unit_hash,
     reconstruct_exec_frame, validate_osr_entry,
@@ -178,8 +178,25 @@ pub fn compile_baseline_image(
 
     let started_ns = monotonic_now_ns()
     let is_arm64 = target == Target.AArch64Darwin || target == Target.AArch64Linux
+    // P1-1: Detect whether this function contains float constants or division so pure
+    // integer loops stay 100% on the LocalRegCache integer fastpath without cache bypass!
+    let mut has_f64_ops = false
+    let fcode = func.code.as_slice()
+    let mut fi_scan: i64 = 0
+    while fi_scan < fcode.len() {
+        let cins = fcode[fi_scan]
+        if cins.op == OP_LOAD_CONST && cins.imm >= 0 && cins.imm < constants.len() && constants[cins.imm].tag == TAG_FLOAT {
+            has_f64_ops = true
+            break
+        }
+        if cins.op == OP_BINARY && (cins.imm as u16) == BIN_DIV {
+            has_f64_ops = true
+            break
+        }
+        fi_scan += 1
+    }
     let artifacts = if is_arm64 {
-        match emit_baseline_aarch64(func, constants.len(), target, entry_pc, is_osr, T1_MAX_CODE_BYTES) {
+        match emit_baseline_aarch64(func, constants.len(), has_f64_ops, target, entry_pc, is_osr, T1_MAX_CODE_BYTES) {
             Ok(move a) => move a,
             Err(e) => { return Err(BaselineCompileError.IsaEncodeFailed(e)) },
         }

@@ -114,9 +114,11 @@ impl GuardElimResult {
 /// heap-dependent shape facts!
 pub fn node_bumps_heap_epoch(node: NodeView) -> bool {
     let op = node.op
-    return op == SSA_STORE_FIELD ||
+    if op == SSA_STORE_FIELD ||
         op == SSA_STORE_SLOT ||
         op == SSA_STORE_ELEM ||
+        op == SSA_LOAD_ELEM ||
+        op == SSA_ARRAY_LEN ||
         op == SSA_CALL ||
         op == SSA_GENERIC_BINARY ||
         op == SSA_GENERIC_UNARY ||
@@ -124,7 +126,14 @@ pub fn node_bumps_heap_epoch(node: NodeView) -> bool {
         op == SSA_ALLOC_VIRTUAL_OBJ ||
         op == SSA_ALLOC_CLOSURE ||
         op == SSA_MATERIALIZE_OBJ ||
-        op == SSA_SAFEPOINT_POLL
+        op == SSA_SAFEPOINT_POLL {
+        return true
+    }
+    // Unguarded property reads (imm_i64 <= 0) may invoke JS getters or Proxy traps!
+    if (op == SSA_LOAD_FIELD || op == SSA_LOAD_SLOT) && node.imm_i64 <= 0 {
+        return true
+    }
+    return false
 }
 
 fn loop_has_heap_epoch_bump(g: SsaGraph, loop_header: i32) -> bool {
@@ -173,6 +182,7 @@ struct SsaRangeFact {
     min_v: i64,
     max_v: i64,
     dom_node: i32,
+    dom_blk: i32,
 }
 
 @derive(BitwiseCopy)
@@ -230,6 +240,7 @@ fn upsert_range_fact(mut facts: Vec[SsaRangeFact], fact: SsaRangeFact) -> void {
                     min_v: new_min,
                     max_v: new_max,
                     dom_node: fact.dom_node,
+                    dom_blk: fact.dom_blk,
                 })
             }
             return
@@ -483,12 +494,15 @@ pub fn eliminate_implied_guards(mut g: SsaGraph) -> GuardElimResult {
             }
 
             // 2. Intersect immutable SSA range facts (must dominate `bid`; widen intervals across joins).
+            //    At non-header merge blocks with unprocessed predecessors (irreducible CFG), drop ranges
+            //    unless the fact's `dom_blk` strictly dominates `bid` (never propagate branch-scoped
+            //    IV bounds into loop headers or exit blocks!).
             let seed_ranges = out_ranges.as_slice()[first_proc_pred as i64].as_slice()
             let mut rgi: i64 = 0
             while rgi < seed_ranges.len() {
                 let rf = seed_ranges[rgi]
-                let dom_blk = if rf.dom_node >= 0 { g.nodes.as_slice()[rf.dom_node as i64].block_id } else { 0 }
-                let mut ok = g.dominates(dom_blk, bid)
+                let mut ok = rf.dom_blk >= 0 && g.dominates(rf.dom_blk, bid) &&
+                    (!has_unprocessed_pred || rf.dom_blk != bid)
                 let mut lo = rf.min_v
                 let mut hi = rf.max_v
                 let mut pj: i64 = 0
@@ -505,12 +519,13 @@ pub fn eliminate_implied_guards(mut g: SsaGraph) -> GuardElimResult {
                     }
                     pj += 1
                 }
-                if ok {
+                if ok && (!has_unprocessed_pred || g.blocks.as_slice()[bid as i64].is_loop_header) {
                     cur_ranges.push(SsaRangeFact {
                         ssa_val: rf.ssa_val,
                         min_v: lo,
                         max_v: hi,
                         dom_node: rf.dom_node,
+                        dom_blk: rf.dom_blk,
                     })
                 }
                 rgi += 1
@@ -557,6 +572,7 @@ pub fn eliminate_implied_guards(mut g: SsaGraph) -> GuardElimResult {
                     min_v: sd.min_v,
                     max_v: sd.max_v,
                     dom_node: sd.dom_cond,
+                    dom_blk: sd.true_blk,
                 })
             }
             sdi += 1
@@ -581,6 +597,7 @@ pub fn eliminate_implied_guards(mut g: SsaGraph) -> GuardElimResult {
                     min_v: node.imm_i64,
                     max_v: node.imm_i64,
                     dom_node: nid,
+                    dom_blk: bid,
                 })
             } else if op == SSA_BOX_I32 {
                 cur_tags.push(SsaTagFact { ssa_val: nid, tag: TAG_INT as u32, dom_node: nid })
@@ -598,6 +615,7 @@ pub fn eliminate_implied_guards(mut g: SsaGraph) -> GuardElimResult {
                             min_v: rf.min_v,
                             max_v: rf.max_v,
                             dom_node: rf.dom_node,
+                            dom_blk: rf.dom_blk,
                         })
                     }
                 }
@@ -764,6 +782,7 @@ pub fn eliminate_implied_guards(mut g: SsaGraph) -> GuardElimResult {
                                 min_v: out_lo,
                                 max_v: out_hi,
                                 dom_node: nid,
+                                dom_blk: bid,
                             })
                         }
                     }

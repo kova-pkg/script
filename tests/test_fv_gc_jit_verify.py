@@ -329,6 +329,15 @@ class TestFvGcJitVerify(unittest.TestCase):
             "    return dom_epoch <= cur_epoch",
         )
 
+        # 13. S54-P0-6: forgetting to bump heap_epoch on OPK_UNGUARDED_LOAD (getter/Proxy reentrancy)!
+        self._assert_z3_catches_mutation(
+            "S54_P0_6_missing_unguarded_load_epoch_bump",
+            JIT_GUARDS_KERNEL,
+            "step_heap_epoch",
+            "       op_kind == OPK_UNKNOWN_CALL || op_kind == OPK_UNGUARDED_LOAD ||",
+            "       op_kind == OPK_UNKNOWN_CALL ||",
+        )
+
     def test_02b_verify_jit_guards_mode_a(self) -> None:
         self._assert_mode_a_proved("jit_guards", JIT_GUARDS_KERNEL)
 

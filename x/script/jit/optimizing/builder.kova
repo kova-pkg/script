@@ -657,6 +657,17 @@ pub fn build_ssa_from_kbc(
     g.blocks.as_mut_slice()[entry_blk as i64].exit_fs_id = entry_fs
     let _ = g.append_node(entry_blk, SSA_JUMP, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, first_kbc_blk as u32, 0, 0, SSA_INVALID_FS, 0)
 
+    // P1-5: Scan whether function creates any closure (if so, OP_CLOSE_UPVALS is NOT a no-op!).
+    let mut func_has_closures = false
+    let mut ci_scan: i64 = 0
+    while ci_scan < n {
+        if code[ci_scan].op == OP_CLOSURE {
+            func_has_closures = true
+            break
+        }
+        ci_scan += 1
+    }
+
     // Pass 4: Lower each reachable KBC basic block in PC order.
     bi = 0
     while bi < blk_ids.len() {
@@ -701,8 +712,12 @@ pub fn build_ssa_from_kbc(
             let live_m = live_in.as_slice()[pc]
             let live_after = if pc + 1 < n { live_in.as_slice()[pc + 1] } else { live_m }
 
-            if op == OP_NOP || op == OP_CLOSE_UPVALS {
-                // no-op (when func has no closures/upvalues)
+            if op == OP_NOP {
+                // no-op
+            } else if op == OP_CLOSE_UPVALS {
+                if func_has_closures {
+                    return Err("OP_CLOSE_UPVALS with closures unsupported in T2 SSA")
+                }
             } else if op == OP_CHECK_TDZ {
                 let src = read_var_iter(mut g, mut st, bid, ins.a)
                 if src >= 0 {
@@ -732,14 +747,19 @@ pub fn build_ssa_from_kbc(
                 let n_id = g.append_node(bid, SSA_CONST_BOOL, TY_BOOL, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, ins.b as i64, SSA_INVALID_FS, pc32)
                 st.write_var(bid, ins.a, n_id)
             } else if op == OP_LOAD_INT {
-                let c_id = g.append_node(bid, SSA_CONST_I32, TY_I32, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, ins.imm, SSA_INVALID_FS, pc32)
-                let box_id = g.append_node(bid, SSA_BOX_I32, TY_ANY, c_id, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, pc32)
-                st.write_var(bid, ins.a, box_id)
+                if ins.imm >= -2147483648 && ins.imm <= 2147483647 {
+                    let c_id = g.append_node(bid, SSA_CONST_I32, TY_I32, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, ins.imm, SSA_INVALID_FS, pc32)
+                    let box_id = g.append_node(bid, SSA_BOX_I32, TY_ANY, c_id, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, pc32)
+                    st.write_var(bid, ins.a, box_id)
+                } else {
+                    let n_id = g.append_node(bid, SSA_CONST_TAGGED, TY_ANY, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, TAG_INT as u32, 0, ins.imm, SSA_INVALID_FS, pc32)
+                    st.write_var(bid, ins.a, n_id)
+                }
             } else if op == OP_LOAD_CONST {
                 let cidx = ins.imm
                 if cidx >= 0 && cidx < g.constants.len() {
                     let cv = g.constants.as_slice()[cidx]
-                    if cv.tag == TAG_INT {
+                    if cv.tag == TAG_INT && cv.payload >= -2147483648 && cv.payload <= 2147483647 {
                         let c_id = g.append_node(bid, SSA_CONST_I32, TY_I32, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, cv.payload, SSA_INVALID_FS, pc32)
                         let box_id = g.append_node(bid, SSA_BOX_I32, TY_ANY, c_id, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, pc32)
                         st.write_var(bid, ins.a, box_id)

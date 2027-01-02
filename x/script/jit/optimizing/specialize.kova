@@ -488,7 +488,7 @@ fn annihilate_boxes_and_tag_guards(mut g: SsaGraph, mut stats: SpecializeStats) 
                         let exp_tag = node.aux_u32
                         let redundant = (snode.op == SSA_BOX_I32 && exp_tag == (TAG_INT as u32)) ||
                             (snode.op == SSA_BOX_F64 && exp_tag == (TAG_FLOAT as u32)) ||
-                            (snode.op == SSA_GUARD_TAG && snode.aux_u32 == exp_tag)
+                            (snode.op == SSA_GUARD_TAG && (snode.flags & SSA_FLAG_GUARD_NOT_TAG) == 0 && snode.aux_u32 == exp_tag)
                         if redundant {
                             g.replace_all_uses(nid, src)
                             g.kill_node(nid)
@@ -502,6 +502,7 @@ fn annihilate_boxes_and_tag_guards(mut g: SsaGraph, mut stats: SpecializeStats) 
                         while k < g.nodes.len() {
                             let cand = g.node_view(k as i32)
                             if !cand.dead && cand.id != nid && cand.op == SSA_GUARD_TAG &&
+                               (cand.flags & SSA_FLAG_GUARD_NOT_TAG) == 0 &&
                                cand.in0 == src && cand.aux_u32 == exp_tag &&
                                node_dominates_node(g, cand.block_id, cand.id, bid, nid) {
                                 dom_found = cand.id
@@ -568,7 +569,7 @@ fn annihilate_boxes_and_tag_guards(mut g: SsaGraph, mut stats: SpecializeStats) 
                 while ni < bnodes.len() {
                     let nid = bnodes.as_slice()[ni]
                     let node = g.node_view(nid)
-                    if !node.dead && (node.op == SSA_GUARD_TAG || node.op == SSA_UNBOX_I32 || node.op == SSA_UNBOX_F64) {
+                    if !node.dead && ((node.op == SSA_GUARD_TAG && (node.flags & SSA_FLAG_GUARD_NOT_TAG) == 0) || node.op == SSA_UNBOX_I32 || node.op == SSA_UNBOX_F64) {
                         let src = node.in0
                         if src >= 0 {
                             let src_blk = g.nodes.as_slice()[src as i64].block_id
@@ -1527,7 +1528,7 @@ pub fn run_gvn_cse_dce_ex(mut g: SsaGraph, mut stats: SpecializeStats, preserve_
     i = 0
     while i < nn {
         let node = g.node_view(i as i32)
-        if !node.dead && ssa_op_has_side_effect(node.op) {
+        if !node.dead && (ssa_op_has_side_effect(node.op) || node_may_mutate_shapes(node)) {
             let _ = live.set(i, 1)
             work.push(node.id)
         }

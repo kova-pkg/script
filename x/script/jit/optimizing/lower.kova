@@ -510,7 +510,7 @@ pub fn lower_to_machine_ops(g: SsaGraph, mut ra: RegAllocResult) -> LoweredCode 
             } else if op == SSA_CMP_CALLEE {
                 cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_CMP_CALLEE, dst, s0, ValLoc.unassigned(), node.aux_u32, node.aux2_u32, 0, SSA_INVALID_FS, pc)
             } else if op == SSA_GUARD_TAG {
-                cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_GUARD_TAG, dst, s0, ValLoc.unassigned(), node.aux_u32, 0, 0, fs_id, pc)
+                cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_GUARD_TAG, dst, s0, ValLoc.unassigned(), node.aux_u32, node.flags as u32, 0, fs_id, pc)
             } else if op == SSA_GUARD_SHAPE {
                 cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_GUARD_SHAPE, dst, s0, ValLoc.unassigned(), node.aux_u32, 0, 0, fs_id, pc)
             } else if op == SSA_GUARD_ASSUMPTION {

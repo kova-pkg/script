@@ -96,7 +96,9 @@ impl TsRuntime {
     pub fn register_fn(mut self, name: String, callback: HostCallback) -> Result[ScriptValue, ScriptError] {
         let arena = self.string_arena
         let result = with (mem: arena) {
-            self.vm.realm.register_host_fn("" + name, callback)
+            let r = self.vm.realm.register_host_fn("" + name, callback)
+            let _ = self.vm.sync_assumptions()
+            r
         }
         return match result {
             Ok(value) => Ok(value),
@@ -107,7 +109,9 @@ impl TsRuntime {
     pub fn register_fast_fn0(mut self, name: String, cb: NativeFastFn0) -> Result[u32, ScriptError] {
         let arena = self.string_arena
         let result = with (mem: arena) {
-            self.vm.realm.register_host_fast_fn0("" + name, cb)
+            let r = self.vm.realm.register_host_fast_fn0("" + name, cb)
+            let _ = self.vm.sync_assumptions()
+            r
         }
         return match result {
             Ok(id) => Ok(id),
@@ -118,7 +122,9 @@ impl TsRuntime {
     pub fn register_fast_fn1(mut self, name: String, cb: NativeFastFn1) -> Result[u32, ScriptError] {
         let arena = self.string_arena
         let result = with (mem: arena) {
-            self.vm.realm.register_host_fast_fn1("" + name, cb)
+            let r = self.vm.realm.register_host_fast_fn1("" + name, cb)
+            let _ = self.vm.sync_assumptions()
+            r
         }
         return match result {
             Ok(id) => Ok(id),
@@ -129,7 +135,9 @@ impl TsRuntime {
     pub fn register_fast_fn2(mut self, name: String, cb: NativeFastFn2) -> Result[u32, ScriptError] {
         let arena = self.string_arena
         let result = with (mem: arena) {
-            self.vm.realm.register_host_fast_fn2("" + name, cb)
+            let r = self.vm.realm.register_host_fast_fn2("" + name, cb)
+            let _ = self.vm.sync_assumptions()
+            r
         }
         return match result {
             Ok(id) => Ok(id),
@@ -140,7 +148,9 @@ impl TsRuntime {
     pub fn register_fast_fn3(mut self, name: String, cb: NativeFastFn3) -> Result[u32, ScriptError] {
         let arena = self.string_arena
         let result = with (mem: arena) {
-            self.vm.realm.register_host_fast_fn3("" + name, cb)
+            let r = self.vm.realm.register_host_fast_fn3("" + name, cb)
+            let _ = self.vm.sync_assumptions()
+            r
         }
         return match result {
             Ok(id) => Ok(id),
@@ -151,7 +161,9 @@ impl TsRuntime {
     pub fn register_fast_fn4(mut self, name: String, cb: NativeFastFn4) -> Result[u32, ScriptError] {
         let arena = self.string_arena
         let result = with (mem: arena) {
-            self.vm.realm.register_host_fast_fn4("" + name, cb)
+            let r = self.vm.realm.register_host_fast_fn4("" + name, cb)
+            let _ = self.vm.sync_assumptions()
+            r
         }
         return match result {
             Ok(id) => Ok(id),
@@ -162,7 +174,9 @@ impl TsRuntime {
     pub fn register_fast_fn(mut self, name: String, arity: u8, cb: NativeFastFn) -> Result[u32, ScriptError] {
         let arena = self.string_arena
         let result = with (mem: arena) {
-            self.vm.realm.register_host_fast_fn("" + name, arity, cb)
+            let r = self.vm.realm.register_host_fast_fn("" + name, arity, cb)
+            let _ = self.vm.sync_assumptions()
+            r
         }
         return match result {
             Ok(id) => Ok(id),

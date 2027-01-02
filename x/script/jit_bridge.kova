@@ -183,7 +183,7 @@ pub type JitCanCompileFuncFn = @no_suspend fn(CompiledFunc, []ScriptValue) -> bo
 pub type JitCanCompileOsrFn = @no_suspend fn(CompiledFunc, []ScriptValue, i64, i64) -> bool
 pub type JitCompileT1Fn = @no_suspend fn(CompiledFunc, u32, []ScriptValue, u64, i64, bool) -> Option[CodeImage]
 pub type JitCompileT2Fn = @no_suspend fn(CompiledFunc, []ScriptValue, u32, []ArithFeedback, []PropFeedback) -> JitT2Summary
-pub type JitCompileT2NativeFn = @no_suspend fn(CompiledFunc, []ScriptValue, u32, u64, []ArithFeedback, []PropFeedback) -> Option[CodeImage]
+pub type JitCompileT2NativeFn = @no_suspend fn(CompiledFunc, []ScriptValue, u32, u64, u64, []ArithFeedback, []PropFeedback) -> Option[CodeImage]
 
 /// Zero-allocation stateless compiler hook table installed by `x.script.jit.engine`.
 @derive(BitwiseCopy)
@@ -796,7 +796,7 @@ pub fn probe_heap_object_layout() -> BridgeHeapLayout {
     let mut off_slots_ptr: i64 = -1
     let mut off_slots_len: i64 = -1
     let mut wi: i64 = 0
-    while wi < 4 {
+    while wi < 3 {
         let w = unsafe { ptr_load[u64](slots_base + wi * 8, 0) }
         if w == slots_data {
             off_slots_ptr = (slots_base - p0) + wi * 8
@@ -807,7 +807,7 @@ pub fn probe_heap_object_layout() -> BridgeHeapLayout {
     objs.as_mut_slice()[0].slots.push(ScriptValue.from_i64(999333))
     let slots_base2 = unsafe { builtin.addr(&objs.as_slice()[0].slots) } as i64
     wi = 0
-    while wi < 4 {
+    while wi < 3 {
         let w = unsafe { ptr_load[i64](slots_base2 + wi * 8, 0) }
         if w == 3 {
             off_slots_len = (slots_base2 - p0) + wi * 8
