@@ -1,0 +1,258 @@
+//! Basic-block-scoped Local Register Cache for Tier-1 Baseline JIT (§2.7.4).
+//!
+//! Caches up to 4 hot virtual registers holding proven `TAG_INT` payloads in
+//! dedicated callee-saved machine registers (`X23`..`X26` on AArch64), avoiding
+//! repeated 16-byte `ScriptValue` frame loads/stores and redundant tag checks
+//! within a basic block.
+//!
+//! Conservative GC & Deopt safety protocol:
+//! - Before ANY jump, conditional branch, loop backedge, safepoint, return, or
+//!   deopt stub, all dirty cached slots are spilled back to canonical 16-byte
+//!   `ScriptValue` cells in `regs[vreg]`.
+//! - Cache is cleared at every basic-block entry label so all predecessors meet
+//!   with canonical frame state.
+
+package x.script.jit.baseline
+
+import std.collections.{Vec}
+import x.script.{TAG_INT}
+
+pub const LOCAL_REG_CACHE_SLOTS: i64 = 4
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct CacheSlotState {
+    pub valid: bool,
+    pub vreg: u16,
+    pub known_tag: u8,
+    pub dirty: bool,
+    pub last_use: u32,
+}
+
+impl CacheSlotState {
+    pub fn empty() -> CacheSlotState {
+        return CacheSlotState {
+            valid: false,
+            vreg: 0,
+            known_tag: 0,
+            dirty: false,
+            last_use: 0,
+        }
+    }
+}
+
+/// Spill instruction emitted before evicting a dirty cache slot or exiting a block.
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct CacheSpillOp {
+    pub slot_idx: i64,
+    pub vreg: u16,
+    pub known_tag: u8,
+}
+
+/// Result of acquiring a cache slot for `vreg`.
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct CacheAcquireResult {
+    pub slot_idx: i64,
+    pub hit: bool,
+    pub has_evict_spill: bool,
+    pub evict_vreg: u16,
+    pub evict_tag: u8,
+}
+
+/// 4-slot LRU basic-block local register cache.
+pub struct LocalRegCache {
+    pub slots: [CacheSlotState; 4],
+    pub clock: u32,
+    pub hits: u64,
+    pub misses: u64,
+    pub spills: u64,
+}
+
+impl LocalRegCache {
+    pub fn new() -> LocalRegCache {
+        return LocalRegCache {
+            slots: [
+                CacheSlotState.empty(),
+                CacheSlotState.empty(),
+                CacheSlotState.empty(),
+                CacheSlotState.empty(),
+            ],
+            clock: 1,
+            hits: 0,
+            misses: 0,
+            spills: 0,
+        }
+    }
+
+    pub fn find_int(mut self, vreg: u16) -> Option[i64] {
+        let mut i: i64 = 0
+        while i < LOCAL_REG_CACHE_SLOTS {
+            if self.slots[i].valid && self.slots[i].vreg == vreg && self.slots[i].known_tag == TAG_INT {
+                self.clock += 1
+                self.slots[i].last_use = self.clock
+                self.hits += 1
+                return Some(i)
+            }
+            i += 1
+        }
+        self.misses += 1
+        return None
+    }
+
+    pub fn peek_slot_for(self, vreg: u16) -> Option[i64] {
+        let mut i: i64 = 0
+        while i < LOCAL_REG_CACHE_SLOTS {
+            if self.slots[i].valid && self.slots[i].vreg == vreg {
+                return Some(i)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    /// Acquire a cache slot for `vreg` (avoiding `pin_slot` if >= 0 so two
+    /// source operands in a binary instruction never evict each other).
+    pub fn acquire_slot(
+        mut self,
+        vreg: u16,
+        known_tag: u8,
+        dirty: bool,
+        pin_slot_a: i64,
+        pin_slot_b: i64,
+    ) -> CacheAcquireResult {
+        // Reuse existing slot if already present.
+        let mut i: i64 = 0
+        while i < LOCAL_REG_CACHE_SLOTS {
+            if self.slots[i].valid && self.slots[i].vreg == vreg {
+                self.clock += 1
+                self.slots[i].known_tag = known_tag
+                self.slots[i].dirty = self.slots[i].dirty || dirty
+                self.slots[i].last_use = self.clock
+                return CacheAcquireResult {
+                    slot_idx: i,
+                    hit: true,
+                    has_evict_spill: false,
+                    evict_vreg: 0,
+                    evict_tag: 0,
+                }
+            }
+            i += 1
+        }
+
+        // First try an empty slot.
+        i = 0
+        while i < LOCAL_REG_CACHE_SLOTS {
+            if !self.slots[i].valid && i != pin_slot_a && i != pin_slot_b {
+                self.clock += 1
+                self.slots[i] = CacheSlotState {
+                    valid: true,
+                    vreg: vreg,
+                    known_tag: known_tag,
+                    dirty: dirty,
+                    last_use: self.clock,
+                }
+                return CacheAcquireResult {
+                    slot_idx: i,
+                    hit: false,
+                    has_evict_spill: false,
+                    evict_vreg: 0,
+                    evict_tag: 0,
+                }
+            }
+            i += 1
+        }
+
+        // Otherwise evict LRU unpinned slot.
+        let mut victim: i64 = -1
+        let mut best_use: u32 = 4294967295
+        i = 0
+        while i < LOCAL_REG_CACHE_SLOTS {
+            if i != pin_slot_a && i != pin_slot_b && self.slots[i].last_use <= best_use {
+                best_use = self.slots[i].last_use
+                victim = i
+            }
+            i += 1
+        }
+        if victim < 0 {
+            victim = 0
+        }
+        let prev = self.slots[victim]
+        let need_spill = prev.valid && prev.dirty
+        if need_spill {
+            self.spills += 1
+        }
+        self.clock += 1
+        self.slots[victim] = CacheSlotState {
+            valid: true,
+            vreg: vreg,
+            known_tag: known_tag,
+            dirty: dirty,
+            last_use: self.clock,
+        }
+        return CacheAcquireResult {
+            slot_idx: victim,
+            hit: false,
+            has_evict_spill: need_spill,
+            evict_vreg: prev.vreg,
+            evict_tag: prev.known_tag,
+        }
+    }
+
+    /// Invalidate `vreg` without spilling (used when `regs[vreg]` is overwritten directly in memory).
+    pub fn invalidate_vreg(mut self, vreg: u16) -> void {
+        let mut i: i64 = 0
+        while i < LOCAL_REG_CACHE_SLOTS {
+            if self.slots[i].valid && self.slots[i].vreg == vreg {
+                self.slots[i] = CacheSlotState.empty()
+            }
+            i += 1
+        }
+    }
+
+    /// Collect all dirty slots without clearing cache state (used to generate
+    /// out-of-line deopt stubs that must spill dirty registers before returning).
+    pub fn snapshot_dirty_spills(self) -> Vec[CacheSpillOp] {
+        let mut out = Vec[CacheSpillOp].new()
+        let mut i: i64 = 0
+        while i < LOCAL_REG_CACHE_SLOTS {
+            if self.slots[i].valid && self.slots[i].dirty {
+                out.push(CacheSpillOp {
+                    slot_idx: i,
+                    vreg: self.slots[i].vreg,
+                    known_tag: self.slots[i].known_tag,
+                })
+            }
+            i += 1
+        }
+        return move out
+    }
+
+    /// Collect all dirty spills and mark all slots clean (used before reads from canonical memory).
+    pub fn flush_dirty_only(mut self) -> Vec[CacheSpillOp] {
+        let mut out = Vec[CacheSpillOp].new()
+        let mut i: i64 = 0
+        while i < LOCAL_REG_CACHE_SLOTS {
+            if self.slots[i].valid && self.slots[i].dirty {
+                out.push(CacheSpillOp {
+                    slot_idx: i,
+                    vreg: self.slots[i].vreg,
+                    known_tag: self.slots[i].known_tag,
+                })
+                self.slots[i].dirty = false
+                self.spills += 1
+            }
+            i += 1
+        }
+        return move out
+    }
+
+    /// Collect all dirty spills and completely clear the cache (basic-block / safepoint boundary).
+    pub fn flush_and_clear(mut self) -> Vec[CacheSpillOp] {
+        let spills = self.flush_dirty_only()
+        let mut i: i64 = 0
+        while i < LOCAL_REG_CACHE_SLOTS {
+            self.slots[i] = CacheSlotState.empty()
+            i += 1
+        }
+        return move spills
+    }
+}

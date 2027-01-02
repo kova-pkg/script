@@ -1,0 +1,310 @@
+//! Tier-1 Baseline Template JIT Compiler, W^X Publisher, and Execution Driver (§2.7).
+//!
+//! Connects:
+//! - Verified KBC (`CompiledFunc`)
+//! - `OsrEntryPlan` (loop-header OSR discovery & validation)
+//! - Single-pass AArch64 / x86_64 template emission (`templates.kova` over `x.isa`)
+//! - Bounded W^X executable publication (`JitWxSlab`)
+//! - Realm-independent `SharedCodeCache` & `RealmBinding`
+//! - Live native execution via `JitFrameCtx` and canonical `ExecFrame` deopt recovery
+
+package x.script.jit.baseline
+
+import templates
+import std.collections.{Vec}
+import std.task.{monotonic_now_ns}
+import x.isa.{IsaError, Target}
+import x.script.{
+    CODE_CACHE_ABI_VER_V1, CODE_CACHE_KBC_VER_V1, CodeCacheKey, CodeImage,
+    CompiledFunc, DeoptCategory, DeoptExitDesc, DeoptReason, ExecFrame,
+    NativeExitKind, NativeExitState, OsrEntryPlan, RealmBinding, RecoveredExecFrame,
+    ScriptValue, SharedCodeCache, TieringController,
+    build_osr_entry_plan, compute_code_digest, compute_func_unit_hash,
+    reconstruct_exec_frame, validate_osr_entry,
+}
+import x.script.jit.{
+    JitExitOut, JitFrameCtx, JitWxSlab,
+    call_jit_native_entry, jit_host_target, target_to_cache_id, verify_runtime_abi_layout,
+}
+
+pub const T1_MAX_CODE_BYTES: i64 = 65536
+pub const T1_MAX_INSNS: i64 = 2048
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum BaselineCompileError {
+    AbiLayoutMismatch,
+    FunctionTooLarge,
+    InvalidOsrHeader,
+    IsaEncodeFailed(IsaError),
+    WxPublishDenied(IsaError),
+    CacheRejected,
+}
+
+pub struct BaselineCompileStats {
+    pub compile_ns: i64,
+    pub code_bytes_len: i64,
+    pub metadata_bytes_len: i64,
+    pub reg_cache_hits: u64,
+    pub reg_cache_spills: u64,
+}
+
+pub struct BaselineCompileOutput {
+    pub image: CodeImage,
+    pub stats: BaselineCompileStats,
+}
+
+/// Compile a verified `CompiledFunc` into a Realm-independent `CodeImage` for
+/// `target` (either normal entry `entry_pc = 0` or Loop OSR at `entry_pc = loop_header_pc`).
+///
+/// Does NOT publish into W^X memory yet — callers may inspect bytes cross-target
+/// (e.g. compiling x86_64 bytes on ARM64) or pass to `compile_and_publish_baseline`.
+pub fn compile_baseline_image(
+    func: CompiledFunc,
+    func_idx: u32,
+    constants: []ScriptValue,
+    semantics_id: u64,
+    target: Target,
+    entry_pc: i64,
+    is_osr: bool,
+) -> Result[BaselineCompileOutput, BaselineCompileError] {
+    if !verify_runtime_abi_layout() {
+        return Err(BaselineCompileError.AbiLayoutMismatch)
+    }
+    if func.code.len() <= 0 || func.code.len() > T1_MAX_INSNS {
+        return Err(BaselineCompileError.FunctionTooLarge)
+    }
+
+    let mut osr_plan: Option[OsrEntryPlan] = None
+    if is_osr {
+        let Some(plan) = build_osr_entry_plan(func, func_idx, entry_pc) else {
+            return Err(BaselineCompileError.InvalidOsrHeader)
+        }
+        osr_plan = Some(move plan)
+    }
+
+    let started_ns = monotonic_now_ns()
+    let is_arm64 = target == Target.AArch64Darwin || target == Target.AArch64Linux
+    let artifacts = if is_arm64 {
+        match emit_baseline_aarch64(func, target, entry_pc, is_osr, T1_MAX_CODE_BYTES) {
+            Ok(move a) => move a,
+            Err(e) => { return Err(BaselineCompileError.IsaEncodeFailed(e)) },
+        }
+    } else {
+        match emit_baseline_x86_64(func, target, entry_pc, is_osr, T1_MAX_CODE_BYTES) {
+            Ok(move a) => move a,
+            Err(e) => { return Err(BaselineCompileError.IsaEncodeFailed(e)) },
+        }
+    }
+    let elapsed_ns = monotonic_now_ns() - started_ns
+
+    let unit_hash = compute_func_unit_hash(func, constants)
+    let key = CodeCacheKey.new(
+        unit_hash,
+        CODE_CACHE_KBC_VER_V1,
+        semantics_id,
+        CODE_CACHE_ABI_VER_V1,
+        entry_pc,
+        is_osr,
+        target_to_cache_id(target),
+        1,
+    )
+    let digest = compute_code_digest(artifacts.code_bytes.as_slice())
+    let code_len = artifacts.code_bytes.len()
+
+    let mut img = CodeImage {
+        image_id: 0,
+        key: key,
+        code_bytes: move artifacts.code_bytes,
+        code_digest: digest,
+        exec_addr: 0,
+        exec_len: code_len,
+        exec_slab_id: 0,
+        exec_slot_index: -1,
+        exec_generation: 0,
+        pc_map: move artifacts.pc_map,
+        stack_maps: move artifacts.stack_maps,
+        deopt_exits: move artifacts.deopt_exits,
+        osr_plan: move osr_plan,
+        total_charged_bytes: 0,
+        last_used_tick: 0,
+        active_pins: 0,
+        hit_count: 0,
+        retired: false,
+        contains_realm_pointers: false,
+    }
+    let meta_bytes = img.compute_metadata_bytes()
+    img.total_charged_bytes = code_len + meta_bytes
+
+    return Ok(BaselineCompileOutput {
+        image: move img,
+        stats: BaselineCompileStats {
+            compile_ns: elapsed_ns,
+            code_bytes_len: code_len,
+            metadata_bytes_len: meta_bytes,
+            reg_cache_hits: artifacts.reg_cache_hits,
+            reg_cache_spills: artifacts.reg_cache_spills,
+        },
+    })
+}
+
+/// Compile `func` for the host target, publish into W^X `slab`, and admit the
+/// immutable `CodeImage` into `cache` (returning existing cache index on HIT!).
+pub fn compile_publish_and_cache(
+    mut cache: SharedCodeCache,
+    mut slab: JitWxSlab,
+    func: CompiledFunc,
+    func_idx: u32,
+    constants: []ScriptValue,
+    semantics_id: u64,
+    entry_pc: i64,
+    is_osr: bool,
+) -> Result[i64, BaselineCompileError] {
+    let target = jit_host_target()
+    let unit_hash = compute_func_unit_hash(func, constants)
+    let key = CodeCacheKey.new(
+        unit_hash,
+        CODE_CACHE_KBC_VER_V1,
+        semantics_id,
+        CODE_CACHE_ABI_VER_V1,
+        entry_pc,
+        is_osr,
+        target_to_cache_id(target),
+        1,
+    )
+    if let Some(existing) = cache.lookup(key) {
+        return Ok(existing)
+    }
+
+    let mut out = compile_baseline_image(func, func_idx, constants, semantics_id, target, entry_pc, is_osr)?
+    let published = match slab.publish(out.image.code_bytes.as_slice()) {
+        Ok(s) => s,
+        Err(e) => { return Err(BaselineCompileError.WxPublishDenied(e)) },
+    }
+    out.image.exec_addr = published.address
+    out.image.exec_len = published.code_len
+    out.image.exec_slab_id = published.slab_id
+    out.image.exec_slot_index = published.slot_index
+    out.image.exec_generation = published.generation
+    out.image.total_charged_bytes = published.run_bytes + out.stats.metadata_bytes_len
+
+    let idx = match cache.insert(move out.image) {
+        Ok(i) => i,
+        Err(_) => {
+            let _ = slab.reclaim_slot(published.slot_index, published.generation)
+            return Err(BaselineCompileError.CacheRejected)
+        },
+    }
+    // Reclaim any W^X pages evicted by LRU during insertion.
+    let retired = cache.take_retired_slots()
+    let mut ri: i64 = 0
+    while ri < retired.len() {
+        let rs = retired.iter_get(ri)
+        let _ = slab.reclaim_slot(rs.slot_index, rs.generation)
+        ri += 1
+    }
+    return Ok(idx)
+}
+
+/// Execute a Realm-bound published Baseline JIT `CodeImage` directly against a
+/// live register window (`regs`), constant pool, fuel ledger, and optional interrupt flag.
+pub fn execute_bound_jit(
+    binding: RealmBinding,
+    mut regs: Vec[ScriptValue],
+    initial_fuel: i64,
+    interrupt_ptr: u64,
+) -> NativeExitState {
+    let mut fuel_cell: i64 = initial_fuel
+    let mut exit_out = JitExitOut.empty()
+    let regs_ptr = builtin.lossy_to[u64](unsafe { builtin.addr(regs.as_mut_slice().as_ptr()) })
+    let fuel_ptr = builtin.lossy_to[u64](unsafe { builtin.addr(&fuel_cell) })
+    let exit_out_ptr = builtin.lossy_to[u64](unsafe { builtin.addr(&exit_out) })
+    let ctx = JitFrameCtx.new(
+        regs_ptr,
+        regs.len(),
+        binding.consts_ptr,
+        binding.consts_len,
+        fuel_ptr,
+        interrupt_ptr,
+        binding.ic_ptr,
+        binding.realm_ptr,
+        exit_out_ptr,
+    )
+    let ctx_ptr = unsafe { builtin.addr(&ctx) } as i64
+    let _ret_kind = call_jit_native_entry(binding.exec_addr, ctx_ptr)
+    return exit_out.to_native_exit_state(fuel_cell)
+}
+
+/// Execute a bound JIT image with direct raw `regs_ptr` & `fuel_ptr` (zero extra copies,
+/// directly mutating the live `Realm`/`ExecFrame` register window and fuel counter!).
+pub fn execute_bound_jit_in_place(
+    binding: RealmBinding,
+    regs_ptr: u64,
+    regs_len: i64,
+    fuel_ptr: u64,
+    interrupt_ptr: u64,
+) -> NativeExitState {
+    let mut exit_out = JitExitOut.empty()
+    let exit_out_ptr = builtin.lossy_to[u64](unsafe { builtin.addr(&exit_out) })
+    let ctx = JitFrameCtx.new(
+        regs_ptr,
+        regs_len,
+        binding.consts_ptr,
+        binding.consts_len,
+        fuel_ptr,
+        interrupt_ptr,
+        binding.ic_ptr,
+        binding.realm_ptr,
+        exit_out_ptr,
+    )
+    let ctx_ptr = unsafe { builtin.addr(&ctx) } as i64
+    let _ret_kind = call_jit_native_entry(binding.exec_addr, ctx_ptr)
+    let remaining_fuel = unsafe { ptr_load[i64](builtin.lossy_to[i64](fuel_ptr), 0) }
+    return exit_out.to_native_exit_state(remaining_fuel)
+}
+
+/// Execute a bound JIT image and, if it exits via `Deopt`/`RuntimeFallback`/`Safepoint`,
+/// reconstruct a canonical `RecoveredExecFrame` from the `CodeImage`'s `DeoptExitDesc`.
+pub fn execute_and_recover_if_deopt(
+    cache: SharedCodeCache,
+    entry_idx: i64,
+    binding: RealmBinding,
+    base_frame: ExecFrame,
+    regs_ptr: u64,
+    regs_len: i64,
+    regs_slice: []ScriptValue,
+    fuel_ptr: u64,
+    interrupt_ptr: u64,
+) -> RecoveredExecFrame {
+    let exit = execute_bound_jit_in_place(binding, regs_ptr, regs_len, fuel_ptr, interrupt_ptr)
+    let empty_spills: [i64; 0] = []
+    if exit.kind == NativeExitKind.Deopt || exit.kind == NativeExitKind.RuntimeFallback || exit.kind == NativeExitKind.Safepoint {
+        if entry_idx >= 0 && entry_idx < cache.entries.len() {
+            if let Some(di) = cache.entries.as_slice()[entry_idx].lookup_deopt_exit(exit.exit_id) {
+                let d_exit_id = cache.entries.as_slice()[entry_idx].deopt_exits.as_slice()[di].exit_id
+                let d_native_off = cache.entries.as_slice()[entry_idx].deopt_exits.as_slice()[di].native_offset
+                let d_kbc_pc = cache.entries.as_slice()[entry_idx].deopt_exits.as_slice()[di].kbc_pc
+                let d_reason = cache.entries.as_slice()[entry_idx].deopt_exits.as_slice()[di].reason
+                let d_resume = cache.entries.as_slice()[entry_idx].deopt_exits.as_slice()[di].resume_mode
+                let d_sp_id = cache.entries.as_slice()[entry_idx].deopt_exits.as_slice()[di].safepoint_id
+                let d_fuel_delta = cache.entries.as_slice()[entry_idx].deopt_exits.as_slice()[di].fuel_charged_delta
+                let mut cloned_desc = DeoptExitDesc.new(
+                    d_exit_id,
+                    d_native_off,
+                    d_kbc_pc,
+                    d_reason,
+                    d_resume,
+                    d_sp_id,
+                )
+                cloned_desc.fuel_charged_delta = d_fuel_delta
+                let b_slice = cache.entries.as_slice()[entry_idx].deopt_exits.as_slice()[di].bindings.as_slice()
+                let mut bi: i64 = 0
+                while bi < b_slice.len() {
+                    cloned_desc.bindings.push(b_slice[bi])
+                    bi += 1
+                }
+                return reconstruct_exec_frame(exit, Some(move cloned_desc), base_frame, regs_slice, empty_spills)
+            }
+        }
+    }
+    return reconstruct_exec_frame(exit, None, base_frame, regs_slice, empty_spills)
+}

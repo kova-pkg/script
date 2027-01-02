@@ -1,0 +1,317 @@
+//! Exact PC-to-native-offset mapping and precise GC Root StackMap tables (§2.17).
+//!
+//! Answers two distinct metadata questions independently:
+//! - `PcMap`: which KBC bytecode PC corresponds to any native code offset (and
+//!   reverse lookup for OSR loop-header entry offsets).
+//! - `StackMapTable`: at every safepoint/call/backedge, which canonical `ExecFrame`
+//!   slots and spilled machine locations hold live `ScriptValue` GC roots.
+
+package x.script
+
+import value
+import std.collections.{Vec}
+
+/// Single KBC-PC <-> native code byte offset mapping record.
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct PcMapEntry {
+    pub native_offset: u32,
+    pub kbc_pc: i64,
+    pub is_safepoint: bool,
+    pub is_osr_entry: bool,
+    pub fuel_delta: i32,
+}
+
+/// Ordered PC-to-native-offset table supporting O(log N) native-PC lookup and
+/// direct OSR loop-header offset lookup.
+pub struct PcMap {
+    pub entries: Vec[PcMapEntry],
+}
+
+impl PcMap {
+    pub fn new() -> PcMap {
+        return PcMap { entries: Vec[PcMapEntry].new() }
+    }
+
+    pub fn with_capacity(cap: i64) -> PcMap {
+        return PcMap { entries: Vec[PcMapEntry].with_capacity(cap) }
+    }
+
+    pub fn len(self) -> i64 {
+        return self.entries.len()
+    }
+
+    pub fn record(
+        mut self,
+        native_offset: u32,
+        kbc_pc: i64,
+        is_safepoint: bool,
+        is_osr_entry: bool,
+        fuel_delta: i32,
+    ) -> void {
+        self.entries.push(PcMapEntry {
+            native_offset: native_offset,
+            kbc_pc: kbc_pc,
+            is_safepoint: is_safepoint,
+            is_osr_entry: is_osr_entry,
+            fuel_delta: fuel_delta,
+        })
+    }
+
+    /// Binary search for the entry whose `native_offset` is the largest value <= `offset`.
+    pub fn lookup_entry_at_or_before(self, native_offset: u32) -> Option[PcMapEntry] {
+        let n = self.entries.len()
+        if n == 0 {
+            return None
+        }
+        let slice = self.entries.as_slice()
+        if native_offset < slice[0].native_offset {
+            return None
+        }
+        let mut lo: i64 = 0
+        let mut hi: i64 = n - 1
+        let mut best: i64 = 0
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2
+            if slice[mid].native_offset <= native_offset {
+                best = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return Some(slice[best])
+    }
+
+    pub fn lookup_kbc_pc(self, native_offset: u32) -> Option[i64] {
+        return match self.lookup_entry_at_or_before(native_offset) {
+            Some(e) => Some(e.kbc_pc),
+            None => None,
+        }
+    }
+
+    pub fn lookup_native_offset(self, kbc_pc: i64) -> Option[u32] {
+        let slice = self.entries.as_slice()
+        let mut i: i64 = 0
+        while i < slice.len() {
+            if slice[i].kbc_pc == kbc_pc {
+                return Some(slice[i].native_offset)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn lookup_osr_offset(self, loop_header_pc: i64) -> Option[u32] {
+        let slice = self.entries.as_slice()
+        let mut i: i64 = 0
+        while i < slice.len() {
+            if slice[i].is_osr_entry && slice[i].kbc_pc == loop_header_pc {
+                return Some(slice[i].native_offset)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn metadata_bytes(self) -> i64 {
+        return self.entries.len() * 24
+    }
+}
+
+/// Physical storage location of a live GC-traceable `ScriptValue` at a safepoint.
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum RootLocationKind {
+    /// Canonical 16-byte `ScriptValue` slot in `ExecFrame` (`regs[slot]`).
+    ExecFrameSlot(u16),
+    /// Machine register holding a tagged value / handle (spilled before GC in T1).
+    MachineRegTagged(u8),
+    /// Byte offset relative to native frame pointer holding a spilled 16B `ScriptValue`.
+    NativeStackSpill(i32),
+}
+
+/// Precise GC root descriptor for a single live virtual register at a safepoint.
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct GcRootLocation {
+    pub vreg: u16,
+    pub loc: RootLocationKind,
+    pub may_hold_gc_ref: bool,
+}
+
+/// Precise GC Root StackMap for one safepoint/call/backedge site.
+pub struct SafepointStackMap {
+    pub safepoint_id: u32,
+    pub native_offset: u32,
+    pub kbc_pc: i64,
+    pub reg_count: u16,
+    /// Fast 128-bit bitmap of live canonical `ExecFrame` slots (regs 0..127).
+    pub live_slot_bitmap_lo: u64,
+    pub live_slot_bitmap_hi: u64,
+    /// Full exact list of all live root locations (including regs >= 128 & stack spills).
+    pub roots: Vec[GcRootLocation],
+}
+
+impl SafepointStackMap {
+    pub fn new(safepoint_id: u32, native_offset: u32, kbc_pc: i64, reg_count: u16) -> SafepointStackMap {
+        return SafepointStackMap {
+            safepoint_id: safepoint_id,
+            native_offset: native_offset,
+            kbc_pc: kbc_pc,
+            reg_count: reg_count,
+            live_slot_bitmap_lo: 0,
+            live_slot_bitmap_hi: 0,
+            roots: Vec[GcRootLocation].new(),
+        }
+    }
+
+    pub fn add_frame_slot_root(mut self, vreg: u16, may_hold_gc_ref: bool) -> void {
+        if may_hold_gc_ref {
+            if vreg < 64 {
+                self.live_slot_bitmap_lo = self.live_slot_bitmap_lo | ((1 as u64) << (vreg as u64))
+            } else if vreg < 128 {
+                self.live_slot_bitmap_hi = self.live_slot_bitmap_hi | ((1 as u64) << ((vreg - 64) as u64))
+            }
+        }
+        self.roots.push(GcRootLocation {
+            vreg: vreg,
+            loc: RootLocationKind.ExecFrameSlot(vreg),
+            may_hold_gc_ref: may_hold_gc_ref,
+        })
+    }
+
+    pub fn add_spill_root(mut self, vreg: u16, fp_offset: i32) -> void {
+        self.roots.push(GcRootLocation {
+            vreg: vreg,
+            loc: RootLocationKind.NativeStackSpill(fp_offset),
+            may_hold_gc_ref: true,
+        })
+    }
+
+    pub fn add_machine_reg_root(mut self, vreg: u16, phys_reg: u8) -> void {
+        self.roots.push(GcRootLocation {
+            vreg: vreg,
+            loc: RootLocationKind.MachineRegTagged(phys_reg),
+            may_hold_gc_ref: true,
+        })
+    }
+
+    pub fn is_slot_live(self, vreg: u16) -> bool {
+        if vreg < 64 {
+            return (self.live_slot_bitmap_lo & ((1 as u64) << (vreg as u64))) != 0
+        }
+        if vreg < 128 {
+            return (self.live_slot_bitmap_hi & ((1 as u64) << ((vreg - 64) as u64))) != 0
+        }
+        let slice = self.roots.as_slice()
+        let mut i: i64 = 0
+        while i < slice.len() {
+            if slice[i].vreg == vreg && slice[i].may_hold_gc_ref {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    /// Populate conservative-exact frame roots for all slots `[0..reg_count)` when
+    /// T1 has spilled cached registers back to canonical `ExecFrame` slots.
+    pub fn mark_all_canonical_slots(mut self, reg_count: u16) -> void {
+        let mut r: u16 = 0
+        while r < reg_count {
+            self.add_frame_slot_root(r, true)
+            r += 1
+        }
+    }
+}
+
+/// Collection of all safepoint GC root maps for a compiled `CodeImage`.
+pub struct StackMapTable {
+    pub maps: Vec[SafepointStackMap],
+}
+
+impl StackMapTable {
+    pub fn new() -> StackMapTable {
+        return StackMapTable { maps: Vec[SafepointStackMap].new() }
+    }
+
+    pub fn len(self) -> i64 {
+        return self.maps.len()
+    }
+
+    pub fn add_safepoint(mut self, move sm: SafepointStackMap) -> u32 {
+        let id = self.maps.len() as u32
+        self.maps.push(move sm)
+        return id
+    }
+
+    pub fn find_by_native_offset(self, native_offset: u32) -> Option[i64] {
+        let slice = self.maps.as_slice()
+        let mut i: i64 = 0
+        while i < slice.len() {
+            if slice[i].native_offset == native_offset {
+                return Some(i)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn find_by_kbc_pc(self, kbc_pc: i64) -> Option[i64] {
+        let slice = self.maps.as_slice()
+        let mut i: i64 = 0
+        while i < slice.len() {
+            if slice[i].kbc_pc == kbc_pc {
+                return Some(i)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    /// Exact GC root enumeration at safepoint `map_idx`: scans live `ScriptValue`
+    /// slots in `regs` and appends every GC-managed value (object, heap string,
+    /// external handle) to `out_roots`. Returns count of roots collected.
+    pub fn collect_live_gc_roots(
+        self,
+        map_idx: i64,
+        regs: []ScriptValue,
+        mut out_roots: Vec[ScriptValue],
+    ) -> i64 {
+        if map_idx < 0 || map_idx >= self.maps.len() {
+            return 0
+        }
+        let roots = self.maps.as_slice()[map_idx].roots.as_slice()
+        let mut collected: i64 = 0
+        let mut i: i64 = 0
+        while i < roots.len() {
+            let entry = roots[i]
+            if entry.may_hold_gc_ref {
+                match entry.loc {
+                    RootLocationKind.ExecFrameSlot(slot) => {
+                        let sidx = slot as i64
+                        if sidx >= 0 && sidx < regs.len() {
+                            let val = regs[sidx]
+                            if val.is_object() || val.is_heap_string() || val.is_external() {
+                                out_roots.push(val)
+                                collected += 1
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            i += 1
+        }
+        return collected
+    }
+
+    pub fn metadata_bytes(self) -> i64 {
+        let slice = self.maps.as_slice()
+        let mut total: i64 = 0
+        let mut i: i64 = 0
+        while i < slice.len() {
+            total += 40 + slice[i].roots.len() * 12
+            i += 1
+        }
+        return total
+    }
+}

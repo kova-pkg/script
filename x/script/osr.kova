@@ -1,0 +1,272 @@
+//! Loop On-Stack Replacement (OSR) natural-loop discovery, entry planning, and
+//! runtime entry-guard validation (§2.9.3).
+//!
+//! Restricts OSR strictly to verified natural loop headers with:
+//! - Empty exception/disposal handler nesting inside the loop body.
+//! - Zero suspension (`yield`/`await`) or upvalue-mutation ops inside the loop body.
+//! - Statically computed live-in virtual register set at `header_pc`.
+//! - Explicit entry validation against canonical `ExecFrame` before entering native code.
+
+package x.script
+
+import m1_execution_types
+import opcode
+import value
+import std.collections.{Vec}
+
+/// Discovered natural loop descriptor inside a `CompiledFunc`.
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct OsrLoopInfo {
+    pub header_pc: i64,
+    pub backedge_pc: i64,
+    pub exit_pc: i64,
+    pub has_try_handler: bool,
+    pub has_suspend: bool,
+    pub has_upval_ops: bool,
+    pub osr_eligible: bool,
+}
+
+/// Expected value representation for a live-in virtual register at OSR entry.
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum OsrExpectedRepr {
+    AnyTagged,
+    Int32,
+    Bool,
+}
+
+/// Single live-in virtual register required at a loop-header OSR entry point.
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct OsrLiveInReg {
+    pub vreg: u16,
+    pub expected_repr: OsrExpectedRepr,
+}
+
+/// Complete verified OSR entry plan for entering a compiled loop mid-execution
+/// from a canonical `ExecFrame`.
+pub struct OsrEntryPlan {
+    pub func_idx: u32,
+    pub loop_header_pc: i64,
+    pub backedge_pc: i64,
+    pub native_entry_offset: u32,
+    pub live_in_regs: Vec[OsrLiveInReg],
+    pub min_fuel_required: i64,
+    pub requires_empty_handlers: bool,
+    pub valid: bool,
+}
+
+impl OsrEntryPlan {
+    pub fn metadata_bytes(self) -> i64 {
+        return 48 + self.live_in_regs.len() * 8
+    }
+}
+
+/// Scan verified bytecode in `func` to discover all natural loop headers targeted
+/// by backward branches or `OP_LOOP_BACKEDGE`.
+pub fn discover_natural_loops(func: CompiledFunc) -> Vec[OsrLoopInfo] {
+    let mut loops = Vec[OsrLoopInfo].new()
+    let code = func.code.as_slice()
+    let n = code.len()
+    let mut pc: i64 = 0
+    while pc < n {
+        let ins = code[pc]
+        let is_backedge = (ins.op == OP_LOOP_BACKEDGE ||
+            ins.op == OP_JUMP ||
+            ins.op == OP_JUMP_IF_FALSE ||
+            ins.op == OP_JUMP_IF_TRUE) && ins.imm >= 0 && ins.imm <= pc
+        if is_backedge {
+            let header = ins.imm
+            let mut has_try = false
+            let mut has_susp = false
+            let mut has_upv = false
+            let mut exit_pc = pc + 1
+            let mut scan = header
+            while scan <= pc {
+                let body_ins = code[scan]
+                if body_ins.op == OP_PUSH_TRY || body_ins.op == OP_POP_TRY ||
+                    body_ins.op == OP_END_FINALLY || body_ins.op == OP_JUMP_UNWIND ||
+                    body_ins.op == OP_PUSH_DISPOSE || body_ins.op == OP_RUN_DISPOSE {
+                    has_try = true
+                }
+                if body_ins.op == OP_YIELD || body_ins.op == OP_AWAIT {
+                    has_susp = true
+                }
+                if body_ins.op == OP_GET_UPVAL || body_ins.op == OP_SET_UPVAL ||
+                    body_ins.op == OP_CLOSE_UPVALS {
+                    has_upv = true
+                }
+                if (body_ins.op == OP_JUMP_IF_FALSE || body_ins.op == OP_JUMP_IF_TRUE ||
+                    body_ins.op == OP_JUMP) && body_ins.imm > pc && body_ins.imm < n {
+                    exit_pc = body_ins.imm
+                }
+                scan += 1
+            }
+            let eligible = !has_try && !has_susp && !has_upv && !func.is_generator && !func.is_async
+            loops.push(OsrLoopInfo {
+                header_pc: header,
+                backedge_pc: pc,
+                exit_pc: exit_pc,
+                has_try_handler: has_try,
+                has_suspend: has_susp,
+                has_upval_ops: has_upv,
+                osr_eligible: eligible,
+            })
+        }
+        pc += 1
+    }
+    return move loops
+}
+
+fn mark_live_in(mut state: Vec[u8], reg: u16) -> void {
+    let idx = reg as i64
+    if idx >= 0 && idx < state.len() {
+        // state 0 = untouched, 1 = read before write (live-in), 2 = written before read
+        if state.iter_get(idx) == 0 {
+            let _ = state.set(idx, 1)
+        }
+    }
+}
+
+fn mark_written(mut state: Vec[u8], reg: u16) -> void {
+    let idx = reg as i64
+    if idx >= 0 && idx < state.len() {
+        if state.iter_get(idx) == 0 {
+            let _ = state.set(idx, 2)
+        }
+    }
+}
+
+/// Build an `OsrEntryPlan` for natural loop header `header_pc` inside `func`.
+/// Computes exact live-in virtual registers via read-before-write analysis across
+/// `[header_pc..code.len())` so registers live across loop exit are also preserved.
+pub fn build_osr_entry_plan(
+    func: CompiledFunc,
+    func_idx: u32,
+    header_pc: i64,
+) -> Option[OsrEntryPlan] {
+    let loops = discover_natural_loops(func)
+    let lslice = loops.as_slice()
+    let mut found = false
+    let mut backedge_pc: i64 = -1
+    let mut li: i64 = 0
+    while li < lslice.len() {
+        if lslice[li].header_pc == header_pc && lslice[li].osr_eligible {
+            found = true
+            backedge_pc = lslice[li].backedge_pc
+            break
+        }
+        li += 1
+    }
+    if !found {
+        return None
+    }
+
+    let rcount = func.reg_count as i64
+    let mut reg_state = Vec[u8].with_capacity(rcount)
+    let mut i: i64 = 0
+    while i < rcount {
+        reg_state.push(0)
+        i += 1
+    }
+
+    let code = func.code.as_slice()
+    let mut pc = header_pc
+    while pc < code.len() {
+        let ins = code[pc]
+        if let Some(desc) = opcode_desc(ins.op) {
+            // Reads happen before writes for each instruction.
+            if (desc.reg_reads_mask & REG_READ_A) != 0 {
+                mark_live_in(mut reg_state, ins.a)
+            }
+            if (desc.reg_reads_mask & REG_READ_B) != 0 {
+                mark_live_in(mut reg_state, ins.b)
+            }
+            if (desc.reg_reads_mask & REG_READ_C) != 0 {
+                mark_live_in(mut reg_state, ins.c)
+            }
+            if (desc.reg_writes_mask & REG_WRITE_A) != 0 {
+                mark_written(mut reg_state, ins.a)
+            }
+            if (desc.reg_writes_mask & REG_WRITE_B) != 0 {
+                mark_written(mut reg_state, ins.b)
+            }
+            if (desc.reg_writes_mask & REG_WRITE_C) != 0 {
+                mark_written(mut reg_state, ins.c)
+            }
+        }
+        pc += 1
+    }
+
+    let mut live_ins = Vec[OsrLiveInReg].new()
+    i = 0
+    while i < rcount {
+        if reg_state.iter_get(i) == 1 {
+            live_ins.push(OsrLiveInReg {
+                vreg: i as u16,
+                expected_repr: OsrExpectedRepr.AnyTagged,
+            })
+        }
+        i += 1
+    }
+
+    return Some(OsrEntryPlan {
+        func_idx: func_idx,
+        loop_header_pc: header_pc,
+        backedge_pc: backedge_pc,
+        native_entry_offset: 0,
+        live_in_regs: move live_ins,
+        min_fuel_required: 1,
+        requires_empty_handlers: true,
+        valid: true,
+    })
+}
+
+/// Validate all runtime preconditions before transferring a live `ExecFrame` into
+/// a compiled OSR loop entry.
+pub fn validate_osr_entry(
+    plan: OsrEntryPlan,
+    frame: ExecFrame,
+    regs: []ScriptValue,
+    remaining_fuel: i64,
+    active_handlers: i64,
+) -> bool {
+    if !plan.valid {
+        return false
+    }
+    if frame.func_idx != plan.func_idx {
+        return false
+    }
+    if frame.pc != plan.loop_header_pc {
+        return false
+    }
+    if plan.requires_empty_handlers && active_handlers != 0 {
+        return false
+    }
+    if remaining_fuel < plan.min_fuel_required {
+        return false
+    }
+    let live = plan.live_in_regs.as_slice()
+    let mut i: i64 = 0
+    while i < live.len() {
+        let lr = live[i]
+        let idx = lr.vreg as i64
+        if idx < 0 || idx >= regs.len() {
+            return false
+        }
+        let v = regs[idx]
+        match lr.expected_repr {
+            OsrExpectedRepr.AnyTagged => {},
+            OsrExpectedRepr.Int32 => {
+                if !v.is_int() || v.payload < -2147483648 || v.payload > 2147483647 {
+                    return false
+                }
+            },
+            OsrExpectedRepr.Bool => {
+                if !v.is_bool() {
+                    return false
+                }
+            },
+        }
+        i += 1
+    }
+    return true
+}

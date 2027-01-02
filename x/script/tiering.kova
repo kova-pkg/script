@@ -1,0 +1,727 @@
+//! Cost-model-driven Tiering Controller for `x.script` (§2.5–§2.6).
+//!
+//! Enforces:
+//! - Three explicit execution policies: `InterpreterOnly`, `CacheOnly`, `Adaptive`.
+//! - Exact break-even admission rule `N_admit = ceil(2 * C / delta)` where
+//!   `delta = T * f * (1 - 1/S) - D` and `delta <= 0` strictly prohibits tiering.
+//! - Separate entry and backedge hotness triggers:
+//!     * Tier-1 Baseline: entry=32, backedge=512
+//!     * Tier-2 Optimizing: entry=512, backedge=8192, min_type_samples=128, coverage>=95%
+//! - Remaining-work estimator deducting work completed during compile latency.
+//! - Deopt storm protection with exponential cooldown (8192 -> 16384 -> ... -> 131072)
+//!   and per-realm T2 ban after 3 consecutive cooldown trips, while separating
+//!   `IcMiss` and `CompileBudget` events from semantic guard failures.
+//! - Hard compile CPU, code-cache byte, metadata byte, and temporary arena budgets.
+
+package x.script
+
+import std.collections.{Vec}
+
+/// Execution policy governing dynamic JIT compilation and shared code cache reuse.
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum TierPolicy {
+    /// Strict sandbox / cold path: zero dynamic compilation, zero shared code execution.
+    InterpreterOnly,
+    /// Serverless / short-lived Realm: zero dynamic compilation, verified shared code allowed.
+    CacheOnly,
+    /// Long-lived service / hot compute: both dynamic compilation and shared cache allowed.
+    Adaptive,
+}
+
+/// Lifecycle state of a single compilable region (function or natural loop).
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum ExecTier {
+    Cold,
+    T0Profile,
+    T1Baseline,
+    T2Optimizing,
+    Cooldown,
+}
+
+/// Reason a tier-up request was denied by the cost model or resource guardrails.
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum TierDenyReason {
+    PolicyDisallowsJit,
+    PlatformUnsupported,
+    RegionTooLarge,
+    UnsafeRecoveryRegion,
+    NonPositiveSavings,
+    InsufficientRemainingWork,
+    CompileBudgetExhausted,
+    CodeCacheBudgetExhausted,
+    MetadataBudgetExhausted,
+    CooldownLocked,
+    RealmT2Banned,
+    InsufficientProfileSamples,
+    LowSpeculativeCoverage,
+}
+
+/// Action returned by `TieringController.evaluate_region`.
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum TierDecision {
+    Stay,
+    BindCached,
+    CompileT1(i64),
+    CompileT2(i64),
+    CooldownActive(i64),
+    Denied(TierDenyReason),
+}
+
+/// Separate failure categories per §2.5.7 so benign IC misses or budget bailouts
+/// never falsely trigger semantic deopt storm cooldown.
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum DeoptCategory {
+    SemanticGuard,
+    IcMiss,
+    CompileBudget,
+}
+
+/// Tunable cost-model and budget parameters with canonical §2.5.2–§2.5.3 defaults.
+@derive(BitwiseCopy)
+pub struct TierCostParams {
+    // Hotness trigger thresholds.
+    pub t1_entry_threshold: i64,
+    pub t1_backedge_threshold: i64,
+    pub t2_entry_threshold: i64,
+    pub t2_backedge_threshold: i64,
+    pub t2_min_type_samples: i64,
+    pub t2_min_spec_coverage_pct: i64,
+
+    // Region & generated code size caps.
+    pub t1_max_region_insns: i64,
+    pub t2_max_region_insns: i64,
+    pub t1_max_code_bytes: i64,
+    pub t2_max_code_bytes: i64,
+
+    // Compile cost targets & CPU caps (microseconds).
+    pub t1_compile_cost_us: i64,
+    pub t2_compile_cost_us: i64,
+    pub t1_compile_cpu_budget_us: i64,
+    pub t2_compile_cpu_budget_us: i64,
+
+    // Expected relative speedup S = num / den (T1: 1.5x, T2: 3.0x over T0).
+    pub t1_speedup_num: i64,
+    pub t1_speedup_den: i64,
+    pub t2_speedup_num: i64,
+    pub t2_speedup_den: i64,
+
+    // Safety multiplier for break-even admission (default: 2x -> ceil(2*C/delta)).
+    pub admit_safety_factor: i64,
+
+    // Deopt storm & exponential cooldown parameters (§2.5.7).
+    pub deopt_storm_window_events: i64,
+    pub deopt_storm_disable_count: i64,
+    pub cooldown_initial_events: i64,
+    pub cooldown_max_events: i64,
+    pub cooldown_realm_ban_trips: i64,
+
+    // Hard per-realm / controller resource budgets (§2.18).
+    pub max_total_compile_budget_us: i64,
+    pub max_code_cache_bytes: i64,
+    pub max_metadata_bytes: i64,
+    pub max_t1_temp_arena_bytes: i64,
+}
+
+impl TierCostParams {
+    pub fn canonical() -> TierCostParams {
+        return TierCostParams {
+            t1_entry_threshold: 32,
+            t1_backedge_threshold: 512,
+            t2_entry_threshold: 512,
+            t2_backedge_threshold: 8192,
+            t2_min_type_samples: 128,
+            t2_min_spec_coverage_pct: 95,
+
+            t1_max_region_insns: 2048,
+            t2_max_region_insns: 1024,
+            t1_max_code_bytes: 65536,
+            t2_max_code_bytes: 131072,
+
+            t1_compile_cost_us: 250,
+            t2_compile_cost_us: 2500,
+            t1_compile_cpu_budget_us: 500,
+            t2_compile_cpu_budget_us: 5000,
+
+            t1_speedup_num: 3,
+            t1_speedup_den: 2,
+            t2_speedup_num: 3,
+            t2_speedup_den: 1,
+
+            admit_safety_factor: 2,
+
+            deopt_storm_window_events: 1024,
+            deopt_storm_disable_count: 3,
+            cooldown_initial_events: 8192,
+            cooldown_max_events: 131072,
+            cooldown_realm_ban_trips: 3,
+
+            max_total_compile_budget_us: 50000,
+            max_code_cache_bytes: 2 * 1024 * 1024,
+            max_metadata_bytes: 512 * 1024,
+            max_t1_temp_arena_bytes: 256 * 1024,
+        }
+    }
+}
+
+/// Signals used to conservatively predict remaining future work for a region (§2.5.5).
+@derive(BitwiseCopy)
+pub struct RemainingWorkEstimate {
+    /// Current per-unit (invocation or iteration) execution time in nanoseconds.
+    pub unit_time_ns: i64,
+    /// Optimizable fraction of `unit_time_ns` in percent (0..=100, e.g. 60).
+    pub optimizable_pct: i64,
+    /// Expected per-unit guard / exit overhead in nanoseconds (`D`).
+    pub guard_overhead_ns: i64,
+    /// Known verifiable remaining iterations/invocations (<= 0 if unknown).
+    pub known_remaining_units: i64,
+    /// Historical conservative quantile remaining work (<= 0 if no history).
+    pub historical_remaining_units: i64,
+    /// Remaining fuel budget (caps maximum possible remaining loop work).
+    pub remaining_fuel: i64,
+    /// Estimated units completed in lower tier while compilation is in flight.
+    pub units_during_compile: i64,
+    /// True if this is a first-ever long loop eligible for budgeted T1 exploratory compile.
+    pub exploratory_long_loop: bool,
+}
+
+impl RemainingWorkEstimate {
+    pub fn effective_remaining_units(self) -> i64 {
+        let mut raw = if self.known_remaining_units > 0 {
+            self.known_remaining_units
+        } else if self.historical_remaining_units > 0 {
+            self.historical_remaining_units
+        } else {
+            0
+        }
+        if self.remaining_fuel > 0 && raw > self.remaining_fuel {
+            raw = self.remaining_fuel
+        }
+        let after_compile = raw - self.units_during_compile
+        return if after_compile > 0 { after_compile } else { 0 }
+    }
+}
+
+/// Compute exact net per-unit time saving `delta = T * f * (1 - 1/S) - D` in nanoseconds.
+///
+/// Uses integer floor division to remain conservative (never overestimates savings).
+pub fn compute_net_saving_ns(
+    unit_time_ns: i64,
+    optimizable_pct: i64,
+    speedup_num: i64,
+    speedup_den: i64,
+    guard_overhead_ns: i64,
+) -> i64 {
+    if unit_time_ns <= 0 || optimizable_pct <= 0 || speedup_num <= speedup_den || speedup_den <= 0 {
+        return -guard_overhead_ns
+    }
+    let clamped_pct = if optimizable_pct > 100 { 100 } else { optimizable_pct }
+    // T * (pct / 100) * ((S_num - S_den) / S_num)
+    let opt_time = (unit_time_ns * clamped_pct) / 100
+    let saved = (opt_time * (speedup_num - speedup_den)) / speedup_num
+    return saved - guard_overhead_ns
+}
+
+/// Compute incremental T1 -> T2 net saving `T * f * (1/S1 - 1/S2) - D` in nanoseconds.
+pub fn compute_t1_to_t2_saving_ns(
+    t0_unit_time_ns: i64,
+    optimizable_pct: i64,
+    s1_num: i64,
+    s1_den: i64,
+    s2_num: i64,
+    s2_den: i64,
+    guard_overhead_ns: i64,
+) -> i64 {
+    if t0_unit_time_ns <= 0 || optimizable_pct <= 0 || s1_num <= 0 || s2_num <= 0 {
+        return -guard_overhead_ns
+    }
+    let clamped_pct = if optimizable_pct > 100 { 100 } else { optimizable_pct }
+    // (1/S1 - 1/S2) = (s1_den * s2_num - s2_den * s1_num) / (s1_num * s2_num)
+    let num = s1_den * s2_num - s2_den * s1_num
+    let den = s1_num * s2_num
+    if num <= 0 || den <= 0 {
+        return -guard_overhead_ns
+    }
+    let opt_time = (t0_unit_time_ns * clamped_pct) / 100
+    let saved = (opt_time * num) / den
+    return saved - guard_overhead_ns
+}
+
+/// Exact integer ceiling break-even `N_BE = ceil(C / delta)`.
+/// Returns `None` when `delta <= 0` (tiering strictly prohibited).
+pub fn compute_breakeven_n(compile_cost_ns: i64, delta_ns: i64) -> Option[i64] {
+    if delta_ns <= 0 {
+        return None
+    }
+    if compile_cost_ns <= 0 {
+        return Some(1)
+    }
+    return Some((compile_cost_ns + delta_ns - 1) / delta_ns)
+}
+
+/// Exact integer ceiling admission threshold `N_admit = ceil(safety_factor * C / delta)`.
+/// With `safety_factor = 2`, computes `ceil(2 * C / delta)` per §2.5.1.
+pub fn compute_admit_n(compile_cost_ns: i64, delta_ns: i64, safety_factor: i64) -> Option[i64] {
+    if delta_ns <= 0 || safety_factor <= 0 {
+        return None
+    }
+    if compile_cost_ns <= 0 {
+        return Some(1)
+    }
+    let target_cost = compile_cost_ns * safety_factor
+    return Some((target_cost + delta_ns - 1) / delta_ns)
+}
+
+/// Per-region tiering telemetry and deopt-storm state.
+@derive(BitwiseCopy)
+pub struct RegionTierState {
+    pub region_id: i64,
+    pub tier: ExecTier,
+    pub instr_count: i64,
+    pub has_safe_recovery: bool,
+
+    pub entry_count: i64,
+    pub backedge_count: i64,
+    pub t1_entry_count: i64,
+    pub t1_backedge_count: i64,
+
+    pub type_samples: i64,
+    pub spec_hits: i64,
+    pub spec_total: i64,
+
+    pub total_region_events: i64,
+    pub window_start_event: i64,
+    pub window_reason_mask: u64,
+    pub window_semantic_deopts: i64,
+    pub total_semantic_deopts: i64,
+    pub ic_miss_count: i64,
+    pub compile_budget_bailouts: i64,
+
+    pub disabled_spec_mask: u64,
+    pub cooldown_remaining: i64,
+    pub current_cooldown_len: i64,
+    pub cooldown_trips: i64,
+    pub realm_t2_banned: bool,
+    pub has_t1_code: bool,
+    pub has_t2_code: bool,
+}
+
+impl RegionTierState {
+    pub fn new(region_id: i64, instr_count: i64, has_safe_recovery: bool) -> RegionTierState {
+        return RegionTierState {
+            region_id: region_id,
+            tier: ExecTier.Cold,
+            instr_count: instr_count,
+            has_safe_recovery: has_safe_recovery,
+            entry_count: 0,
+            backedge_count: 0,
+            t1_entry_count: 0,
+            t1_backedge_count: 0,
+            type_samples: 0,
+            spec_hits: 0,
+            spec_total: 0,
+            total_region_events: 0,
+            window_start_event: 0,
+            window_reason_mask: 0,
+            window_semantic_deopts: 0,
+            total_semantic_deopts: 0,
+            ic_miss_count: 0,
+            compile_budget_bailouts: 0,
+            disabled_spec_mask: 0,
+            cooldown_remaining: 0,
+            current_cooldown_len: 0,
+            cooldown_trips: 0,
+            realm_t2_banned: false,
+            has_t1_code: false,
+            has_t2_code: false,
+        }
+    }
+
+    pub fn spec_coverage_pct(self) -> i64 {
+        if self.spec_total <= 0 {
+            return 0
+        }
+        return (self.spec_hits * 100) / self.spec_total
+    }
+}
+
+/// Realm-scoped or service-scoped Tiering Controller managing admission,
+/// cooldowns, and hard compile/memory/code-cache budgets.
+pub struct TieringController {
+    pub policy: TierPolicy,
+    pub params: TierCostParams,
+    pub platform_wx_supported: bool,
+    pub compile_cpu_used_us: i64,
+    pub code_cache_used_bytes: i64,
+    pub metadata_used_bytes: i64,
+    pub dynamic_compiles_started: i64,
+    pub shared_cache_binds: i64,
+    pub regions: Vec[RegionTierState],
+}
+
+impl TieringController {
+    pub fn new(policy: TierPolicy, platform_wx_supported: bool) -> TieringController {
+        return TieringController {
+            policy: policy,
+            params: TierCostParams.canonical(),
+            platform_wx_supported: platform_wx_supported,
+            compile_cpu_used_us: 0,
+            code_cache_used_bytes: 0,
+            metadata_used_bytes: 0,
+            dynamic_compiles_started: 0,
+            shared_cache_binds: 0,
+            regions: Vec[RegionTierState].new(),
+        }
+    }
+
+    pub fn with_params(
+        policy: TierPolicy,
+        params: TierCostParams,
+        platform_wx_supported: bool,
+    ) -> TieringController {
+        return TieringController {
+            policy: policy,
+            params: params,
+            platform_wx_supported: platform_wx_supported,
+            compile_cpu_used_us: 0,
+            code_cache_used_bytes: 0,
+            metadata_used_bytes: 0,
+            dynamic_compiles_started: 0,
+            shared_cache_binds: 0,
+            regions: Vec[RegionTierState].new(),
+        }
+    }
+
+    pub fn register_region(mut self, instr_count: i64, has_safe_recovery: bool) -> i64 {
+        let id = self.regions.len()
+        self.regions.push(RegionTierState.new(id, instr_count, has_safe_recovery))
+        return id
+    }
+
+    pub fn get_region(self, region_id: i64) -> Option[RegionTierState] {
+        if region_id < 0 || region_id >= self.regions.len() {
+            return None
+        }
+        return Some(self.regions.iter_get(region_id))
+    }
+
+    fn tick_event(mut self, region_id: i64, is_backedge: bool) -> void {
+        if region_id < 0 || region_id >= self.regions.len() {
+            return
+        }
+        let mut r = self.regions.iter_get(region_id)
+        r.total_region_events += 1
+        if r.tier == ExecTier.Cold {
+            r.tier = ExecTier.T0Profile
+        }
+        if is_backedge {
+            r.backedge_count += 1
+            if r.tier == ExecTier.T1Baseline {
+                r.t1_backedge_count += 1
+            }
+        } else {
+            r.entry_count += 1
+            if r.tier == ExecTier.T1Baseline {
+                r.t1_entry_count += 1
+            }
+        }
+        if r.cooldown_remaining > 0 {
+            r.cooldown_remaining -= 1
+            if r.cooldown_remaining == 0 && r.tier == ExecTier.Cooldown {
+                r.tier = ExecTier.T0Profile
+            }
+        }
+        let _ = self.regions.set(region_id, r)
+    }
+
+    pub fn record_entry(mut self, region_id: i64) -> void {
+        self.tick_event(region_id, false)
+    }
+
+    pub fn record_backedge(mut self, region_id: i64) -> void {
+        self.tick_event(region_id, true)
+    }
+
+    pub fn record_backedges(mut self, region_id: i64, count: i64) -> void {
+        if region_id < 0 || region_id >= self.regions.len() || count <= 0 {
+            return
+        }
+        let mut r = self.regions.iter_get(region_id)
+        r.total_region_events += count
+        if r.tier == ExecTier.Cold {
+            r.tier = ExecTier.T0Profile
+        }
+        r.backedge_count += count
+        if r.tier == ExecTier.T1Baseline {
+            r.t1_backedge_count += count
+        }
+        if r.cooldown_remaining > 0 {
+            if count >= r.cooldown_remaining {
+                r.cooldown_remaining = 0
+                if r.tier == ExecTier.Cooldown {
+                    r.tier = ExecTier.T0Profile
+                }
+            } else {
+                r.cooldown_remaining -= count
+            }
+        }
+        let _ = self.regions.set(region_id, r)
+    }
+
+    pub fn record_type_sample(mut self, region_id: i64, spec_hit: bool) -> void {
+        if region_id < 0 || region_id >= self.regions.len() {
+            return
+        }
+        let mut r = self.regions.iter_get(region_id)
+        r.type_samples += 1
+        r.spec_total += 1
+        if spec_hit {
+            r.spec_hits += 1
+        }
+        let _ = self.regions.set(region_id, r)
+    }
+
+    pub fn mark_t1_ready(mut self, region_id: i64) -> void {
+        if region_id < 0 || region_id >= self.regions.len() {
+            return
+        }
+        let mut r = self.regions.iter_get(region_id)
+        r.tier = ExecTier.T1Baseline
+        r.has_t1_code = true
+        let _ = self.regions.set(region_id, r)
+    }
+
+    pub fn mark_t2_ready(mut self, region_id: i64) -> void {
+        if region_id < 0 || region_id >= self.regions.len() {
+            return
+        }
+        let mut r = self.regions.iter_get(region_id)
+        r.tier = ExecTier.T2Optimizing
+        r.has_t2_code = true
+        let _ = self.regions.set(region_id, r)
+    }
+
+    /// Record a deopt/bailout event and apply §2.5.7 storm & exponential cooldown rules.
+    pub fn record_deopt(mut self, region_id: i64, category: DeoptCategory, reason_bit: u64) -> void {
+        if region_id < 0 || region_id >= self.regions.len() {
+            return
+        }
+        let mut r = self.regions.iter_get(region_id)
+        match category {
+            DeoptCategory.IcMiss => {
+                r.ic_miss_count += 1
+                let _ = self.regions.set(region_id, r)
+                return
+            },
+            DeoptCategory.CompileBudget => {
+                r.compile_budget_bailouts += 1
+                let _ = self.regions.set(region_id, r)
+                return
+            },
+            DeoptCategory.SemanticGuard => {},
+        }
+
+        // Semantic guard failure: track within rolling 1,024-event window.
+        r.total_semantic_deopts += 1
+        if r.total_region_events - r.window_start_event > self.params.deopt_storm_window_events {
+            r.window_start_event = r.total_region_events
+            r.window_semantic_deopts = 0
+            r.window_reason_mask = 0
+        }
+        r.window_semantic_deopts += 1
+        r.window_reason_mask = r.window_reason_mask | reason_bit
+
+        // Step down from T2 to T1 (or T0 if no T1) and retire invalidated T2 state.
+        if r.tier == ExecTier.T2Optimizing {
+            r.has_t2_code = false
+            r.tier = if r.has_t1_code { ExecTier.T1Baseline } else { ExecTier.T0Profile }
+        }
+
+        // 3 failures within window -> disable offending speculation & trigger exponential cooldown.
+        if r.window_semantic_deopts >= self.params.deopt_storm_disable_count {
+            r.disabled_spec_mask = r.disabled_spec_mask | reason_bit
+            let next_cd = if r.current_cooldown_len <= 0 {
+                self.params.cooldown_initial_events
+            } else {
+                let doubled = r.current_cooldown_len * 2
+                if doubled > self.params.cooldown_max_events {
+                    self.params.cooldown_max_events
+                } else {
+                    doubled
+                }
+            }
+            r.current_cooldown_len = next_cd
+            r.cooldown_remaining = next_cd
+            r.cooldown_trips += 1
+            r.tier = ExecTier.Cooldown
+            r.window_semantic_deopts = 0
+            r.window_start_event = r.total_region_events
+
+            if r.cooldown_trips >= self.params.cooldown_realm_ban_trips {
+                r.realm_t2_banned = true
+            }
+        }
+        let _ = self.regions.set(region_id, r)
+    }
+
+    pub fn has_compile_budget(self, needed_us: i64, needed_code_bytes: i64, needed_meta_bytes: i64) -> Option[TierDenyReason] {
+        if self.compile_cpu_used_us + needed_us > self.params.max_total_compile_budget_us {
+            return Some(TierDenyReason.CompileBudgetExhausted)
+        }
+        if self.code_cache_used_bytes + needed_code_bytes > self.params.max_code_cache_bytes {
+            return Some(TierDenyReason.CodeCacheBudgetExhausted)
+        }
+        if self.metadata_used_bytes + needed_meta_bytes > self.params.max_metadata_bytes {
+            return Some(TierDenyReason.MetadataBudgetExhausted)
+        }
+        return None
+    }
+
+    pub fn charge_compile(mut self, elapsed_us: i64, code_bytes: i64, meta_bytes: i64) -> bool {
+        if let Some(_) = self.has_compile_budget(elapsed_us, code_bytes, meta_bytes) {
+            return false
+        }
+        self.compile_cpu_used_us += elapsed_us
+        self.code_cache_used_bytes += code_bytes
+        self.metadata_used_bytes += meta_bytes
+        self.dynamic_compiles_started += 1
+        return true
+    }
+
+    pub fn release_cache_bytes(mut self, code_bytes: i64, meta_bytes: i64) -> void {
+        self.code_cache_used_bytes -= code_bytes
+        if self.code_cache_used_bytes < 0 {
+            self.code_cache_used_bytes = 0
+        }
+        self.metadata_used_bytes -= meta_bytes
+        if self.metadata_used_bytes < 0 {
+            self.metadata_used_bytes = 0
+        }
+    }
+
+    /// Evaluate whether `region_id` should stay in its current tier, bind a verified
+    /// shared `CodeImage`, compile to T1, or compile to T2.
+    pub fn evaluate_region(
+        mut self,
+        region_id: i64,
+        work: RemainingWorkEstimate,
+        shared_cache_hit: bool,
+    ) -> TierDecision {
+        if region_id < 0 || region_id >= self.regions.len() {
+            return TierDecision.Denied(TierDenyReason.UnsafeRecoveryRegion)
+        }
+        if self.policy == TierPolicy.InterpreterOnly {
+            return TierDecision.Denied(TierDenyReason.PolicyDisallowsJit)
+        }
+        if !self.platform_wx_supported {
+            return TierDecision.Denied(TierDenyReason.PlatformUnsupported)
+        }
+
+        let r = self.regions.iter_get(region_id)
+        if !r.has_safe_recovery {
+            return TierDecision.Denied(TierDenyReason.UnsafeRecoveryRegion)
+        }
+        if r.cooldown_remaining > 0 || r.tier == ExecTier.Cooldown {
+            return TierDecision.CooldownActive(r.cooldown_remaining)
+        }
+
+        // CacheOnly permits binding verified shared code without triggering dynamic compilation.
+        if shared_cache_hit && !r.has_t1_code {
+            self.shared_cache_binds += 1
+            return TierDecision.BindCached
+        }
+        if self.policy == TierPolicy.CacheOnly {
+            return TierDecision.Denied(TierDenyReason.PolicyDisallowsJit)
+        }
+
+        // --- Evaluate T0 -> T1 admission ---
+        if !r.has_t1_code {
+            let hot_entry = r.entry_count >= self.params.t1_entry_threshold
+            let hot_loop = r.backedge_count >= self.params.t1_backedge_threshold
+            if !hot_entry && !hot_loop {
+                return TierDecision.Stay
+            }
+            if r.instr_count > self.params.t1_max_region_insns {
+                return TierDecision.Denied(TierDenyReason.RegionTooLarge)
+            }
+            if let Some(deny) = self.has_compile_budget(
+                self.params.t1_compile_cost_us,
+                self.params.t1_max_code_bytes / 4,
+                4096,
+            ) {
+                return TierDecision.Denied(deny)
+            }
+
+            let delta_ns = compute_net_saving_ns(
+                work.unit_time_ns,
+                work.optimizable_pct,
+                self.params.t1_speedup_num,
+                self.params.t1_speedup_den,
+                work.guard_overhead_ns,
+            )
+            let Some(n_admit) = compute_admit_n(
+                self.params.t1_compile_cost_us * 1000,
+                delta_ns,
+                self.params.admit_safety_factor,
+            ) else {
+                return TierDecision.Denied(TierDenyReason.NonPositiveSavings)
+            }
+            let remaining = work.effective_remaining_units()
+            if remaining >= n_admit || (hot_loop && work.exploratory_long_loop && work.remaining_fuel >= n_admit) {
+                return TierDecision.CompileT1(n_admit)
+            }
+            return TierDecision.Denied(TierDenyReason.InsufficientRemainingWork)
+        }
+
+        // --- Evaluate T1 -> T2 admission ---
+        if !r.has_t2_code {
+            if r.realm_t2_banned {
+                return TierDecision.Denied(TierDenyReason.RealmT2Banned)
+            }
+            let hot_entry = r.t1_entry_count >= self.params.t2_entry_threshold
+            let hot_loop = r.t1_backedge_count >= self.params.t2_backedge_threshold
+            if !hot_entry && !hot_loop {
+                return TierDecision.Stay
+            }
+            if r.type_samples < self.params.t2_min_type_samples {
+                return TierDecision.Denied(TierDenyReason.InsufficientProfileSamples)
+            }
+            if r.spec_coverage_pct() < self.params.t2_min_spec_coverage_pct {
+                return TierDecision.Denied(TierDenyReason.LowSpeculativeCoverage)
+            }
+            if r.instr_count > self.params.t2_max_region_insns {
+                return TierDecision.Denied(TierDenyReason.RegionTooLarge)
+            }
+            if let Some(deny) = self.has_compile_budget(
+                self.params.t2_compile_cost_us,
+                self.params.t2_max_code_bytes / 4,
+                8192,
+            ) {
+                return TierDecision.Denied(deny)
+            }
+
+            let delta_ns = compute_t1_to_t2_saving_ns(
+                work.unit_time_ns,
+                work.optimizable_pct,
+                self.params.t1_speedup_num,
+                self.params.t1_speedup_den,
+                self.params.t2_speedup_num,
+                self.params.t2_speedup_den,
+                work.guard_overhead_ns,
+            )
+            let Some(n_admit) = compute_admit_n(
+                self.params.t2_compile_cost_us * 1000,
+                delta_ns,
+                self.params.admit_safety_factor,
+            ) else {
+                return TierDecision.Denied(TierDenyReason.NonPositiveSavings)
+            }
+            let remaining = work.effective_remaining_units()
+            if remaining >= n_admit {
+                return TierDecision.CompileT2(n_admit)
+            }
+            return TierDecision.Denied(TierDenyReason.InsufficientRemainingWork)
+        }
+
+        return TierDecision.Stay
+    }
+}

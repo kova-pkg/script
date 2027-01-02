@@ -1,0 +1,283 @@
+//! Deoptimization descriptors and canonical `ExecFrame` reconstruction (§2.9).
+//!
+//! Guarantees Invariants 1 & 2:
+//! - KBC PC is the sole canonical semantic execution position.
+//! - Any native exit (`Deopt`, `FuelExhausted`, `Interrupt`, `RuntimeFallback`,
+//!   `Safepoint`, `Suspend`, `Throw`, `Return`) reconstructs an exact, canonical
+//!   `ExecFrame` (`pc`, `regs[]`, `fuel`, `deopt_reason`) so T0 can resume
+//!   without duplicating side effects or dropping fuel charges.
+
+package x.script
+
+import m1_execution_types
+import value
+import std.collections.{Vec}
+
+/// Unified exit classification shared across T0, T1, and T2 (§2.3).
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum NativeExitKind {
+    Return,
+    Throw,
+    Deopt,
+    Safepoint,
+    FuelExhausted,
+    Interrupt,
+    Suspend,
+    RuntimeFallback,
+}
+
+impl NativeExitKind {
+    pub fn from_abi_code(code: i64) -> NativeExitKind {
+        if code == 0 { return NativeExitKind.Return }
+        if code == 1 { return NativeExitKind.Throw }
+        if code == 2 { return NativeExitKind.Deopt }
+        if code == 3 { return NativeExitKind.Safepoint }
+        if code == 4 { return NativeExitKind.FuelExhausted }
+        if code == 5 { return NativeExitKind.Interrupt }
+        if code == 6 { return NativeExitKind.Suspend }
+        return NativeExitKind.RuntimeFallback
+    }
+
+    pub fn to_abi_code(self) -> i64 {
+        return match self {
+            NativeExitKind.Return => 0,
+            NativeExitKind.Throw => 1,
+            NativeExitKind.Deopt => 2,
+            NativeExitKind.Safepoint => 3,
+            NativeExitKind.FuelExhausted => 4,
+            NativeExitKind.Interrupt => 5,
+            NativeExitKind.Suspend => 6,
+            NativeExitKind.RuntimeFallback => 7,
+        }
+    }
+}
+
+/// Structured reason for a bailout or deoptimization exit.
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum DeoptReason {
+    None,
+    TypeGuardFailed,
+    Int32Overflow,
+    DivByZeroOrNonExact,
+    UnsupportedOpcode,
+    IcMiss,
+    FuelDepleted,
+    InterruptRequested,
+    ForcedDeopt,
+}
+
+impl DeoptReason {
+    pub fn from_abi_code(code: i64) -> DeoptReason {
+        if code == 0 { return DeoptReason.None }
+        if code == 1 { return DeoptReason.TypeGuardFailed }
+        if code == 2 { return DeoptReason.Int32Overflow }
+        if code == 3 { return DeoptReason.DivByZeroOrNonExact }
+        if code == 4 { return DeoptReason.UnsupportedOpcode }
+        if code == 5 { return DeoptReason.IcMiss }
+        if code == 6 { return DeoptReason.FuelDepleted }
+        if code == 7 { return DeoptReason.InterruptRequested }
+        return DeoptReason.ForcedDeopt
+    }
+
+    pub fn to_abi_code(self) -> i64 {
+        return match self {
+            DeoptReason.None => 0,
+            DeoptReason.TypeGuardFailed => 1,
+            DeoptReason.Int32Overflow => 2,
+            DeoptReason.DivByZeroOrNonExact => 3,
+            DeoptReason.UnsupportedOpcode => 4,
+            DeoptReason.IcMiss => 5,
+            DeoptReason.FuelDepleted => 6,
+            DeoptReason.InterruptRequested => 7,
+            DeoptReason.ForcedDeopt => 8,
+        }
+    }
+
+    /// Unique bitmask for per-reason speculation disable tracking in `TieringController`.
+    pub fn reason_bit(self) -> u64 {
+        let code = self.to_abi_code()
+        if code <= 0 || code >= 63 {
+            return 1
+        }
+        return (1 as u64) << (code as u64)
+    }
+}
+
+/// Distinguishes resuming *before* the failing KBC op vs *after* an already-committed effect.
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum ResumeMode {
+    BeforeOp,
+    AfterOp,
+}
+
+/// Where a virtual register's live value resides at a deopt point.
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum DeoptValueSource {
+    CanonicalSlot(u16),
+    I32ScalarReg(u8),
+    BoolScalarReg(u8),
+    ConstInt(i64),
+    ConstBool(bool),
+}
+
+/// Materialization recipe for a single virtual register at a deopt exit.
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct DeoptRegBinding {
+    pub vreg: u16,
+    pub source: DeoptValueSource,
+}
+
+/// Static compile-time descriptor attached to every deopt / fallback exit site.
+pub struct DeoptExitDesc {
+    pub exit_id: u32,
+    pub native_offset: u32,
+    pub kbc_pc: i64,
+    pub reason: DeoptReason,
+    pub resume_mode: ResumeMode,
+    pub fuel_charged_delta: i64,
+    pub safepoint_id: u32,
+    pub bindings: Vec[DeoptRegBinding],
+}
+
+impl DeoptExitDesc {
+    pub fn new(
+        exit_id: u32,
+        native_offset: u32,
+        kbc_pc: i64,
+        reason: DeoptReason,
+        resume_mode: ResumeMode,
+        safepoint_id: u32,
+    ) -> DeoptExitDesc {
+        return DeoptExitDesc {
+            exit_id: exit_id,
+            native_offset: native_offset,
+            kbc_pc: kbc_pc,
+            reason: reason,
+            resume_mode: resume_mode,
+            fuel_charged_delta: 0,
+            safepoint_id: safepoint_id,
+            bindings: Vec[DeoptRegBinding].new(),
+        }
+    }
+
+    pub fn add_binding(mut self, vreg: u16, source: DeoptValueSource) -> void {
+        self.bindings.push(DeoptRegBinding { vreg: vreg, source: source })
+    }
+
+    pub fn metadata_bytes(self) -> i64 {
+        return 48 + self.bindings.len() * 16
+    }
+}
+
+/// Runtime exit state populated by native JIT code upon returning to the VM host.
+@derive(BitwiseCopy)
+pub struct NativeExitState {
+    pub kind: NativeExitKind,
+    pub kbc_pc: i64,
+    pub deopt_reason: DeoptReason,
+    pub exit_id: u32,
+    pub return_val: ScriptValue,
+    pub remaining_fuel: i64,
+}
+
+/// Canonical `ExecFrame` + materialized register window reconstructed after a native exit.
+pub struct RecoveredExecFrame {
+    pub frame: ExecFrame,
+    pub regs: Vec[ScriptValue],
+    pub remaining_fuel: i64,
+    pub exit_kind: NativeExitKind,
+    pub deopt_reason: DeoptReason,
+    pub resume_mode: ResumeMode,
+    pub needs_interpreter_resume: bool,
+}
+
+/// Reconstruct a canonical `ExecFrame` (`pc`, `regs[]`, `fuel`, `deopt_reason`) from
+/// a native JIT exit and its static `DeoptExitDesc`.
+pub fn reconstruct_exec_frame(
+    exit: NativeExitState,
+    desc: Option[DeoptExitDesc],
+    base_frame: ExecFrame,
+    current_regs: []ScriptValue,
+    spilled_i64_regs: []i64,
+) -> RecoveredExecFrame {
+    let mut regs = Vec[ScriptValue].with_capacity(current_regs.len())
+    let mut i: i64 = 0
+    while i < current_regs.len() {
+        regs.push(current_regs[i])
+        i += 1
+    }
+
+    let mut resume_pc = exit.kbc_pc
+    let mut resume_mode = ResumeMode.BeforeOp
+    let mut fuel = exit.remaining_fuel
+
+    if let Some(d) = desc {
+        resume_mode = d.resume_mode
+        if d.resume_mode == ResumeMode.AfterOp {
+            resume_pc = d.kbc_pc + 1
+        } else {
+            resume_pc = d.kbc_pc
+        }
+        if d.fuel_charged_delta != 0 {
+            fuel -= d.fuel_charged_delta
+            if fuel < 0 {
+                fuel = 0
+            }
+        }
+        let bindings = d.bindings.as_slice()
+        let mut bi: i64 = 0
+        while bi < bindings.len() {
+            let b = bindings[bi]
+            let dst = b.vreg as i64
+            if dst >= 0 && dst < regs.len() {
+                match b.source {
+                    DeoptValueSource.CanonicalSlot(src) => {
+                        let s = src as i64
+                        if s >= 0 && s < current_regs.len() {
+                            let _ = regs.set(dst, current_regs[s])
+                        }
+                    },
+                    DeoptValueSource.I32ScalarReg(phys) => {
+                        let pi = phys as i64
+                        if pi >= 0 && pi < spilled_i64_regs.len() {
+                            let _ = regs.set(dst, ScriptValue.from_i64(spilled_i64_regs[pi]))
+                        }
+                    },
+                    DeoptValueSource.BoolScalarReg(phys) => {
+                        let pi = phys as i64
+                        if pi >= 0 && pi < spilled_i64_regs.len() {
+                            let _ = regs.set(dst, ScriptValue.from_bool(spilled_i64_regs[pi] != 0))
+                        }
+                    },
+                    DeoptValueSource.ConstInt(v) => {
+                        let _ = regs.set(dst, ScriptValue.from_i64(v))
+                    },
+                    DeoptValueSource.ConstBool(v) => {
+                        let _ = regs.set(dst, ScriptValue.from_bool(v))
+                    },
+                }
+            }
+            bi += 1
+        }
+    }
+
+    let mut frame = base_frame
+    frame.pc = resume_pc
+
+    let needs_resume = match exit.kind {
+        NativeExitKind.Deopt => true,
+        NativeExitKind.RuntimeFallback => true,
+        NativeExitKind.Safepoint => true,
+        _ => false,
+    }
+
+    return RecoveredExecFrame {
+        frame: frame,
+        regs: move regs,
+        remaining_fuel: fuel,
+        exit_kind: exit.kind,
+        deopt_reason: exit.deopt_reason,
+        resume_mode: resume_mode,
+        needs_interpreter_resume: needs_resume,
+    }
+}
