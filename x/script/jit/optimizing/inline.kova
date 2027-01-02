@@ -1,0 +1,794 @@
+//! Bounded Speculative Inlining & `LangSemantics` Pure Builtin Partial Evaluation
+//! (§2.5.3, §2.11).
+//!
+//! Enforces strict Graal T2 budgets & soundness invariants (P0-10, P1-2):
+//! - Maximum inline depth = 3 (`INLINE_MAX_DEPTH`), total nodes <= 8,192, total blocks <= 1,024
+//!   (all budgets pre-checked BEFORE mutating caller CFG!).
+//! - Runtime callee-identity guard (`SSA_GUARD_CALLEE`) emitted on every monomorphic
+//!   inlining & builtin PE call site unless callee is a statically-known `SSA_ALLOC_CLOSURE`.
+//! - Polymorphic 2-target dispatch compares callee identity via `SSA_CMP_CALLEE` (no TY_ANY
+//!   type confusion with `SSA_CMP_I32`).
+//! - Exact arity matching on builtin PE (`Math.min(a,b,c)` never drops `c`) and `this`
+//!   binding for `OP_CALL_METHOD`.
+//! - Callee FrameStates chain to a cloned caller FrameState with `resume_after = true` and
+//!   `return_vreg = ins.a` so Deopt inside an inlined callee resumes AFTER the call!
+
+package x.script.jit.optimizing
+
+import builder
+import framestate
+import graph
+import std.collections.{HashMap, Vec}
+import x.script.{CompiledFunc, ScriptValue, TAG_FLOAT, TAG_INT}
+
+pub const INLINE_MAX_DEPTH: i32 = 3
+pub const INLINE_DEFAULT_CALLEE_MAX_NODES: i64 = 512
+
+// Pure LangSemantics builtin IDs (matching x.script.ts.builtins_ids without importing TS frontend, §2.2).
+pub const PE_BI_ARR_AT: i64 = 87
+pub const PE_BI_MATH_ABS: i64 = 155
+pub const PE_BI_MATH_MIN: i64 = 156
+pub const PE_BI_MATH_MAX: i64 = 157
+pub const PE_BI_MATH_IMUL: i64 = 170
+
+@derive(BitwiseCopy)
+pub struct InlinePolicy {
+    pub max_depth: i32,
+    pub max_callee_nodes: i64,
+    pub node_budget: i64,
+}
+
+impl InlinePolicy {
+    pub fn default_policy() -> InlinePolicy {
+        return InlinePolicy {
+            max_depth: INLINE_MAX_DEPTH,
+            max_callee_nodes: INLINE_DEFAULT_CALLEE_MAX_NODES,
+            node_budget: SSA_MAX_NODES,
+        }
+    }
+}
+
+@derive(BitwiseCopy)
+pub struct InlineStats {
+    pub calls_inlined: i64,
+    pub closures_inlined: i64,
+    pub poly_calls_inlined: i64,
+    pub builtins_pe: i64,
+    pub callee_guards_emitted: i64,
+    pub depth_budget_rejections: i64,
+    pub node_budget_rejections: i64,
+    pub max_depth_reached: i32,
+}
+
+impl InlineStats {
+    pub fn zero() -> InlineStats {
+        return InlineStats {
+            calls_inlined: 0,
+            closures_inlined: 0,
+            poly_calls_inlined: 0,
+            builtins_pe: 0,
+            callee_guards_emitted: 0,
+            depth_budget_rejections: 0,
+            node_budget_rejections: 0,
+            max_depth_reached: 0,
+        }
+    }
+}
+
+pub struct CalleeEntry {
+    pub func_id: u32,
+    pub func: CompiledFunc,
+    pub feedback: FeedbackProfile,
+    pub constants: Vec[ScriptValue],
+}
+
+pub struct CalleeRegistry {
+    pub entries: Vec[CalleeEntry],
+    pub by_id: HashMap[i64, i64],
+}
+
+impl CalleeRegistry {
+    pub fn new() -> CalleeRegistry {
+        return CalleeRegistry {
+            entries: Vec[CalleeEntry].new(),
+            by_id: HashMap[i64, i64].new(),
+        }
+    }
+
+    pub fn register(mut self, func_id: u32, move func: CompiledFunc, move feedback: FeedbackProfile, constants: Vec[ScriptValue]) -> void {
+        let idx = self.entries.len()
+        self.entries.push(CalleeEntry {
+            func_id: func_id,
+            func: move func,
+            feedback: move feedback,
+            constants: constants.clone(),
+        })
+        let _ = self.by_id.insert(func_id as i64, idx)
+    }
+
+    pub fn find_idx(self, func_id: u32) -> Option[i64] {
+        return self.by_id.get_copy(func_id as i64)
+    }
+}
+
+/// Partially evaluate a hot pure `LangSemantics` builtin call directly into
+/// unboxed SSA primitives anchored by runtime `SSA_GUARD_CALLEE` +
+/// `ASSUMP_BUILTIN_IDENTITY_STABLE` + `ASSUMP_LANG_SEMANTICS_STABLE` (P0-10).
+/// Enforces EXACT arity so extra arguments are never silently dropped!
+fn try_partial_eval_builtin(mut g: SsaGraph, call_id: i32, builtin_id: i64, mut stats: InlineStats) -> bool {
+    let call_node = g.node_view(call_id)
+    let fs_id = call_node.fs_id
+    let pc = call_node.kbc_pc
+    let callee_val = call_node.in0
+    let this_val = call_node.in1
+    let is_method_call = call_node.flags != 0
+    let args = g.nodes.as_slice()[call_id as i64].extra_inputs.clone()
+
+    if builtin_id == PE_BI_MATH_ABS && args.len() == 1 {
+        let a_bi = g.assumptions.register(ASSUMP_BUILTIN_IDENTITY_STABLE, builtin_id as u32)
+        let a_sem = g.assumptions.register(ASSUMP_LANG_SEMANTICS_STABLE, 1)
+        let _ = g.insert_before_node(call_id, SSA_GUARD_CALLEE, TY_VOID, callee_val, SSA_INVALID_NODE, SSA_INVALID_NODE, builtin_id as u32, CALL_KIND_BUILTIN, 0, fs_id, pc)
+        stats.callee_guards_emitted += 1
+        let _ = g.insert_before_node(call_id, SSA_GUARD_ASSUMPTION, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, a_bi.id, a_bi.epoch, ASSUMP_BUILTIN_IDENTITY_STABLE as i64, fs_id, pc)
+        let _ = g.insert_before_node(call_id, SSA_GUARD_ASSUMPTION, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, a_sem.id, a_sem.epoch, ASSUMP_LANG_SEMANTICS_STABLE as i64, fs_id, pc)
+
+        let x = args.as_slice()[0]
+        let x_f64 = if g.nodes.as_slice()[x as i64].ty == TY_F64 {
+            x
+        } else {
+            let gx = g.insert_before_node(call_id, SSA_GUARD_TAG, TY_ANY, x, SSA_INVALID_NODE, SSA_INVALID_NODE, TAG_FLOAT as u32, DEOPT_TYPE_GUARD, 0, fs_id, pc)
+            g.insert_before_node(call_id, SSA_UNBOX_F64, TY_F64, gx, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, fs_id, pc)
+        }
+        let abs_v = g.insert_before_node(call_id, SSA_MATH_ABS_F64, TY_F64, x_f64, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, pc)
+        let boxed = g.insert_before_node(call_id, SSA_BOX_F64, TY_ANY, abs_v, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, pc)
+        g.replace_all_uses(call_id, boxed)
+        g.kill_node(call_id)
+        stats.builtins_pe += 1
+        return true
+    }
+
+    if (builtin_id == PE_BI_MATH_MIN || builtin_id == PE_BI_MATH_MAX) && args.len() == 2 {
+        let a_bi = g.assumptions.register(ASSUMP_BUILTIN_IDENTITY_STABLE, builtin_id as u32)
+        let a_sem = g.assumptions.register(ASSUMP_LANG_SEMANTICS_STABLE, 1)
+        let _ = g.insert_before_node(call_id, SSA_GUARD_CALLEE, TY_VOID, callee_val, SSA_INVALID_NODE, SSA_INVALID_NODE, builtin_id as u32, CALL_KIND_BUILTIN, 0, fs_id, pc)
+        stats.callee_guards_emitted += 1
+        let _ = g.insert_before_node(call_id, SSA_GUARD_ASSUMPTION, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, a_bi.id, a_bi.epoch, ASSUMP_BUILTIN_IDENTITY_STABLE as i64, fs_id, pc)
+        let _ = g.insert_before_node(call_id, SSA_GUARD_ASSUMPTION, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, a_sem.id, a_sem.epoch, ASSUMP_LANG_SEMANTICS_STABLE as i64, fs_id, pc)
+
+        let a = args.as_slice()[0]
+        let b = args.as_slice()[1]
+        let a_f64 = if g.nodes.as_slice()[a as i64].ty == TY_F64 { a } else {
+            let ga = g.insert_before_node(call_id, SSA_GUARD_TAG, TY_ANY, a, SSA_INVALID_NODE, SSA_INVALID_NODE, TAG_FLOAT as u32, DEOPT_TYPE_GUARD, 0, fs_id, pc)
+            g.insert_before_node(call_id, SSA_UNBOX_F64, TY_F64, ga, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, fs_id, pc)
+        }
+        let b_f64 = if g.nodes.as_slice()[b as i64].ty == TY_F64 { b } else {
+            let gb = g.insert_before_node(call_id, SSA_GUARD_TAG, TY_ANY, b, SSA_INVALID_NODE, SSA_INVALID_NODE, TAG_FLOAT as u32, DEOPT_TYPE_GUARD, 0, fs_id, pc)
+            g.insert_before_node(call_id, SSA_UNBOX_F64, TY_F64, gb, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, fs_id, pc)
+        }
+        let op = if builtin_id == PE_BI_MATH_MIN { SSA_MATH_MIN_F64 } else { SSA_MATH_MAX_F64 }
+        let res = g.insert_before_node(call_id, op, TY_F64, a_f64, b_f64, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, pc)
+        let boxed = g.insert_before_node(call_id, SSA_BOX_F64, TY_ANY, res, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, pc)
+        g.replace_all_uses(call_id, boxed)
+        g.kill_node(call_id)
+        stats.builtins_pe += 1
+        return true
+    }
+
+    if builtin_id == PE_BI_MATH_IMUL && args.len() == 2 {
+        let a_bi = g.assumptions.register(ASSUMP_BUILTIN_IDENTITY_STABLE, builtin_id as u32)
+        let _ = g.insert_before_node(call_id, SSA_GUARD_CALLEE, TY_VOID, callee_val, SSA_INVALID_NODE, SSA_INVALID_NODE, builtin_id as u32, CALL_KIND_BUILTIN, 0, fs_id, pc)
+        stats.callee_guards_emitted += 1
+        let _ = g.insert_before_node(call_id, SSA_GUARD_ASSUMPTION, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, a_bi.id, a_bi.epoch, ASSUMP_BUILTIN_IDENTITY_STABLE as i64, fs_id, pc)
+        let a = args.as_slice()[0]
+        let b = args.as_slice()[1]
+        let a_i32 = if g.nodes.as_slice()[a as i64].ty == TY_I32 { a } else {
+            let ga = g.insert_before_node(call_id, SSA_GUARD_TAG, TY_ANY, a, SSA_INVALID_NODE, SSA_INVALID_NODE, TAG_INT as u32, DEOPT_TYPE_GUARD, 0, fs_id, pc)
+            g.insert_before_node(call_id, SSA_UNBOX_I32, TY_I32, ga, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, fs_id, pc)
+        }
+        let b_i32 = if g.nodes.as_slice()[b as i64].ty == TY_I32 { b } else {
+            let gb = g.insert_before_node(call_id, SSA_GUARD_TAG, TY_ANY, b, SSA_INVALID_NODE, SSA_INVALID_NODE, TAG_INT as u32, DEOPT_TYPE_GUARD, 0, fs_id, pc)
+            g.insert_before_node(call_id, SSA_UNBOX_I32, TY_I32, gb, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, fs_id, pc)
+        }
+        let res = g.insert_before_node(call_id, SSA_MATH_IMUL_I32, TY_I32, a_i32, b_i32, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, pc)
+        let boxed = g.insert_before_node(call_id, SSA_BOX_I32, TY_ANY, res, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, pc)
+        g.replace_all_uses(call_id, boxed)
+        g.kill_node(call_id)
+        stats.builtins_pe += 1
+        return true
+    }
+
+    if builtin_id == PE_BI_ARR_AT {
+        let valid_method = is_method_call && this_val >= 0 && args.len() == 1
+        let valid_direct = !is_method_call && args.len() == 2
+        if valid_method || valid_direct {
+            let a_bi = g.assumptions.register(ASSUMP_BUILTIN_IDENTITY_STABLE, builtin_id as u32)
+            let a_arr = g.assumptions.register(ASSUMP_ARRAY_REPR_STABLE, 0)
+            let _ = g.insert_before_node(call_id, SSA_GUARD_CALLEE, TY_VOID, callee_val, SSA_INVALID_NODE, SSA_INVALID_NODE, builtin_id as u32, CALL_KIND_BUILTIN, 0, fs_id, pc)
+            stats.callee_guards_emitted += 1
+            let _ = g.insert_before_node(call_id, SSA_GUARD_ASSUMPTION, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, a_bi.id, a_bi.epoch, ASSUMP_BUILTIN_IDENTITY_STABLE as i64, fs_id, pc)
+            let _ = g.insert_before_node(call_id, SSA_GUARD_ASSUMPTION, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, a_arr.id, a_arr.epoch, ASSUMP_ARRAY_REPR_STABLE as i64, fs_id, pc)
+            let arr = if valid_method { this_val } else { args.as_slice()[0] }
+            let idx = if valid_method { args.as_slice()[0] } else { args.as_slice()[1] }
+            let idx_i32 = if g.nodes.as_slice()[idx as i64].ty == TY_I32 { idx } else {
+                let gi = g.insert_before_node(call_id, SSA_GUARD_TAG, TY_ANY, idx, SSA_INVALID_NODE, SSA_INVALID_NODE, TAG_INT as u32, DEOPT_TYPE_GUARD, 0, fs_id, pc)
+                g.insert_before_node(call_id, SSA_UNBOX_I32, TY_I32, gi, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, fs_id, pc)
+            }
+            let len_n = g.insert_before_node(call_id, SSA_ARRAY_LEN, TY_I32, arr, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, fs_id, pc)
+            let _ = g.insert_before_node(call_id, SSA_GUARD_RANGE, TY_VOID, idx_i32, len_n, SSA_INVALID_NODE, 0, 0, 0, fs_id, pc)
+            let elem = g.insert_before_node(call_id, SSA_LOAD_ELEM, TY_ANY, arr, idx_i32, SSA_INVALID_NODE, 0, 0, 0, fs_id, pc)
+            g.replace_all_uses(call_id, elem)
+            g.kill_node(call_id)
+            stats.builtins_pe += 1
+            return true
+        }
+    }
+
+    return false
+}
+
+/// Safe node remapping: NEVER falls back to an unmapped caller node ID (P1-2).
+fn remap_node(id: i32, map: HashMap[i64, i64]) -> i32 {
+    if id < 0 { return SSA_INVALID_NODE }
+    if let Some(m) = map.get_copy(id as i64) {
+        return m as i32
+    }
+    return SSA_INVALID_NODE
+}
+
+/// Deep-clone an entire caller FrameState chain so each inlined callee deopt point
+/// owns an independent caller snapshot that PEA cannot cross-clobber (R2-P0-5).
+fn clone_framestate_chain(
+    mut fstab: FrameStateTable,
+    start_fs_id: i32,
+    set_top_resume_after: bool,
+    top_return_vreg: i32,
+) -> i32 {
+    if start_fs_id < 0 || (start_fs_id as i64) >= fstab.len() {
+        return SSA_INVALID_FS
+    }
+    let mut chain = Vec[i32].new()
+    let mut cur = start_fs_id
+    let mut steps = 0
+    while cur >= 0 && (cur as i64) < fstab.len() && steps < 32 {
+        chain.push(cur)
+        cur = fstab.states.as_slice()[cur as i64].caller_fs_id
+        steps += 1
+    }
+    let mut prev_new: i32 = SSA_INVALID_FS
+    let mut ci = chain.len() - 1
+    while ci >= 0 {
+        let orig_id = chain.as_slice()[ci]
+        let cloned = fstab.clone_state(orig_id)
+        if cloned < 0 { return SSA_INVALID_FS }
+        fstab.states.as_mut_slice()[cloned as i64].caller_fs_id = prev_new
+        if ci == 0 && set_top_resume_after {
+            fstab.states.as_mut_slice()[cloned as i64].resume_after = true
+            fstab.states.as_mut_slice()[cloned as i64].return_vreg = top_return_vreg
+        }
+        prev_new = cloned
+        ci -= 1
+    }
+    return prev_new
+}
+
+/// Splice a built callee `SsaGraph` into caller `g` between `entry_pred_blk` and `cont_blk`,
+/// binding callee params to `args`, `SSA_GET_THIS` to `this_val`, and `SSA_GET_UPVAL` to
+/// `closure_upvals`. Gives EVERY callee FrameState its OWN cloned post-call `resume_after = true`
+/// caller FrameState chain so PEA never cross-clobbers caller snapshots across deopt points (P0-10, R2-P0-5).
+fn splice_callee_graph(
+    mut g: SsaGraph,
+    callee_g: SsaGraph,
+    entry_pred_blk: i32,
+    cont_blk: i32,
+    args: Vec[i32],
+    this_val: i32,
+    closure_upvals: Vec[i32],
+    caller_call_fs_id: i32,
+    caller_depth: i32,
+) -> Result[Vec[i32], String] {
+    let mut ret_pairs = Vec[i32].new()
+
+    let dest_vreg: i32 = if caller_call_fs_id >= 0 && (caller_call_fs_id as i64) < g.framestates.len() {
+        g.framestates.states.as_slice()[caller_call_fs_id as i64].return_vreg
+    } else {
+        -1
+    }
+
+    // 1. Clone each callee FrameState with its OWN independent cloned caller chain (R2-P0-5).
+    let mut fs_map = HashMap[i64, i64].with_capacity(callee_g.framestates.len() + 1)
+    let mut first_caller_clone = caller_call_fs_id
+    let mut fi: i64 = 0
+    while fi < callee_g.framestates.len() {
+        let mut cloned_fs = callee_g.framestates.states.as_slice()[fi].clone_with_id(-1)
+        if cloned_fs.caller_fs_id == -1 {
+            let own_caller = clone_framestate_chain(mut g.framestates, caller_call_fs_id, true, dest_vreg)
+            if first_caller_clone == caller_call_fs_id && own_caller >= 0 {
+                first_caller_clone = own_caller
+            }
+            cloned_fs.caller_fs_id = own_caller
+            cloned_fs.return_vreg = dest_vreg
+        } else {
+            cloned_fs.caller_fs_id = (fs_map.get_copy(cloned_fs.caller_fs_id as i64) ?? (first_caller_clone as i64)) as i32
+        }
+        cloned_fs.inline_depth = cloned_fs.inline_depth + caller_depth + 1
+        let new_fs_id = g.framestates.add(move cloned_fs)
+        let _ = fs_map.insert(fi, new_fs_id as i64)
+        fi += 1
+    }
+
+    // 2. Allocate corresponding blocks in caller graph.
+    let mut blk_map = HashMap[i64, i64].with_capacity(callee_g.blocks.len())
+    let mut bi: i64 = 0
+    while bi < callee_g.blocks.len() {
+        let cb_start = callee_g.blocks.as_slice()[bi].kbc_start_pc
+        let cb_end = callee_g.blocks.as_slice()[bi].kbc_end_pc
+        let cb_cold = callee_g.blocks.as_slice()[bi].is_cold
+        let cb_efs = callee_g.blocks.as_slice()[bi].entry_fs_id
+        let cb_xfs = callee_g.blocks.as_slice()[bi].exit_fs_id
+        let nb = g.new_block(cb_start)
+        if nb < 0 {
+            return Err("block budget exceeded during inlining")
+        }
+        g.blocks.as_mut_slice()[nb as i64].kbc_end_pc = cb_end
+        g.blocks.as_mut_slice()[nb as i64].is_cold = cb_cold
+        if cb_efs >= 0 {
+            g.blocks.as_mut_slice()[nb as i64].entry_fs_id = (fs_map.get_copy(cb_efs as i64) ?? (first_caller_clone as i64)) as i32
+        }
+        if cb_xfs >= 0 {
+            g.blocks.as_mut_slice()[nb as i64].exit_fs_id = (fs_map.get_copy(cb_xfs as i64) ?? (first_caller_clone as i64)) as i32
+        }
+        let _ = blk_map.insert(bi, nb as i64)
+        bi += 1
+    }
+
+    let callee_entry = (blk_map.get_copy(0) ?? -1) as i32
+    g.add_edge(entry_pred_blk, callee_entry)
+
+    bi = 0
+    while bi < callee_g.blocks.len() {
+        let src_b = (blk_map.get_copy(bi) ?? -1) as i32
+        let succs = callee_g.blocks.as_slice()[bi].succs.as_slice()
+        let mut si = 0
+        while si < succs.len() {
+            let dst_b = (blk_map.get_copy(succs[si] as i64) ?? -1) as i32
+            g.add_edge(src_b, dst_b)
+            si += 1
+        }
+        bi += 1
+    }
+
+    // 3. Clone callee nodes in RPO order, binding SSA_PARAM / SSA_GET_THIS / SSA_GET_UPVAL.
+    let mut node_map = HashMap[i64, i64].with_capacity(callee_g.nodes.len())
+    let rpo = callee_g.compute_rpo()
+    let mut ri = 0
+    while ri < rpo.len() {
+        let old_b = rpo.as_slice()[ri]
+        let new_b = (blk_map.get_copy(old_b as i64) ?? -1) as i32
+        let cnodes = callee_g.blocks.as_slice()[old_b as i64].nodes.as_slice()
+        let mut ni = 0
+        while ni < cnodes.len() {
+            let old_nid = cnodes[ni]
+            let cn = callee_g.node_view(old_nid)
+            if cn.dead {
+                ni += 1
+                continue
+            }
+            if cn.op == SSA_PARAM {
+                let pidx = cn.aux_u32 as i64
+                if pidx < args.len() {
+                    let _ = node_map.insert(old_nid as i64, args.as_slice()[pidx] as i64)
+                } else {
+                    let undef = g.append_node(new_b, SSA_CONST_TAGGED, TY_ANY, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, cn.kbc_pc)
+                    let _ = node_map.insert(old_nid as i64, undef as i64)
+                }
+                ni += 1
+                continue
+            }
+            if cn.op == SSA_GET_UPVAL && closure_upvals.len() > 0 {
+                let uidx = cn.aux_u32 as i64
+                if uidx >= 0 && uidx < closure_upvals.len() {
+                    let _ = node_map.insert(old_nid as i64, closure_upvals.as_slice()[uidx] as i64)
+                    ni += 1
+                    continue
+                }
+            }
+            if cn.op == SSA_GET_THIS && this_val >= 0 {
+                let _ = node_map.insert(old_nid as i64, this_val as i64)
+                ni += 1
+                continue
+            }
+
+            let new_fs = if cn.fs_id >= 0 { (fs_map.get_copy(cn.fs_id as i64) ?? (first_caller_clone as i64)) as i32 } else { SSA_INVALID_FS }
+            if cn.op == SSA_RETURN {
+                let rv = remap_node(cn.in0, node_map)
+                ret_pairs.push(new_b)
+                ret_pairs.push(rv)
+                let _ = g.append_node(new_b, SSA_JUMP, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, cont_blk as u32, 0, 0, SSA_INVALID_FS, cn.kbc_pc)
+                g.add_edge(new_b, cont_blk)
+                ni += 1
+                continue
+            }
+
+            let n_in0 = remap_node(cn.in0, node_map)
+            let n_in1 = remap_node(cn.in1, node_map)
+            let n_in2 = remap_node(cn.in2, node_map)
+            let mut n_aux = cn.aux_u32
+            let mut n_aux2 = cn.aux2_u32
+            if cn.op == SSA_JUMP {
+                n_aux = (blk_map.get_copy(cn.aux_u32 as i64) ?? 0) as u32
+            } else if cn.op == SSA_BRANCH {
+                n_aux = (blk_map.get_copy(cn.aux_u32 as i64) ?? 0) as u32
+                n_aux2 = (blk_map.get_copy(cn.aux2_u32 as i64) ?? 0) as u32
+            }
+            let new_nid = g.append_node(new_b, cn.op, cn.ty, n_in0, n_in1, n_in2, n_aux, n_aux2, cn.imm_i64, new_fs, cn.kbc_pc)
+            if new_nid < 0 {
+                return Err("SSA node budget exceeded during inlining")
+            }
+            g.nodes.as_mut_slice()[new_nid as i64].flags = cn.flags
+            let _ = node_map.insert(old_nid as i64, new_nid as i64)
+            ni += 1
+        }
+        ri += 1
+    }
+
+    // 4. Patch backedge Phi operands & extra_inputs now that all callee nodes are mapped.
+    ri = 0
+    while ri < rpo.len() {
+        let old_b = rpo.as_slice()[ri]
+        let cnodes = callee_g.blocks.as_slice()[old_b as i64].nodes.as_slice()
+        let mut ni = 0
+        while ni < cnodes.len() {
+            let old_nid = cnodes[ni]
+            let cn = callee_g.node_view(old_nid)
+            if !cn.dead && cn.op != SSA_PARAM && cn.op != SSA_RETURN {
+                let bound_upval = cn.op == SSA_GET_UPVAL && closure_upvals.len() > 0 && (cn.aux_u32 as i64) < closure_upvals.len()
+                let bound_this = cn.op == SSA_GET_THIS && this_val >= 0
+                if !bound_upval && !bound_this {
+                    if let Some(mapped_id) = node_map.get_copy(old_nid as i64) {
+                        let mid = mapped_id as i32
+                        if cn.in0 >= 0 { g.nodes.as_mut_slice()[mid as i64].in0 = remap_node(cn.in0, node_map) }
+                        if cn.in1 >= 0 { g.nodes.as_mut_slice()[mid as i64].in1 = remap_node(cn.in1, node_map) }
+                        if cn.in2 >= 0 { g.nodes.as_mut_slice()[mid as i64].in2 = remap_node(cn.in2, node_map) }
+                        let cex = callee_g.nodes.as_slice()[old_nid as i64].extra_inputs.as_slice()
+                        let mut ei = 0
+                        while ei < cex.len() {
+                            let mapped_in = remap_node(cex[ei], node_map)
+                            g.nodes.as_mut_slice()[mid as i64].extra_inputs.push(mapped_in)
+                            ei += 1
+                        }
+                        let cpp = callee_g.nodes.as_slice()[old_nid as i64].phi_preds.as_slice()
+                        let mut pi = 0
+                        while pi < cpp.len() {
+                            let mapped_p = (blk_map.get_copy(cpp[pi] as i64) ?? -1) as i32
+                            g.nodes.as_mut_slice()[mid as i64].phi_preds.push(mapped_p)
+                            pi += 1
+                        }
+                    }
+                }
+            }
+            ni += 1
+        }
+        ri += 1
+    }
+
+    // 5. Remap SSA node references inside cloned callee FrameStates.
+    fi = 0
+    while fi < callee_g.framestates.len() {
+        if let Some(nfs) = fs_map.get_copy(fi) {
+            let nfi = nfs as i64
+            let mut ei = 0
+            while ei < g.framestates.states.as_slice()[nfi].entries.len() {
+                let e = g.framestates.states.as_slice()[nfi].entries.as_slice()[ei]
+                let mapped_n = remap_node(e.ssa_node, node_map)
+                let ty = if mapped_n >= 0 { g.nodes.as_slice()[mapped_n as i64].ty } else { e.val_ty }
+                let _ = g.framestates.states.as_mut_slice()[nfi].entries.set(ei, FrameStateEntry {
+                    vreg: e.vreg,
+                    ssa_node: mapped_n,
+                    val_ty: ty,
+                    loc: e.loc,
+                })
+                ei += 1
+            }
+        }
+        fi += 1
+    }
+
+    return Ok(ret_pairs)
+}
+
+/// Split `call_blk` immediately after `call_id`, propagating `is_cold` and `exit_fs_id`
+/// onto `cont_blk` (P1-2).
+fn split_block_at_call(mut g: SsaGraph, call_blk: i32, call_id: i32) -> i32 {
+    let call_pc = g.nodes.as_slice()[call_id as i64].kbc_pc
+    let orig_cold = g.blocks.as_slice()[call_blk as i64].is_cold
+    let orig_exit_fs = g.blocks.as_slice()[call_blk as i64].exit_fs_id
+    let cont_blk = g.new_block(call_pc)
+    if cont_blk < 0 { return SSA_INVALID_BLOCK }
+    g.blocks.as_mut_slice()[cont_blk as i64].is_cold = orig_cold
+    g.blocks.as_mut_slice()[cont_blk as i64].exit_fs_id = orig_exit_fs
+    g.blocks.as_mut_slice()[cont_blk as i64].entry_fs_id = g.nodes.as_slice()[call_id as i64].fs_id
+
+    let old_nodes = g.blocks.as_slice()[call_blk as i64].nodes.clone()
+    let mut pre_nodes = Vec[i32].new()
+    let mut post_nodes = Vec[i32].new()
+    let mut after = false
+    let mut i = 0
+    while i < old_nodes.len() {
+        let nid = old_nodes.as_slice()[i]
+        if nid == call_id {
+            after = true
+        } else if !after {
+            pre_nodes.push(nid)
+        } else {
+            post_nodes.push(nid)
+            g.nodes.as_mut_slice()[nid as i64].block_id = cont_blk
+        }
+        i += 1
+    }
+    g.blocks.as_mut_slice()[call_blk as i64].nodes = pre_nodes
+    g.blocks.as_mut_slice()[cont_blk as i64].nodes = post_nodes
+
+    let old_succs = g.blocks.as_slice()[call_blk as i64].succs.clone()
+    let mut si = 0
+    while si < old_succs.len() {
+        let s = old_succs.as_slice()[si]
+        g.remove_edge(call_blk, s)
+        g.add_edge(cont_blk, s)
+        let snodes = g.blocks.as_slice()[s as i64].nodes.clone()
+        let mut ni = 0
+        while ni < snodes.len() {
+            let snid = snodes.as_slice()[ni]
+            if g.nodes.as_slice()[snid as i64].op == SSA_PHI {
+                let mut pi = 0
+                while pi < g.nodes.as_slice()[snid as i64].phi_preds.len() {
+                    if g.nodes.as_slice()[snid as i64].phi_preds.as_slice()[pi] == call_blk {
+                        let _ = g.nodes.as_mut_slice()[snid as i64].phi_preds.set(pi, cont_blk)
+                    }
+                    pi += 1
+                }
+            }
+            ni += 1
+        }
+        si += 1
+    }
+
+    return cont_blk
+}
+
+fn merge_return_values(mut g: SsaGraph, cont_blk: i32, ret_pairs: Vec[i32], call_pc: i32) -> i32 {
+    if ret_pairs.len() == 0 {
+        return g.insert_after_phis(cont_blk, SSA_CONST_TAGGED, TY_ANY, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, call_pc)
+    }
+    if ret_pairs.len() == 2 {
+        return ret_pairs.as_slice()[1]
+    }
+    let phi = g.insert_phi(cont_blk, TY_ANY, 0, call_pc)
+    let mut i = 0
+    while i + 1 < ret_pairs.len() {
+        let rb = ret_pairs.as_slice()[i]
+        let rv = ret_pairs.as_slice()[i + 1]
+        g.add_phi_operand(phi, rb, rv)
+        i += 2
+    }
+    return phi
+}
+
+/// Run bounded speculative inlining (up to `policy.max_depth = 3`, `<= 8,192` nodes,
+/// `<= 1,024` blocks):
+/// - Pure `LangSemantics` builtin partial evaluation (exact arity + runtime callee guard)
+/// - Monomorphic JS function & captured closure inlining (runtime callee guard if non-local)
+/// - 2-target polymorphic dispatch inlining (`SSA_CMP_CALLEE` + fallback Deopt)
+pub fn run_inlining(
+    mut g: SsaGraph,
+    registry: CalleeRegistry,
+    policy: InlinePolicy,
+) -> InlineStats {
+    let mut stats = InlineStats.zero()
+    let mut round: i32 = 0
+    while round < policy.max_depth {
+        let mut did_inline = false
+        let scan_limit = g.nodes.len()
+        let mut i: i64 = 0
+        while i < scan_limit {
+            if g.bailed_out { return stats }
+            let node = g.node_view(i as i32)
+            if node.dead || node.op != SSA_CALL {
+                i += 1
+                continue
+            }
+            let call_id = node.id
+            let call_kind = node.aux2_u32
+            let call_fs = node.fs_id
+            let call_pc = node.kbc_pc
+            let call_blk = node.block_id
+            let caller_depth = if call_fs >= 0 && (call_fs as i64) < g.framestates.len() {
+                g.framestates.states.as_slice()[call_fs as i64].inline_depth
+            } else {
+                0
+            }
+
+            // 1. Pure LangSemantics Builtin Partial Evaluation (no depth increase!).
+            if call_kind == CALL_KIND_BUILTIN {
+                if try_partial_eval_builtin(mut g, call_id, node.imm_i64, mut stats) {
+                    did_inline = true
+                    i += 1
+                    continue
+                }
+            }
+
+            if caller_depth >= policy.max_depth {
+                stats.depth_budget_rejections += 1
+                i += 1
+                continue
+            }
+
+            // Check if callee is a statically-known local AllocClosure.
+            let mut is_closure = call_kind == CALL_KIND_CLOSURE
+            let mut is_local_closure = false
+            let mut target_fn: u32 = node.aux_u32
+            let mut closure_upvals = Vec[i32].new()
+            if node.in0 >= 0 && g.nodes.as_slice()[node.in0 as i64].op == SSA_ALLOC_CLOSURE {
+                is_closure = true
+                is_local_closure = true
+                target_fn = g.nodes.as_slice()[node.in0 as i64].aux_u32
+                closure_upvals = g.nodes.as_slice()[node.in0 as i64].extra_inputs.clone()
+            }
+
+            // 2. Monomorphic function or closure inlining.
+            if call_kind == CALL_KIND_MONO_FUNC || is_closure {
+                if let Some(cidx) = registry.find_idx(target_fn) {
+                    let built = build_ssa_from_kbc(
+                        registry.entries.as_slice()[cidx].func,
+                        registry.entries.as_slice()[cidx].constants.clone(),
+                        registry.entries.as_slice()[cidx].func_id,
+                        registry.entries.as_slice()[cidx].feedback,
+                    )
+                    match move built {
+                        Ok(move cg) => {
+                            // Pre-check BOTH node and block budgets BEFORE mutating caller CFG (P1-2)!
+                            let node_ok = cg.nodes.len() <= policy.max_callee_nodes &&
+                                (g.nodes.len() + cg.nodes.len() + 12) <= policy.node_budget
+                            let blk_ok = (g.blocks.len() + cg.blocks.len() + 4) <= SSA_MAX_BLOCKS
+                            if !node_ok || !blk_ok {
+                                stats.node_budget_rejections += 1
+                                i += 1
+                                continue
+                            }
+
+                            // Emit runtime callee-identity guard whenever callee is not a statically-known local closure (P0-10).
+                            if !is_local_closure {
+                                let _ = g.insert_before_node(call_id, SSA_GUARD_CALLEE, TY_VOID, node.in0, SSA_INVALID_NODE, SSA_INVALID_NODE, target_fn, call_kind, 0, call_fs, call_pc)
+                                stats.callee_guards_emitted += 1
+                            }
+                            let assump = g.assumptions.register(ASSUMP_CALL_TARGET_STABLE, target_fn)
+                            let _ = g.insert_before_node(call_id, SSA_GUARD_ASSUMPTION, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, assump.id, assump.epoch, ASSUMP_CALL_TARGET_STABLE as i64, call_fs, call_pc)
+
+                            let args = g.nodes.as_slice()[call_id as i64].extra_inputs.clone()
+                            let cont_blk = split_block_at_call(mut g, call_blk, call_id)
+                            if cont_blk < 0 { return stats }
+
+                            let callee_entry_blk = g.blocks.len() as i32
+                            let _ = g.append_node(call_blk, SSA_JUMP, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, callee_entry_blk as u32, 0, 0, SSA_INVALID_FS, call_pc)
+
+                            match splice_callee_graph(mut g, cg, call_blk, cont_blk, args, node.in1, closure_upvals, call_fs, caller_depth) {
+                                Ok(ret_pairs) => {
+                                    let merged = merge_return_values(mut g, cont_blk, ret_pairs, call_pc)
+                                    g.replace_all_uses(call_id, merged)
+                                    g.kill_node(call_id)
+                                    stats.calls_inlined += 1
+                                    if is_closure { stats.closures_inlined += 1 }
+                                    if caller_depth + 1 > stats.max_depth_reached {
+                                        stats.max_depth_reached = caller_depth + 1
+                                    }
+                                    did_inline = true
+                                },
+                                Err(_) => {
+                                    stats.node_budget_rejections += 1
+                                },
+                            }
+                        },
+                        Err(_) => {},
+                    }
+                }
+            } else if call_kind == CALL_KIND_POLY_FUNC && node.imm_i64 >= 0 {
+                // 3. Polymorphic 2-target dispatch inlining (using SSA_CMP_CALLEE, P0-10 & P1-2).
+                let t1 = node.aux_u32
+                let t2 = node.imm_i64 as u32
+                let idx1_opt = registry.find_idx(t1)
+                let idx2_opt = registry.find_idx(t2)
+                if idx1_opt != None && idx2_opt != None {
+                    let idx1 = idx1_opt ?? 0
+                    let idx2 = idx2_opt ?? 0
+                    let b1 = build_ssa_from_kbc(
+                        registry.entries.as_slice()[idx1].func,
+                        registry.entries.as_slice()[idx1].constants.clone(),
+                        registry.entries.as_slice()[idx1].func_id,
+                        registry.entries.as_slice()[idx1].feedback,
+                    )
+                    let b2 = build_ssa_from_kbc(
+                        registry.entries.as_slice()[idx2].func,
+                        registry.entries.as_slice()[idx2].constants.clone(),
+                        registry.entries.as_slice()[idx2].func_id,
+                        registry.entries.as_slice()[idx2].feedback,
+                    )
+                    match move b1 {
+                        Ok(move cg1) => {
+                            match move b2 {
+                                Ok(move cg2) => {
+                                    // Pre-check max_callee_nodes, node_budget, AND SSA_MAX_BLOCKS BEFORE mutating CFG (P1-2)!
+                                    let node_ok = cg1.nodes.len() <= policy.max_callee_nodes &&
+                                        cg2.nodes.len() <= policy.max_callee_nodes &&
+                                        (g.nodes.len() + cg1.nodes.len() + cg2.nodes.len() + 20) <= policy.node_budget
+                                    let blk_ok = (g.blocks.len() + cg1.blocks.len() + cg2.blocks.len() + 6) <= SSA_MAX_BLOCKS
+                                    if !node_ok || !blk_ok {
+                                        stats.node_budget_rejections += 1
+                                        i += 1
+                                        continue
+                                    }
+                                    let args = g.nodes.as_slice()[call_id as i64].extra_inputs.clone()
+                                    let cont_blk = split_block_at_call(mut g, call_blk, call_id)
+                                    if cont_blk < 0 { return stats }
+
+                                    let cmp1 = g.append_node(call_blk, SSA_CMP_CALLEE, TY_BOOL, node.in0, SSA_INVALID_NODE, SSA_INVALID_NODE, t1, CALL_KIND_POLY_FUNC, 0, SSA_INVALID_FS, call_pc)
+                                    let dispatch2_blk = g.new_block(call_pc)
+                                    let fallback_blk = g.new_block(call_pc)
+                                    g.blocks.as_mut_slice()[fallback_blk as i64].is_cold = true
+                                    let _ = g.append_node(fallback_blk, SSA_DEOPT, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, DEOPT_CALL_TARGET_MISMATCH, 0, 0, call_fs, call_pc)
+
+                                    let entry1 = g.blocks.len() as i32
+                                    let _ = g.append_node(call_blk, SSA_BRANCH, TY_VOID, cmp1, SSA_INVALID_NODE, SSA_INVALID_NODE, entry1 as u32, dispatch2_blk as u32, 0, SSA_INVALID_FS, call_pc)
+                                    g.add_edge(call_blk, dispatch2_blk)
+
+                                    let mut all_rets = Vec[i32].new()
+                                    if let Ok(rp1) = splice_callee_graph(mut g, cg1, call_blk, cont_blk, args.clone(), node.in1, Vec[i32].new(), call_fs, caller_depth) {
+                                        let mut k = 0
+                                        while k < rp1.len() {
+                                            all_rets.push(rp1.as_slice()[k])
+                                            k += 1
+                                        }
+                                    }
+
+                                    let cmp2 = g.append_node(dispatch2_blk, SSA_CMP_CALLEE, TY_BOOL, node.in0, SSA_INVALID_NODE, SSA_INVALID_NODE, t2, CALL_KIND_POLY_FUNC, 0, SSA_INVALID_FS, call_pc)
+                                    let entry2 = g.blocks.len() as i32
+                                    let _ = g.append_node(dispatch2_blk, SSA_BRANCH, TY_VOID, cmp2, SSA_INVALID_NODE, SSA_INVALID_NODE, entry2 as u32, fallback_blk as u32, 0, SSA_INVALID_FS, call_pc)
+                                    g.add_edge(dispatch2_blk, fallback_blk)
+
+                                    if let Ok(rp2) = splice_callee_graph(mut g, cg2, dispatch2_blk, cont_blk, args, node.in1, Vec[i32].new(), call_fs, caller_depth) {
+                                        let mut k = 0
+                                        while k < rp2.len() {
+                                            all_rets.push(rp2.as_slice()[k])
+                                            k += 1
+                                        }
+                                    }
+
+                                    let merged = merge_return_values(mut g, cont_blk, all_rets, call_pc)
+                                    g.replace_all_uses(call_id, merged)
+                                    g.kill_node(call_id)
+                                    stats.poly_calls_inlined += 1
+                                    stats.calls_inlined += 2
+                                    if caller_depth + 1 > stats.max_depth_reached {
+                                        stats.max_depth_reached = caller_depth + 1
+                                    }
+                                    did_inline = true
+                                },
+                                Err(_) => {},
+                            }
+                        },
+                        Err(_) => {},
+                    }
+                }
+            }
+
+            i += 1
+        }
+        if !did_inline {
+            break
+        }
+        g.compact_block_schedules()
+        g.compute_dominators()
+        g.detect_natural_loops()
+        round += 1
+    }
+
+    return stats
+}
