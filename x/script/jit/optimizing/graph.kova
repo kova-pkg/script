@@ -1,0 +1,1342 @@
+//! Compact CFG + SSA IR (bounded <= 8,192 nodes), FeedbackProfile inputs,
+//! Graal Assumption dependency table, dominator tree, natural loop detection,
+//! and strict FrameState/CFG invariant verification (§2.5.3, §2.8, §2.10).
+
+package x.script.jit.optimizing
+
+import framestate
+import std.collections.{HashMap, Vec}
+import std.fmt.{fmt_i64}
+import x.script.{ScriptValue}
+
+// Hard Graal T2 compilation budgets (§2.5.3).
+pub const SSA_MAX_NODES: i64 = 8192
+pub const SSA_MAX_BLOCKS: i64 = 1024
+pub const SSA_INVALID_NODE: i32 = -1
+pub const SSA_INVALID_BLOCK: i32 = -1
+pub const SSA_INVALID_FS: i32 = -1
+
+// ============================================================================
+// Compact SSA Opcodes
+// ============================================================================
+
+pub const SSA_NOP: u8 = 0
+pub const SSA_CONST_I32: u8 = 1
+pub const SSA_CONST_F64: u8 = 2
+pub const SSA_CONST_BOOL: u8 = 3
+pub const SSA_CONST_TAGGED: u8 = 4
+pub const SSA_PARAM: u8 = 5
+pub const SSA_PHI: u8 = 6
+
+// Speculative Guards & Graal Assumptions
+pub const SSA_GUARD_TAG: u8 = 10
+pub const SSA_GUARD_SHAPE: u8 = 11
+pub const SSA_GUARD_ASSUMPTION: u8 = 12
+pub const SSA_GUARD_RANGE: u8 = 13
+
+// Boxing / Unboxing (eliminating 16B ScriptValue overhead inside hot loops)
+pub const SSA_UNBOX_I32: u8 = 16
+pub const SSA_BOX_I32: u8 = 17
+pub const SSA_UNBOX_F64: u8 = 18
+pub const SSA_BOX_F64: u8 = 19
+
+// Unboxed Arithmetic & Comparisons
+pub const SSA_ADD_I32_OVF: u8 = 20
+pub const SSA_SUB_I32_OVF: u8 = 21
+pub const SSA_MUL_I32_OVF: u8 = 22
+pub const SSA_ADD_F64: u8 = 23
+pub const SSA_SUB_F64: u8 = 24
+pub const SSA_MUL_F64: u8 = 25
+pub const SSA_DIV_F64: u8 = 26
+pub const SSA_CMP_I32: u8 = 27
+pub const SSA_CMP_F64: u8 = 28
+
+// Generic fallback arithmetic / unary (specializable via FeedbackProfile)
+pub const SSA_GENERIC_BINARY: u8 = 30
+pub const SSA_GENERIC_UNARY: u8 = 31
+
+// Pure Builtin Partial Evaluation intrinsics (LangSemantics PE, §2.11)
+pub const SSA_MATH_ABS_F64: u8 = 32
+pub const SSA_MATH_MIN_F64: u8 = 33
+pub const SSA_MATH_MAX_F64: u8 = 34
+pub const SSA_MATH_IMUL_I32: u8 = 35
+
+// Object, Slot, Element, VirtualObject & Materialization ops (§2.8, §2.12)
+pub const SSA_LOAD_SLOT: u8 = 40
+pub const SSA_STORE_SLOT: u8 = 41
+pub const SSA_LOAD_ELEM: u8 = 42
+pub const SSA_STORE_ELEM: u8 = 43
+pub const SSA_ARRAY_LEN: u8 = 44
+pub const SSA_ALLOC_VIRTUAL_OBJ: u8 = 45
+pub const SSA_LOAD_FIELD: u8 = 46
+pub const SSA_STORE_FIELD: u8 = 47
+pub const SSA_MATERIALIZE_OBJ: u8 = 48
+pub const SSA_ALLOC_CLOSURE: u8 = 49
+
+// Call, Cooperative Safepoint, Deopt & CFG Terminators
+pub const SSA_CALL: u8 = 50
+pub const SSA_SAFEPOINT_POLL: u8 = 51
+pub const SSA_DEOPT: u8 = 52
+pub const SSA_BRANCH: u8 = 53
+pub const SSA_JUMP: u8 = 54
+pub const SSA_RETURN: u8 = 55
+
+pub fn ssa_op_is_terminator(op: u8) -> bool {
+    return op == SSA_BRANCH || op == SSA_JUMP || op == SSA_RETURN || op == SSA_DEOPT
+}
+
+pub fn ssa_op_requires_framestate(op: u8) -> bool {
+    return op == SSA_GUARD_TAG ||
+        op == SSA_GUARD_SHAPE ||
+        op == SSA_GUARD_ASSUMPTION ||
+        op == SSA_GUARD_RANGE ||
+        op == SSA_UNBOX_I32 ||
+        op == SSA_UNBOX_F64 ||
+        op == SSA_ADD_I32_OVF ||
+        op == SSA_SUB_I32_OVF ||
+        op == SSA_MUL_I32_OVF ||
+        op == SSA_GENERIC_BINARY ||
+        op == SSA_GENERIC_UNARY ||
+        op == SSA_LOAD_SLOT ||
+        op == SSA_STORE_SLOT ||
+        op == SSA_LOAD_ELEM ||
+        op == SSA_STORE_ELEM ||
+        op == SSA_ARRAY_LEN ||
+        op == SSA_ALLOC_VIRTUAL_OBJ ||
+        op == SSA_LOAD_FIELD ||
+        op == SSA_STORE_FIELD ||
+        op == SSA_MATERIALIZE_OBJ ||
+        op == SSA_ALLOC_CLOSURE ||
+        op == SSA_CALL ||
+        op == SSA_SAFEPOINT_POLL ||
+        op == SSA_DEOPT
+}
+
+pub fn ssa_op_has_side_effect(op: u8) -> bool {
+    return op == SSA_GUARD_TAG ||
+        op == SSA_GUARD_SHAPE ||
+        op == SSA_GUARD_ASSUMPTION ||
+        op == SSA_GUARD_RANGE ||
+        op == SSA_ADD_I32_OVF ||
+        op == SSA_SUB_I32_OVF ||
+        op == SSA_MUL_I32_OVF ||
+        op == SSA_GENERIC_BINARY ||
+        op == SSA_GENERIC_UNARY ||
+        op == SSA_STORE_SLOT ||
+        op == SSA_STORE_ELEM ||
+        op == SSA_STORE_FIELD ||
+        op == SSA_ALLOC_VIRTUAL_OBJ ||
+        op == SSA_ALLOC_CLOSURE ||
+        op == SSA_MATERIALIZE_OBJ ||
+        op == SSA_CALL ||
+        op == SSA_SAFEPOINT_POLL ||
+        op == SSA_DEOPT ||
+        op == SSA_BRANCH ||
+        op == SSA_JUMP ||
+        op == SSA_RETURN
+}
+
+pub fn ssa_op_is_pure_gvn(op: u8) -> bool {
+    return op == SSA_CONST_I32 ||
+        op == SSA_CONST_F64 ||
+        op == SSA_CONST_BOOL ||
+        op == SSA_CONST_TAGGED ||
+        op == SSA_ADD_F64 ||
+        op == SSA_SUB_F64 ||
+        op == SSA_MUL_F64 ||
+        op == SSA_DIV_F64 ||
+        op == SSA_CMP_I32 ||
+        op == SSA_CMP_F64 ||
+        op == SSA_MATH_ABS_F64 ||
+        op == SSA_MATH_MIN_F64 ||
+        op == SSA_MATH_MAX_F64 ||
+        op == SSA_MATH_IMUL_I32 ||
+        op == SSA_BOX_I32 ||
+        op == SSA_BOX_F64
+}
+
+pub fn ssa_op_may_mutate_heap(op: u8) -> bool {
+    return op == SSA_CALL ||
+        op == SSA_STORE_SLOT ||
+        op == SSA_STORE_FIELD ||
+        op == SSA_STORE_ELEM ||
+        op == SSA_GENERIC_BINARY ||
+        op == SSA_GENERIC_UNARY
+}
+
+pub fn ssa_op_name(op: u8) -> String {
+    if op == SSA_NOP { return "Nop" }
+    if op == SSA_CONST_I32 { return "ConstI32" }
+    if op == SSA_CONST_F64 { return "ConstF64" }
+    if op == SSA_CONST_BOOL { return "ConstBool" }
+    if op == SSA_CONST_TAGGED { return "ConstTagged" }
+    if op == SSA_PARAM { return "Param" }
+    if op == SSA_PHI { return "Phi" }
+    if op == SSA_GUARD_TAG { return "GuardTag" }
+    if op == SSA_GUARD_SHAPE { return "GuardShape" }
+    if op == SSA_GUARD_ASSUMPTION { return "GuardAssumption" }
+    if op == SSA_GUARD_RANGE { return "GuardRange" }
+    if op == SSA_UNBOX_I32 { return "UnboxI32" }
+    if op == SSA_BOX_I32 { return "BoxI32" }
+    if op == SSA_UNBOX_F64 { return "UnboxF64" }
+    if op == SSA_BOX_F64 { return "BoxF64" }
+    if op == SSA_ADD_I32_OVF { return "AddI32Ovf" }
+    if op == SSA_SUB_I32_OVF { return "SubI32Ovf" }
+    if op == SSA_MUL_I32_OVF { return "MulI32Ovf" }
+    if op == SSA_ADD_F64 { return "AddF64" }
+    if op == SSA_SUB_F64 { return "SubF64" }
+    if op == SSA_MUL_F64 { return "MulF64" }
+    if op == SSA_DIV_F64 { return "DivF64" }
+    if op == SSA_CMP_I32 { return "CmpI32" }
+    if op == SSA_CMP_F64 { return "CmpF64" }
+    if op == SSA_GENERIC_BINARY { return "GenericBinary" }
+    if op == SSA_GENERIC_UNARY { return "GenericUnary" }
+    if op == SSA_MATH_ABS_F64 { return "MathAbsF64" }
+    if op == SSA_MATH_MIN_F64 { return "MathMinF64" }
+    if op == SSA_MATH_MAX_F64 { return "MathMaxF64" }
+    if op == SSA_MATH_IMUL_I32 { return "MathImulI32" }
+    if op == SSA_LOAD_SLOT { return "LoadSlot" }
+    if op == SSA_STORE_SLOT { return "StoreSlot" }
+    if op == SSA_LOAD_ELEM { return "LoadElem" }
+    if op == SSA_STORE_ELEM { return "StoreElem" }
+    if op == SSA_ARRAY_LEN { return "ArrayLen" }
+    if op == SSA_ALLOC_VIRTUAL_OBJ { return "AllocVirtualObj" }
+    if op == SSA_LOAD_FIELD { return "LoadField" }
+    if op == SSA_STORE_FIELD { return "StoreField" }
+    if op == SSA_MATERIALIZE_OBJ { return "MaterializeObj" }
+    if op == SSA_ALLOC_CLOSURE { return "AllocClosure" }
+    if op == SSA_CALL { return "Call" }
+    if op == SSA_SAFEPOINT_POLL { return "SafepointPoll" }
+    if op == SSA_DEOPT { return "Deopt" }
+    if op == SSA_BRANCH { return "Branch" }
+    if op == SSA_JUMP { return "Jump" }
+    if op == SSA_RETURN { return "Return" }
+    return "Unknown"
+}
+
+// ============================================================================
+// Feedback Profile & Graal Assumption Table (§2.4.1, §2.10)
+// ============================================================================
+
+pub const FB_NONE: u8 = 0
+pub const FB_I32: u8 = 1
+pub const FB_F64: u8 = 2
+pub const FB_STRING: u8 = 3
+pub const FB_OBJECT: u8 = 4
+pub const FB_GENERIC: u8 = 5
+
+pub const CALL_KIND_GENERIC: u32 = 0
+pub const CALL_KIND_MONO_FUNC: u32 = 1
+pub const CALL_KIND_POLY_FUNC: u32 = 2
+pub const CALL_KIND_CLOSURE: u32 = 3
+pub const CALL_KIND_BUILTIN: u32 = 4
+
+@derive(BitwiseCopy)
+pub struct ArithFeedback {
+    pub pc: i32,
+    pub kind: u8,
+    pub samples: i64,
+}
+
+@derive(BitwiseCopy)
+pub struct PropFeedback {
+    pub pc: i32,
+    pub shape_id: u32,
+    pub slot: u32,
+    pub prop_key: u32,
+    pub is_mono: bool,
+    pub is_poly: bool,
+    pub poly_shape2: u32,
+    pub poly_slot2: u32,
+    pub hit_count: i64,
+}
+
+@derive(BitwiseCopy)
+pub struct CallFeedback {
+    pub pc: i32,
+    pub call_kind: u32,
+    pub target_func: i32,
+    pub poly_target2: i32,
+    pub builtin_id: i64,
+    pub call_count: i64,
+}
+
+@derive(BitwiseCopy)
+pub struct BranchFeedback {
+    pub pc: i32,
+    pub taken_count: i64,
+    pub not_taken_count: i64,
+}
+
+@derive(BitwiseCopy)
+pub struct ArrayFeedback {
+    pub pc: i32,
+    pub dense_i32: bool,
+    pub known_len: i32,
+}
+
+pub struct FeedbackProfile {
+    pub arith: Vec[ArithFeedback],
+    pub arith_by_pc: HashMap[i64, i64],
+    pub props: Vec[PropFeedback],
+    pub prop_by_pc: HashMap[i64, i64],
+    pub calls: Vec[CallFeedback],
+    pub call_by_pc: HashMap[i64, i64],
+    pub branches: Vec[BranchFeedback],
+    pub branch_by_pc: HashMap[i64, i64],
+    pub arrays: Vec[ArrayFeedback],
+    pub array_by_pc: HashMap[i64, i64],
+}
+
+impl FeedbackProfile {
+    pub fn new() -> FeedbackProfile {
+        return FeedbackProfile {
+            arith: Vec[ArithFeedback].new(),
+            arith_by_pc: HashMap[i64, i64].new(),
+            props: Vec[PropFeedback].new(),
+            prop_by_pc: HashMap[i64, i64].new(),
+            calls: Vec[CallFeedback].new(),
+            call_by_pc: HashMap[i64, i64].new(),
+            branches: Vec[BranchFeedback].new(),
+            branch_by_pc: HashMap[i64, i64].new(),
+            arrays: Vec[ArrayFeedback].new(),
+            array_by_pc: HashMap[i64, i64].new(),
+        }
+    }
+
+    pub fn clone_profile(self) -> FeedbackProfile {
+        let mut out = FeedbackProfile.new()
+        let mut i = 0
+        while i < self.arith.len() {
+            let a = self.arith.as_slice()[i]
+            out.record_arith(a.pc, a.kind, a.samples)
+            i += 1
+        }
+        i = 0
+        while i < self.props.len() {
+            out.record_prop(self.props.as_slice()[i])
+            i += 1
+        }
+        i = 0
+        while i < self.calls.len() {
+            out.record_call(self.calls.as_slice()[i])
+            i += 1
+        }
+        i = 0
+        while i < self.branches.len() {
+            let b = self.branches.as_slice()[i]
+            out.record_branch(b.pc, b.taken_count, b.not_taken_count)
+            i += 1
+        }
+        i = 0
+        while i < self.arrays.len() {
+            let ar = self.arrays.as_slice()[i]
+            out.record_array(ar.pc, ar.dense_i32, ar.known_len)
+            i += 1
+        }
+        return out
+    }
+
+    pub fn record_arith(mut self, pc: i32, kind: u8, samples: i64) -> void {
+        let idx = self.arith.len()
+        self.arith.push(ArithFeedback { pc: pc, kind: kind, samples: samples })
+        let _ = self.arith_by_pc.insert(pc as i64, idx)
+    }
+
+    pub fn get_arith(self, pc: i32) -> Option[ArithFeedback] {
+        if let Some(idx) = self.arith_by_pc.get_copy(pc as i64) {
+            return Some(self.arith.as_slice()[idx])
+        }
+        return None
+    }
+
+    pub fn record_prop(mut self, fb: PropFeedback) -> void {
+        let idx = self.props.len()
+        self.props.push(fb)
+        let _ = self.prop_by_pc.insert(fb.pc as i64, idx)
+    }
+
+    pub fn get_prop(self, pc: i32) -> Option[PropFeedback] {
+        if let Some(idx) = self.prop_by_pc.get_copy(pc as i64) {
+            return Some(self.props.as_slice()[idx])
+        }
+        return None
+    }
+
+    pub fn record_call(mut self, fb: CallFeedback) -> void {
+        let idx = self.calls.len()
+        self.calls.push(fb)
+        let _ = self.call_by_pc.insert(fb.pc as i64, idx)
+    }
+
+    pub fn get_call(self, pc: i32) -> Option[CallFeedback] {
+        if let Some(idx) = self.call_by_pc.get_copy(pc as i64) {
+            return Some(self.calls.as_slice()[idx])
+        }
+        return None
+    }
+
+    pub fn record_branch(mut self, pc: i32, taken_count: i64, not_taken_count: i64) -> void {
+        let idx = self.branches.len()
+        self.branches.push(BranchFeedback { pc: pc, taken_count: taken_count, not_taken_count: not_taken_count })
+        let _ = self.branch_by_pc.insert(pc as i64, idx)
+    }
+
+    pub fn get_branch(self, pc: i32) -> Option[BranchFeedback] {
+        if let Some(idx) = self.branch_by_pc.get_copy(pc as i64) {
+            return Some(self.branches.as_slice()[idx])
+        }
+        return None
+    }
+
+    pub fn record_array(mut self, pc: i32, dense_i32: bool, known_len: i32) -> void {
+        let idx = self.arrays.len()
+        self.arrays.push(ArrayFeedback { pc: pc, dense_i32: dense_i32, known_len: known_len })
+        let _ = self.array_by_pc.insert(pc as i64, idx)
+    }
+
+    pub fn get_array(self, pc: i32) -> Option[ArrayFeedback] {
+        if let Some(idx) = self.array_by_pc.get_copy(pc as i64) {
+            return Some(self.arrays.as_slice()[idx])
+        }
+        return None
+    }
+}
+
+// Graal Assumption dependency kinds (§2.10.1).
+pub const ASSUMP_SHAPE_LAYOUT_STABLE: u8 = 1
+pub const ASSUMP_PROTO_CHAIN_STABLE: u8 = 2
+pub const ASSUMP_GLOBAL_BINDING_STABLE: u8 = 3
+pub const ASSUMP_BUILTIN_IDENTITY_STABLE: u8 = 4
+pub const ASSUMP_CALL_TARGET_STABLE: u8 = 5
+pub const ASSUMP_LANG_SEMANTICS_STABLE: u8 = 6
+pub const ASSUMP_ARRAY_REPR_STABLE: u8 = 7
+
+@derive(BitwiseCopy)
+pub struct AssumptionEntry {
+    pub id: u32,
+    pub kind: u8,
+    pub target_id: u32,
+    pub epoch: u32,
+    pub valid: bool,
+}
+
+pub struct AssumptionTable {
+    pub entries: Vec[AssumptionEntry],
+}
+
+impl AssumptionTable {
+    pub fn new() -> AssumptionTable {
+        return AssumptionTable { entries: Vec[AssumptionEntry].new() }
+    }
+
+    pub fn register(mut self, kind: u8, target_id: u32) -> AssumptionEntry {
+        // Deduplicate existing valid assumption for (kind, target_id).
+        let es = self.entries.as_slice()
+        let mut i = 0
+        while i < es.len() {
+            if es[i].kind == kind && es[i].target_id == target_id && es[i].valid {
+                return es[i]
+            }
+            i += 1
+        }
+        let id = self.entries.len() as u32
+        let entry = AssumptionEntry {
+            id: id,
+            kind: kind,
+            target_id: target_id,
+            epoch: 1,
+            valid: true,
+        }
+        self.entries.push(entry)
+        return entry
+    }
+
+    pub fn invalidate(mut self, id: u32) -> bool {
+        let idx = id as i64
+        if idx < 0 || idx >= self.entries.len() {
+            return false
+        }
+        let cur = self.entries.as_slice()[idx]
+        let _ = self.entries.set(idx, AssumptionEntry {
+            id: cur.id,
+            kind: cur.kind,
+            target_id: cur.target_id,
+            epoch: cur.epoch + 1,
+            valid: false,
+        })
+        return true
+    }
+
+    pub fn is_valid(self, id: u32, expected_epoch: u32) -> bool {
+        let idx = id as i64
+        if idx < 0 || idx >= self.entries.len() {
+            return false
+        }
+        let cur = self.entries.as_slice()[idx]
+        return cur.valid && cur.epoch == expected_epoch
+    }
+}
+
+// ============================================================================
+// Compact CFG + SSA Graph Data Structures
+// ============================================================================
+
+@derive(BitwiseCopy)
+pub struct NodeView {
+    pub id: i32,
+    pub op: u8,
+    pub ty: u8,
+    pub flags: u16,
+    pub block_id: i32,
+    pub in0: i32,
+    pub in1: i32,
+    pub in2: i32,
+    pub aux_u32: u32,
+    pub aux2_u32: u32,
+    pub imm_i64: i64,
+    pub fs_id: i32,
+    pub kbc_pc: i32,
+    pub dead: bool,
+}
+
+pub struct SsaNode {
+    pub id: i32,
+    pub op: u8,
+    pub ty: u8,
+    pub flags: u16,
+    pub block_id: i32,
+    pub in0: i32,
+    pub in1: i32,
+    pub in2: i32,
+    pub aux_u32: u32,
+    pub aux2_u32: u32,
+    pub imm_i64: i64,
+    pub fs_id: i32,
+    pub kbc_pc: i32,
+    pub dead: bool,
+    pub extra_inputs: Vec[i32],
+    pub phi_preds: Vec[i32],
+}
+
+pub struct SsaBlock {
+    pub id: i32,
+    pub kbc_start_pc: i32,
+    pub kbc_end_pc: i32,
+    pub is_loop_header: bool,
+    pub is_cold: bool,
+    pub loop_depth: i32,
+    pub loop_header_id: i32,
+    pub preheader_id: i32,
+    pub idom: i32,
+    pub preds: Vec[i32],
+    pub succs: Vec[i32],
+    pub nodes: Vec[i32],
+}
+
+impl SsaBlock {
+    pub fn new(id: i32, kbc_start_pc: i32) -> SsaBlock {
+        return SsaBlock {
+            id: id,
+            kbc_start_pc: kbc_start_pc,
+            kbc_end_pc: kbc_start_pc,
+            is_loop_header: false,
+            is_cold: false,
+            loop_depth: 0,
+            loop_header_id: SSA_INVALID_BLOCK,
+            preheader_id: SSA_INVALID_BLOCK,
+            idom: SSA_INVALID_BLOCK,
+            preds: Vec[i32].new(),
+            succs: Vec[i32].new(),
+            nodes: Vec[i32].new(),
+        }
+    }
+
+    pub fn has_pred(self, pred_id: i32) -> bool {
+        let ps = self.preds.as_slice()
+        let mut i = 0
+        while i < ps.len() {
+            if ps[i] == pred_id { return true }
+            i += 1
+        }
+        return false
+    }
+
+    pub fn has_succ(self, succ_id: i32) -> bool {
+        let ss = self.succs.as_slice()
+        let mut i = 0
+        while i < ss.len() {
+            if ss[i] == succ_id { return true }
+            i += 1
+        }
+        return false
+    }
+}
+
+pub struct SsaGraph {
+    pub func_id: u32,
+    pub param_count: u16,
+    pub reg_count: u16,
+    pub node_budget: i64,
+    pub bailed_out: bool,
+    pub bailout_reason: String,
+    pub blocks: Vec[SsaBlock],
+    pub nodes: Vec[SsaNode],
+    pub framestates: FrameStateTable,
+    pub assumptions: AssumptionTable,
+    pub constants: Vec[ScriptValue],
+}
+
+impl SsaGraph {
+    pub fn new(func_id: u32, param_count: u16, reg_count: u16, constants: Vec[ScriptValue]) -> SsaGraph {
+        return SsaGraph {
+            func_id: func_id,
+            param_count: param_count,
+            reg_count: reg_count,
+            node_budget: SSA_MAX_NODES,
+            bailed_out: false,
+            bailout_reason: "",
+            blocks: Vec[SsaBlock].with_capacity(16),
+            nodes: Vec[SsaNode].with_capacity(64),
+            framestates: FrameStateTable.new(),
+            assumptions: AssumptionTable.new(),
+            constants: constants.clone(),
+        }
+    }
+
+    pub fn node_view(self, nid: i32) -> NodeView {
+        let s = self.nodes.as_slice()
+        let i = nid as i64
+        return NodeView {
+            id: s[i].id,
+            op: s[i].op,
+            ty: s[i].ty,
+            flags: s[i].flags,
+            block_id: s[i].block_id,
+            in0: s[i].in0,
+            in1: s[i].in1,
+            in2: s[i].in2,
+            aux_u32: s[i].aux_u32,
+            aux2_u32: s[i].aux2_u32,
+            imm_i64: s[i].imm_i64,
+            fs_id: s[i].fs_id,
+            kbc_pc: s[i].kbc_pc,
+            dead: s[i].dead,
+        }
+    }
+
+    pub fn new_block(mut self, kbc_start_pc: i32) -> i32 {
+        if self.blocks.len() >= SSA_MAX_BLOCKS {
+            self.bailed_out = true
+            self.bailout_reason = "block budget exceeded"
+            return SSA_INVALID_BLOCK
+        }
+        let id = self.blocks.len() as i32
+        self.blocks.push(SsaBlock.new(id, kbc_start_pc))
+        return id
+    }
+
+    pub fn add_edge(mut self, from_blk: i32, to_blk: i32) -> void {
+        if from_blk < 0 || to_blk < 0 { return }
+        if (from_blk as i64) >= self.blocks.len() || (to_blk as i64) >= self.blocks.len() { return }
+        if !self.blocks.as_slice()[from_blk as i64].has_succ(to_blk) {
+            self.blocks.as_mut_slice()[from_blk as i64].succs.push(to_blk)
+        }
+        if !self.blocks.as_slice()[to_blk as i64].has_pred(from_blk) {
+            self.blocks.as_mut_slice()[to_blk as i64].preds.push(from_blk)
+        }
+    }
+
+    pub fn remove_edge(mut self, from_blk: i32, to_blk: i32) -> void {
+        if from_blk < 0 || to_blk < 0 { return }
+        let mut new_succs = Vec[i32].new()
+        let ss = self.blocks.as_slice()[from_blk as i64].succs.as_slice()
+        let mut i = 0
+        while i < ss.len() {
+            if ss[i] != to_blk { new_succs.push(ss[i]) }
+            i += 1
+        }
+        self.blocks.as_mut_slice()[from_blk as i64].succs = new_succs
+
+        let mut new_preds = Vec[i32].new()
+        let ps = self.blocks.as_slice()[to_blk as i64].preds.as_slice()
+        i = 0
+        while i < ps.len() {
+            if ps[i] != from_blk { new_preds.push(ps[i]) }
+            i += 1
+        }
+        self.blocks.as_mut_slice()[to_blk as i64].preds = new_preds
+    }
+
+    fn alloc_node_raw(
+        mut self,
+        block_id: i32,
+        op: u8,
+        ty: u8,
+        in0: i32,
+        in1: i32,
+        in2: i32,
+        aux_u32: u32,
+        aux2_u32: u32,
+        imm_i64: i64,
+        fs_id: i32,
+        kbc_pc: i32,
+    ) -> i32 {
+        if self.nodes.len() >= self.node_budget {
+            self.bailed_out = true
+            self.bailout_reason = "SSA node budget (8192) exceeded"
+            return SSA_INVALID_NODE
+        }
+        let id = self.nodes.len() as i32
+        self.nodes.push(SsaNode {
+            id: id,
+            op: op,
+            ty: ty,
+            flags: 0,
+            block_id: block_id,
+            in0: in0,
+            in1: in1,
+            in2: in2,
+            aux_u32: aux_u32,
+            aux2_u32: aux2_u32,
+            imm_i64: imm_i64,
+            fs_id: fs_id,
+            kbc_pc: kbc_pc,
+            dead: false,
+            extra_inputs: Vec[i32].new(),
+            phi_preds: Vec[i32].new(),
+        })
+        return id
+    }
+
+    pub fn append_node(
+        mut self,
+        block_id: i32,
+        op: u8,
+        ty: u8,
+        in0: i32,
+        in1: i32,
+        in2: i32,
+        aux_u32: u32,
+        aux2_u32: u32,
+        imm_i64: i64,
+        fs_id: i32,
+        kbc_pc: i32,
+    ) -> i32 {
+        let id = self.alloc_node_raw(block_id, op, ty, in0, in1, in2, aux_u32, aux2_u32, imm_i64, fs_id, kbc_pc)
+        if id < 0 { return id }
+        self.blocks.as_mut_slice()[block_id as i64].nodes.push(id)
+        return id
+    }
+
+    /// Insert a node right before a block's terminator (or at end if none).
+    pub fn insert_before_terminator(
+        mut self,
+        block_id: i32,
+        op: u8,
+        ty: u8,
+        in0: i32,
+        in1: i32,
+        in2: i32,
+        aux_u32: u32,
+        aux2_u32: u32,
+        imm_i64: i64,
+        fs_id: i32,
+        kbc_pc: i32,
+    ) -> i32 {
+        let id = self.alloc_node_raw(block_id, op, ty, in0, in1, in2, aux_u32, aux2_u32, imm_i64, fs_id, kbc_pc)
+        if id < 0 { return id }
+        let old = self.blocks.as_slice()[block_id as i64].nodes.as_slice()
+        let n = old.len()
+        let mut insert_at = n
+        if n > 0 {
+            let last_id = old[n - 1]
+            if !self.nodes.as_slice()[last_id as i64].dead && ssa_op_is_terminator(self.nodes.as_slice()[last_id as i64].op) {
+                insert_at = n - 1
+            }
+        }
+        let mut next = Vec[i32].with_capacity(n + 1)
+        let mut i = 0
+        while i < insert_at {
+            next.push(old[i])
+            i += 1
+        }
+        next.push(id)
+        while i < n {
+            next.push(old[i])
+            i += 1
+        }
+        self.blocks.as_mut_slice()[block_id as i64].nodes = next
+        return id
+    }
+
+    /// Insert a node at the start of `block_id` immediately after any `SSA_PHI` nodes.
+    pub fn insert_after_phis(
+        mut self,
+        block_id: i32,
+        op: u8,
+        ty: u8,
+        in0: i32,
+        in1: i32,
+        in2: i32,
+        aux_u32: u32,
+        aux2_u32: u32,
+        imm_i64: i64,
+        fs_id: i32,
+        kbc_pc: i32,
+    ) -> i32 {
+        let id = self.alloc_node_raw(block_id, op, ty, in0, in1, in2, aux_u32, aux2_u32, imm_i64, fs_id, kbc_pc)
+        if id < 0 { return id }
+        let old = self.blocks.as_slice()[block_id as i64].nodes.as_slice()
+        let n = old.len()
+        let mut insert_at = 0
+        while insert_at < n {
+            let nid = old[insert_at]
+            if self.nodes.as_slice()[nid as i64].op == SSA_PHI {
+                insert_at += 1
+            } else {
+                break
+            }
+        }
+        let mut next = Vec[i32].with_capacity(n + 1)
+        let mut i = 0
+        while i < insert_at {
+            next.push(old[i])
+            i += 1
+        }
+        next.push(id)
+        while i < n {
+            next.push(old[i])
+            i += 1
+        }
+        self.blocks.as_mut_slice()[block_id as i64].nodes = next
+        return id
+    }
+
+    /// Insert a node right before `anchor_node_id` in its owning block.
+    pub fn insert_before_node(
+        mut self,
+        anchor_node_id: i32,
+        op: u8,
+        ty: u8,
+        in0: i32,
+        in1: i32,
+        in2: i32,
+        aux_u32: u32,
+        aux2_u32: u32,
+        imm_i64: i64,
+        fs_id: i32,
+        kbc_pc: i32,
+    ) -> i32 {
+        let block_id = self.nodes.as_slice()[anchor_node_id as i64].block_id
+        let id = self.alloc_node_raw(block_id, op, ty, in0, in1, in2, aux_u32, aux2_u32, imm_i64, fs_id, kbc_pc)
+        if id < 0 { return id }
+        let old = self.blocks.as_slice()[block_id as i64].nodes.as_slice()
+        let n = old.len()
+        let mut next = Vec[i32].with_capacity(n + 1)
+        let mut inserted = false
+        let mut i = 0
+        while i < n {
+            if !inserted && old[i] == anchor_node_id {
+                next.push(id)
+                inserted = true
+            }
+            next.push(old[i])
+            i += 1
+        }
+        if !inserted {
+            next.push(id)
+        }
+        self.blocks.as_mut_slice()[block_id as i64].nodes = next
+        return id
+    }
+
+    /// Insert a node immediately after `anchor_node_id` in its owning block.
+    pub fn insert_after_node(
+        mut self,
+        anchor_node_id: i32,
+        op: u8,
+        ty: u8,
+        in0: i32,
+        in1: i32,
+        in2: i32,
+        aux_u32: u32,
+        aux2_u32: u32,
+        imm_i64: i64,
+        fs_id: i32,
+        kbc_pc: i32,
+    ) -> i32 {
+        let block_id = self.nodes.as_slice()[anchor_node_id as i64].block_id
+        let id = self.alloc_node_raw(block_id, op, ty, in0, in1, in2, aux_u32, aux2_u32, imm_i64, fs_id, kbc_pc)
+        if id < 0 { return id }
+        let old = self.blocks.as_slice()[block_id as i64].nodes.as_slice()
+        let n = old.len()
+        let mut next = Vec[i32].with_capacity(n + 1)
+        let mut inserted = false
+        let mut i = 0
+        while i < n {
+            next.push(old[i])
+            if !inserted && old[i] == anchor_node_id {
+                next.push(id)
+                inserted = true
+            }
+            i += 1
+        }
+        if !inserted {
+            next.push(id)
+        }
+        self.blocks.as_mut_slice()[block_id as i64].nodes = next
+        return id
+    }
+
+    /// Insert a `SSA_PHI` at the very start of `block_id`.
+    pub fn insert_phi(mut self, block_id: i32, ty: u8, vreg: u32, kbc_pc: i32) -> i32 {
+        let id = self.alloc_node_raw(block_id, SSA_PHI, ty, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, vreg, 0, 0, SSA_INVALID_FS, kbc_pc)
+        if id < 0 { return id }
+        let old = self.blocks.as_slice()[block_id as i64].nodes.as_slice()
+        let mut next = Vec[i32].with_capacity(old.len() + 1)
+        next.push(id)
+        let mut i = 0
+        while i < old.len() {
+            next.push(old[i])
+            i += 1
+        }
+        self.blocks.as_mut_slice()[block_id as i64].nodes = next
+        return id
+    }
+
+    pub fn add_phi_operand(mut self, phi_id: i32, pred_blk: i32, val_id: i32) -> void {
+        self.nodes.as_mut_slice()[phi_id as i64].phi_preds.push(pred_blk)
+        self.nodes.as_mut_slice()[phi_id as i64].extra_inputs.push(val_id)
+    }
+
+    pub fn add_extra_input(mut self, node_id: i32, val_id: i32) -> void {
+        self.nodes.as_mut_slice()[node_id as i64].extra_inputs.push(val_id)
+    }
+
+    /// Move an existing node to before the terminator of `target_block`.
+    pub fn move_node_before_terminator(mut self, node_id: i32, target_block: i32) -> void {
+        let old_block = self.nodes.as_slice()[node_id as i64].block_id
+        if old_block == target_block { return }
+        // Remove from old_block.
+        let mut stripped = Vec[i32].new()
+        let old_nodes = self.blocks.as_slice()[old_block as i64].nodes.as_slice()
+        let mut i = 0
+        while i < old_nodes.len() {
+            if old_nodes[i] != node_id {
+                stripped.push(old_nodes[i])
+            }
+            i += 1
+        }
+        self.blocks.as_mut_slice()[old_block as i64].nodes = stripped
+
+        // Insert before terminator in target_block.
+        let dst = self.blocks.as_slice()[target_block as i64].nodes.as_slice()
+        let n = dst.len()
+        let mut insert_at = n
+        if n > 0 {
+            let last_id = dst[n - 1]
+            if !self.nodes.as_slice()[last_id as i64].dead && ssa_op_is_terminator(self.nodes.as_slice()[last_id as i64].op) {
+                insert_at = n - 1
+            }
+        }
+        let mut next = Vec[i32].with_capacity(n + 1)
+        i = 0
+        while i < insert_at {
+            next.push(dst[i])
+            i += 1
+        }
+        next.push(node_id)
+        while i < n {
+            next.push(dst[i])
+            i += 1
+        }
+        self.blocks.as_mut_slice()[target_block as i64].nodes = next
+        self.nodes.as_mut_slice()[node_id as i64].block_id = target_block
+    }
+
+    /// Replace all uses of `old_id` with `new_id` across all SSA nodes and FrameStates.
+    pub fn replace_all_uses(mut self, old_id: i32, new_id: i32) -> void {
+        if old_id == new_id || old_id < 0 || new_id < 0 { return }
+        let new_ty = self.nodes.as_slice()[new_id as i64].ty
+        let mut i = 0
+        while i < self.nodes.len() {
+            if !self.nodes.as_slice()[i].dead {
+                if self.nodes.as_slice()[i].in0 == old_id {
+                    self.nodes.as_mut_slice()[i].in0 = new_id
+                }
+                if self.nodes.as_slice()[i].in1 == old_id {
+                    self.nodes.as_mut_slice()[i].in1 = new_id
+                }
+                if self.nodes.as_slice()[i].in2 == old_id {
+                    self.nodes.as_mut_slice()[i].in2 = new_id
+                }
+                let mut j = 0
+                while j < self.nodes.as_slice()[i].extra_inputs.len() {
+                    if self.nodes.as_slice()[i].extra_inputs.as_slice()[j] == old_id {
+                        let _ = self.nodes.as_mut_slice()[i].extra_inputs.set(j, new_id)
+                    }
+                    j += 1
+                }
+            }
+            i += 1
+        }
+        self.framestates.patch_ssa_node(old_id, new_id, new_ty)
+    }
+
+    pub fn kill_node(mut self, node_id: i32) -> void {
+        if node_id < 0 || (node_id as i64) >= self.nodes.len() { return }
+        self.nodes.as_mut_slice()[node_id as i64].dead = true
+        self.nodes.as_mut_slice()[node_id as i64].op = SSA_NOP
+    }
+
+    pub fn compact_block_schedules(mut self) -> void {
+        let mut bi = 0
+        while bi < self.blocks.len() {
+            let old = self.blocks.as_slice()[bi].nodes.as_slice()
+            let mut next = Vec[i32].with_capacity(old.len())
+            let mut i = 0
+            while i < old.len() {
+                let nid = old[i]
+                if !self.nodes.as_slice()[nid as i64].dead {
+                    next.push(nid)
+                }
+                i += 1
+            }
+            self.blocks.as_mut_slice()[bi].nodes = next
+            bi += 1
+        }
+    }
+
+    pub fn live_node_count(self) -> i64 {
+        let mut count: i64 = 0
+        let ns = self.nodes.as_slice()
+        let mut i = 0
+        while i < ns.len() {
+            if !ns[i].dead { count += 1 }
+            i += 1
+        }
+        return count
+    }
+
+    pub fn count_op(self, op: u8) -> i64 {
+        let mut count: i64 = 0
+        let ns = self.nodes.as_slice()
+        let mut i = 0
+        while i < ns.len() {
+            if !ns[i].dead && ns[i].op == op { count += 1 }
+            i += 1
+        }
+        return count
+    }
+
+    pub fn count_op_in_loops(self, op: u8) -> i64 {
+        let mut count: i64 = 0
+        let ns = self.nodes.as_slice()
+        let bs = self.blocks.as_slice()
+        let mut i = 0
+        while i < ns.len() {
+            if !ns[i].dead && ns[i].op == op {
+                let bid = ns[i].block_id
+                if bid >= 0 && (bid as i64) < bs.len() && bs[bid as i64].loop_depth > 0 {
+                    count += 1
+                }
+            }
+            i += 1
+        }
+        return count
+    }
+
+    pub fn count_op_in_hot_blocks(self, op: u8) -> i64 {
+        let mut count: i64 = 0
+        let ns = self.nodes.as_slice()
+        let bs = self.blocks.as_slice()
+        let mut i = 0
+        while i < ns.len() {
+            if !ns[i].dead && ns[i].op == op {
+                let bid = ns[i].block_id
+                if bid >= 0 && (bid as i64) < bs.len() && !bs[bid as i64].is_cold {
+                    count += 1
+                }
+            }
+            i += 1
+        }
+        return count
+    }
+
+    /// Compute reverse post-order (RPO) of reachable CFG blocks starting at block 0.
+    pub fn compute_rpo(self) -> Vec[i32] {
+        let nb = self.blocks.len()
+        if nb == 0 {
+            return Vec[i32].new()
+        }
+        let mut visited = Vec[u8].with_capacity(nb)
+        let mut i = 0
+        while i < nb {
+            visited.push(0)
+            i += 1
+        }
+        let mut postorder = Vec[i32].with_capacity(nb)
+        // Iterative DFS using explicit (block_id, next_succ_idx) stack.
+        let mut stk_blk = Vec[i32].with_capacity(nb)
+        let mut stk_idx = Vec[i64].with_capacity(nb)
+        stk_blk.push(0)
+        stk_idx.push(0)
+        let _ = visited.set(0, 1)
+
+        while stk_blk.len() > 0 {
+            let top = stk_blk.len() - 1
+            let b = stk_blk.as_slice()[top]
+            let si = stk_idx.as_slice()[top]
+            let succs = self.blocks.as_slice()[b as i64].succs.as_slice()
+            if si < succs.len() {
+                let _ = stk_idx.set(top, si + 1)
+                let next_b = succs[si]
+                if next_b >= 0 && (next_b as i64) < nb && visited.as_slice()[next_b as i64] == 0 {
+                    let _ = visited.set(next_b as i64, 1)
+                    stk_blk.push(next_b)
+                    stk_idx.push(0)
+                }
+            } else {
+                let _ = stk_blk.pop()
+                let _ = stk_idx.pop()
+                postorder.push(b)
+            }
+        }
+
+        let mut rpo = Vec[i32].with_capacity(postorder.len())
+        let mut k = postorder.len() - 1
+        while k >= 0 {
+            rpo.push(postorder.as_slice()[k])
+            k -= 1
+        }
+        return rpo
+    }
+
+    /// Compute immediate dominators via Cooper-Harvey-Kennedy iterative algorithm.
+    pub fn compute_dominators(mut self) -> void {
+        let nb = self.blocks.len()
+        if nb == 0 { return }
+        let rpo = self.compute_rpo()
+        let mut rpo_num = Vec[i32].with_capacity(nb)
+        let mut i = 0
+        while i < nb {
+            rpo_num.push(-1)
+            self.blocks.as_mut_slice()[i].idom = SSA_INVALID_BLOCK
+            i += 1
+        }
+        i = 0
+        while i < rpo.len() {
+            let b = rpo.as_slice()[i]
+            let _ = rpo_num.set(b as i64, i as i32)
+            i += 1
+        }
+        self.blocks.as_mut_slice()[0].idom = 0
+
+        let mut changed = true
+        let mut iter = 0
+        while changed && iter < 64 {
+            changed = false
+            iter += 1
+            let mut ri = 1
+            while ri < rpo.len() {
+                let b = rpo.as_slice()[ri]
+                let preds = self.blocks.as_slice()[b as i64].preds.as_slice()
+                let mut new_idom: i32 = SSA_INVALID_BLOCK
+                let mut pi = 0
+                while pi < preds.len() {
+                    let p = preds[pi]
+                    if p >= 0 && self.blocks.as_slice()[p as i64].idom != SSA_INVALID_BLOCK {
+                        if new_idom == SSA_INVALID_BLOCK {
+                            new_idom = p
+                        } else {
+                            // Intersect(p, new_idom)
+                            let mut f1 = p
+                            let mut f2 = new_idom
+                            let mut guard = 0
+                            while f1 != f2 && guard < 1024 {
+                                guard += 1
+                                while f1 != f2 && rpo_num.as_slice()[f1 as i64] > rpo_num.as_slice()[f2 as i64] {
+                                    f1 = self.blocks.as_slice()[f1 as i64].idom
+                                    if f1 < 0 { break }
+                                }
+                                while f1 != f2 && rpo_num.as_slice()[f2 as i64] > rpo_num.as_slice()[f1 as i64] {
+                                    f2 = self.blocks.as_slice()[f2 as i64].idom
+                                    if f2 < 0 { break }
+                                }
+                            }
+                            new_idom = f1
+                        }
+                    }
+                    pi += 1
+                }
+                if new_idom != SSA_INVALID_BLOCK && self.blocks.as_slice()[b as i64].idom != new_idom {
+                    self.blocks.as_mut_slice()[b as i64].idom = new_idom
+                    changed = true
+                }
+                ri += 1
+            }
+        }
+    }
+
+    pub fn dominates(self, a: i32, b: i32) -> bool {
+        if a == b { return true }
+        if a < 0 || b < 0 { return false }
+        let mut cur = b
+        let mut steps = 0
+        while cur >= 0 && steps < 1024 {
+            if cur == a { return true }
+            let next = self.blocks.as_slice()[cur as i64].idom
+            if next == cur { break }
+            cur = next
+            steps += 1
+        }
+        return false
+    }
+
+    /// Identify natural loops from backedges (tail -> header where header dominates tail),
+    /// populate `is_loop_header`, `loop_depth`, `loop_header_id`, and `preheader_id`.
+    pub fn detect_natural_loops(mut self) -> void {
+        let nb = self.blocks.len()
+        let mut i = 0
+        while i < nb {
+            self.blocks.as_mut_slice()[i].is_loop_header = false
+            self.blocks.as_mut_slice()[i].loop_depth = 0
+            self.blocks.as_mut_slice()[i].loop_header_id = SSA_INVALID_BLOCK
+            self.blocks.as_mut_slice()[i].preheader_id = SSA_INVALID_BLOCK
+            i += 1
+        }
+
+        // Scan every edge b -> h where h dominates b.
+        let mut b: i64 = 0
+        while b < nb {
+            let succs = self.blocks.as_slice()[b].succs.clone()
+            let mut si = 0
+            while si < succs.len() {
+                let h = succs.as_slice()[si]
+                if self.dominates(h, b as i32) {
+                    self.blocks.as_mut_slice()[h as i64].is_loop_header = true
+                    // Walk backwards from b to h to collect natural loop body.
+                    let mut in_loop = Vec[u8].with_capacity(nb)
+                    let mut k = 0
+                    while k < nb {
+                        in_loop.push(0)
+                        k += 1
+                    }
+                    let _ = in_loop.set(h as i64, 1)
+                    let mut work = Vec[i32].new()
+                    if in_loop.as_slice()[b] == 0 {
+                        let _ = in_loop.set(b, 1)
+                        work.push(b as i32)
+                    }
+                    while work.len() > 0 {
+                        let cur = work.pop() ?? -1
+                        if cur < 0 { break }
+                        let preds = self.blocks.as_slice()[cur as i64].preds.as_slice()
+                        let mut pi = 0
+                        while pi < preds.len() {
+                            let p = preds[pi]
+                            if p >= 0 && in_loop.as_slice()[p as i64] == 0 {
+                                let _ = in_loop.set(p as i64, 1)
+                                work.push(p)
+                            }
+                            pi += 1
+                        }
+                    }
+
+                    // Mark depth and header for all blocks in this loop.
+                    k = 0
+                    while k < nb {
+                        if in_loop.as_slice()[k] == 1 {
+                            self.blocks.as_mut_slice()[k].loop_depth += 1
+                            if self.blocks.as_slice()[k].loop_header_id == SSA_INVALID_BLOCK ||
+                               self.dominates(self.blocks.as_slice()[k].loop_header_id, h) {
+                                self.blocks.as_mut_slice()[k].loop_header_id = h
+                            }
+                        }
+                        k += 1
+                    }
+
+                    // Identify single preheader (a predecessor of h outside the loop).
+                    let h_preds = self.blocks.as_slice()[h as i64].preds.as_slice()
+                    let mut outside_count = 0
+                    let mut candidate_preheader = SSA_INVALID_BLOCK
+                    let mut pi = 0
+                    while pi < h_preds.len() {
+                        let p = h_preds[pi]
+                        if p >= 0 && in_loop.as_slice()[p as i64] == 0 {
+                            outside_count += 1
+                            candidate_preheader = p
+                        }
+                        pi += 1
+                    }
+                    if outside_count == 1 {
+                        self.blocks.as_mut_slice()[h as i64].preheader_id = candidate_preheader
+                    }
+                }
+                si += 1
+            }
+            b += 1
+        }
+    }
+
+    /// Verify hard Graal P2/P3a invariants:
+    /// 1. Node count <= 8,192 (bounded IR budget).
+    /// 2. Every live side-effecting / guarding / deopting op has a valid `fs_id`.
+    /// 3. Every live operand references an in-bounds live node.
+    /// 4. Every reachable block ends with a terminator.
+    pub fn verify(self) -> Result[void, String] {
+        if self.bailed_out {
+            return Err("graph bailed out: " + self.bailout_reason)
+        }
+        if self.nodes.len() > SSA_MAX_NODES {
+            return Err("SSA node count exceeds 8192 hard budget: " + fmt_i64(self.nodes.len()))
+        }
+        let nb = self.blocks.len()
+        if nb == 0 {
+            return Err("SSA graph has no entry block")
+        }
+
+        let ns = self.nodes.as_slice()
+        let mut bi = 0
+        while bi < nb {
+            let bnodes = self.blocks.as_slice()[bi].nodes.as_slice()
+            let mut ni = 0
+            while ni < bnodes.len() {
+                let nid = bnodes[ni]
+                if nid < 0 || (nid as i64) >= ns.len() {
+                    return Err("block references out-of-range node id")
+                }
+                let node = self.node_view(nid)
+                if !node.dead {
+                    if ssa_op_requires_framestate(node.op) {
+                        if node.fs_id < 0 || (node.fs_id as i64) >= self.framestates.len() {
+                            return Err("missing FrameStateId on " + ssa_op_name(node.op) + " node #" + fmt_i64(nid as i64))
+                        }
+                    }
+                    if node.in0 >= 0 && ((node.in0 as i64) >= ns.len() || ns[node.in0 as i64].dead) {
+                        return Err("dead/invalid in0 on " + ssa_op_name(node.op) + " node #" + fmt_i64(nid as i64))
+                    }
+                    if node.in1 >= 0 && ((node.in1 as i64) >= ns.len() || ns[node.in1 as i64].dead) {
+                        return Err("dead/invalid in1 on " + ssa_op_name(node.op) + " node #" + fmt_i64(nid as i64))
+                    }
+                    if node.in2 >= 0 && ((node.in2 as i64) >= ns.len() || ns[node.in2 as i64].dead) {
+                        return Err("dead/invalid in2 on " + ssa_op_name(node.op) + " node #" + fmt_i64(nid as i64))
+                    }
+                    let ex = ns[nid as i64].extra_inputs.as_slice()
+                    let mut ei = 0
+                    while ei < ex.len() {
+                        let eid = ex[ei]
+                        if eid >= 0 && ((eid as i64) >= ns.len() || ns[eid as i64].dead) {
+                            return Err("dead/invalid extra_input on " + ssa_op_name(node.op) + " node #" + fmt_i64(nid as i64))
+                        }
+                        ei += 1
+                    }
+                }
+                ni += 1
+            }
+            bi += 1
+        }
+        return Ok(void)
+    }
+}

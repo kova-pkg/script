@@ -1,0 +1,607 @@
+//! Linear-Scan Register Allocator (ARM64 x0..x28/d0..d31 & x86_64),
+//! Precise Safepoint StackMap Construction, and FrameState Location Binding
+//! (§2.8.1, §2.9.1, §2.17).
+
+package x.script.jit.optimizing
+
+import framestate
+import graph
+import std.collections.{HashMap, Vec}
+
+pub const ARCH_ARM64: u8 = 0
+pub const ARCH_X86_64: u8 = 1
+
+pub const REG_CLASS_NONE: u8 = 0
+pub const REG_CLASS_GPR: u8 = 1
+pub const REG_CLASS_FPR: u8 = 2
+
+@derive(BitwiseCopy)
+pub struct LiveInterval {
+    pub node_id: i32,
+    pub val_ty: u8,
+    pub reg_class: u8,
+    pub is_gc_ref: bool,
+    pub is_const: bool,
+    pub start_pos: i32,
+    pub end_pos: i32,
+    pub loc: ValLoc,
+}
+
+pub struct RegAllocConfig {
+    pub arch: u8,
+    pub max_gprs: i32,
+    pub max_fprs: i32,
+}
+
+impl RegAllocConfig {
+    pub fn arm64() -> RegAllocConfig {
+        // ARM64 allocatable pool: x0..x15, x19..x22 (20 GPRs; x16/x17 scratch, x18 platform, x28 ExecCtx, x29 FP, x30 LR)
+        // and d0..d30 (31 FPRs; d31 scratch).
+        return RegAllocConfig { arch: ARCH_ARM64, max_gprs: 20, max_fprs: 31 }
+    }
+
+    pub fn x86_64() -> RegAllocConfig {
+        // x86_64 allocatable pool: 13 GPRs (rax,rcx,rdx,rbx,rsi,rdi,r8..r14; rsp/rbp/r15 reserved)
+        // and 15 XMM FPRs (xmm0..xmm14; xmm15 scratch).
+        return RegAllocConfig { arch: ARCH_X86_64, max_gprs: 13, max_fprs: 15 }
+    }
+
+    /// Testing helper to force spill allocation under tight register pressure.
+    pub fn constrained(arch: u8, max_gprs: i32, max_fprs: i32) -> RegAllocConfig {
+        return RegAllocConfig { arch: arch, max_gprs: max_gprs, max_fprs: max_fprs }
+    }
+}
+
+pub struct RegAllocResult {
+    pub arch: u8,
+    pub intervals: Vec[LiveInterval],
+    pub node_locs: Vec[ValLoc],
+    pub node_pos: Vec[i32],
+    pub spill_slot_count: i32,
+    pub gpr_used_mask: u64,
+    pub fpr_used_mask: u64,
+    pub stackmaps: StackMapTable,
+}
+
+impl RegAllocResult {
+    pub fn loc_of(self, node_id: i32) -> ValLoc {
+        if node_id < 0 || (node_id as i64) >= self.node_locs.len() {
+            return ValLoc.unassigned()
+        }
+        return self.node_locs.as_slice()[node_id as i64]
+    }
+}
+
+fn build_gpr_pool(cfg: RegAllocConfig) -> Vec[i32] {
+    let mut pool = Vec[i32].new()
+    if cfg.arch == ARCH_ARM64 {
+        // x0..x15
+        let mut r: i32 = 0
+        while r <= 15 && (pool.len() as i32) < cfg.max_gprs {
+            pool.push(r)
+            r += 1
+        }
+        // x19..x27 (callee-saved, keeping x28 as ExecContext pointer)
+        r = 19
+        while r <= 27 && (pool.len() as i32) < cfg.max_gprs {
+            pool.push(r)
+            r += 1
+        }
+    } else {
+        // x86_64: rax(0), rcx(1), rdx(2), rbx(3), rsi(6), rdi(7), r8(8)..r14(14)
+        let regs = [0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        let mut i = 0
+        while i < 13 && (pool.len() as i32) < cfg.max_gprs {
+            pool.push(regs[i] as i32)
+            i += 1
+        }
+    }
+    return pool
+}
+
+fn build_fpr_pool(cfg: RegAllocConfig) -> Vec[i32] {
+    let mut pool = Vec[i32].new()
+    let mut r: i32 = 0
+    while r < cfg.max_fprs {
+        pool.push(r)
+        r += 1
+    }
+    return pool
+}
+
+pub fn reg_name(arch: u8, loc: ValLoc) -> String {
+    if loc.kind == LOC_GPR {
+        if arch == ARCH_ARM64 {
+            return "x" + format_i32_simple(loc.reg_or_slot)
+        }
+        let r = loc.reg_or_slot
+        if r == 0 { return "rax" }
+        if r == 1 { return "rcx" }
+        if r == 2 { return "rdx" }
+        if r == 3 { return "rbx" }
+        if r == 6 { return "rsi" }
+        if r == 7 { return "rdi" }
+        return "r" + format_i32_simple(r)
+    }
+    if loc.kind == LOC_FPR {
+        if arch == ARCH_ARM64 {
+            return "d" + format_i32_simple(loc.reg_or_slot)
+        }
+        return "xmm" + format_i32_simple(loc.reg_or_slot)
+    }
+    if loc.kind == LOC_SPILL {
+        return "[sp+" + format_i32_simple(loc.reg_or_slot * 8) + "]"
+    }
+    if loc.kind == LOC_CONST_I32 {
+        return "#" + format_i32_simple(loc.imm_i64 as i32)
+    }
+    return "<unassigned>"
+}
+
+fn format_i32_simple(v: i32) -> String {
+    if v == 0 { return "0" }
+    let mut n: i64 = v as i64
+    let neg = n < 0
+    if neg { n = -n }
+    let mut digits = Vec[u8].new()
+    while n > 0 {
+        digits.push(((n % 10) + 48) as u8)
+        n = n / 10
+    }
+    let mut s = if neg { "-" } else { "" }
+    let mut i = digits.len() - 1
+    while i >= 0 {
+        let d = digits.as_slice()[i]
+        if d == 48 { s = s + "0" }
+        else if d == 49 { s = s + "1" }
+        else if d == 50 { s = s + "2" }
+        else if d == 51 { s = s + "3" }
+        else if d == 52 { s = s + "4" }
+        else if d == 53 { s = s + "5" }
+        else if d == 54 { s = s + "6" }
+        else if d == 55 { s = s + "7" }
+        else if d == 56 { s = s + "8" }
+        else { s = s + "9" }
+        i -= 1
+    }
+    return s
+}
+
+fn node_produces_value(op: u8, ty: u8) -> bool {
+    if ty == TY_VOID { return false }
+    if op == SSA_NOP || op == SSA_BRANCH || op == SSA_JUMP || op == SSA_RETURN ||
+       op == SSA_DEOPT || op == SSA_SAFEPOINT_POLL || op == SSA_STORE_FIELD ||
+       op == SSA_STORE_SLOT || op == SSA_STORE_ELEM || op == SSA_GUARD_ASSUMPTION ||
+       op == SSA_GUARD_RANGE {
+        return false
+    }
+    return true
+}
+
+fn is_safepoint_op(op: u8) -> bool {
+    return op == SSA_SAFEPOINT_POLL ||
+        op == SSA_CALL ||
+        op == SSA_MATERIALIZE_OBJ ||
+        op == SSA_ALLOC_VIRTUAL_OBJ ||
+        op == SSA_ALLOC_CLOSURE ||
+        op == SSA_GUARD_TAG ||
+        op == SSA_GUARD_SHAPE ||
+        op == SSA_GUARD_ASSUMPTION ||
+        op == SSA_GUARD_RANGE ||
+        op == SSA_DEOPT
+}
+
+fn is_const_op(op: u8) -> bool {
+    return op == SSA_CONST_I32 || op == SSA_CONST_F64 || op == SSA_CONST_BOOL || op == SSA_CONST_TAGGED
+}
+
+fn const_val_loc(node: NodeView) -> ValLoc {
+    if node.op == SSA_CONST_I32 {
+        return ValLoc.const_i32(node.imm_i64)
+    }
+    if node.op == SSA_CONST_F64 {
+        return ValLoc.const_f64_bits(node.imm_i64)
+    }
+    if node.op == SSA_CONST_BOOL {
+        return ValLoc.const_bool(node.imm_i64 != 0)
+    }
+    return ValLoc.const_tagged(node.aux_u32 as u8, node.imm_i64, node.aux2_u32)
+}
+
+fn extend_range(mut starts: Vec[i32], mut ends: Vec[i32], nid: i32, pos: i32) -> void {
+    if nid < 0 || (nid as i64) >= starts.len() { return }
+    let cur_s = starts.as_slice()[nid as i64]
+    let cur_e = ends.as_slice()[nid as i64]
+    if cur_s < 0 || pos < cur_s {
+        let _ = starts.set(nid as i64, pos)
+    }
+    if pos > cur_e {
+        let _ = ends.set(nid as i64, pos)
+    }
+}
+
+/// Run Poletto-Sarkar Linear-Scan Register Allocation for a single register bank
+/// (`target_class`: `REG_CLASS_GPR` or `REG_CLASS_FPR`).
+fn allocate_bank(
+    mut intervals: Vec[LiveInterval],
+    target_class: u8,
+    phys_pool: Vec[i32],
+    init_spill: i32,
+) -> (i32, u64) {
+    let mut next_spill = init_spill
+    let n = intervals.len()
+    let pool_len = phys_pool.len()
+    let mut reg_in_use = Vec[i32].with_capacity(pool_len) // holds interval idx or -1
+    let mut i = 0
+    while i < pool_len {
+        reg_in_use.push(-1)
+        i += 1
+    }
+    let mut active = Vec[i64].new() // interval indices currently holding a physical reg
+    let mut used_mask: u64 = 0
+
+    let mut ii: i64 = 0
+    while ii < n {
+        let iv = intervals.as_slice()[ii]
+        if iv.reg_class != target_class || iv.is_const {
+            ii += 1
+            continue
+        }
+
+        // 1. Expire old active intervals whose end_pos < iv.start_pos.
+        let mut next_active = Vec[i64].with_capacity(active.len())
+        let mut ai = 0
+        while ai < active.len() {
+            let aidx = active.as_slice()[ai]
+            let aiv = intervals.as_slice()[aidx]
+            if aiv.end_pos < iv.start_pos {
+                // Free its physical register.
+                let mut pi = 0
+                while pi < pool_len {
+                    if reg_in_use.as_slice()[pi] == (aidx as i32) {
+                        let _ = reg_in_use.set(pi, -1)
+                        break
+                    }
+                    pi += 1
+                }
+            } else {
+                next_active.push(aidx)
+            }
+            ai += 1
+        }
+        active = next_active
+
+        // 2. Try to find a free register in phys_pool.
+        let mut free_slot: i64 = -1
+        let mut pi = 0
+        while pi < pool_len {
+            if reg_in_use.as_slice()[pi] == -1 {
+                free_slot = pi
+                break
+            }
+            pi += 1
+        }
+
+        if free_slot >= 0 {
+            let preg = phys_pool.as_slice()[free_slot]
+            let loc = if target_class == REG_CLASS_FPR { ValLoc.fpr(preg) } else { ValLoc.gpr(preg) }
+            let mut updated = iv
+            updated.loc = loc
+            let _ = intervals.set(ii, updated)
+            let _ = reg_in_use.set(free_slot, ii as i32)
+            active.push(ii)
+            if preg >= 0 && preg < 64 {
+                used_mask = used_mask | (1u64 << (preg as u64))
+            }
+        } else {
+            // 3. Spill heuristic: find active interval with furthest end_pos.
+            let mut spill_pos_in_active: i64 = -1
+            let mut max_end: i32 = iv.end_pos
+            ai = 0
+            while ai < active.len() {
+                let aidx = active.as_slice()[ai]
+                let aend = intervals.as_slice()[aidx].end_pos
+                if aend > max_end {
+                    max_end = aend
+                    spill_pos_in_active = ai
+                }
+                ai += 1
+            }
+
+            if spill_pos_in_active >= 0 {
+                // Evict furthest-ending active interval to a stack spill slot and take its reg!
+                let victim_idx = active.as_slice()[spill_pos_in_active]
+                let victim = intervals.as_slice()[victim_idx]
+                let stolen_loc = victim.loc
+                let mut victim_spilled = victim
+                victim_spilled.loc = ValLoc.spill(next_spill)
+                next_spill += 1
+                let _ = intervals.set(victim_idx, victim_spilled)
+
+                let mut cur_assigned = iv
+                cur_assigned.loc = stolen_loc
+                let _ = intervals.set(ii, cur_assigned)
+
+                // Update reg_in_use & active list.
+                let mut k = 0
+                while k < pool_len {
+                    if reg_in_use.as_slice()[k] == (victim_idx as i32) {
+                        let _ = reg_in_use.set(k, ii as i32)
+                        break
+                    }
+                    k += 1
+                }
+                let _ = active.set(spill_pos_in_active, ii)
+            } else {
+                // Current interval ends furthest -> spill current interval.
+                let mut cur_spilled = iv
+                cur_spilled.loc = ValLoc.spill(next_spill)
+                next_spill += 1
+                let _ = intervals.set(ii, cur_spilled)
+            }
+        }
+
+        ii += 1
+    }
+
+    return (next_spill, used_mask)
+}
+
+/// Run Linear-Scan Register Allocation, bind resolved `ValLoc`s into every
+/// `FrameState` & `VirtualObjDesc` field recipe, and build exact safepoint `StackMapTable`.
+pub fn run_linear_scan_regalloc(mut g: SsaGraph, cfg: RegAllocConfig) -> RegAllocResult {
+    let nn = g.nodes.len()
+    let nb = g.blocks.len()
+
+    let mut node_pos = Vec[i32].with_capacity(nn)
+    let mut starts = Vec[i32].with_capacity(nn)
+    let mut ends = Vec[i32].with_capacity(nn)
+    let mut node_locs = Vec[ValLoc].with_capacity(nn)
+    let mut i: i64 = 0
+    while i < nn {
+        node_pos.push(-1)
+        starts.push(-1)
+        ends.push(-1)
+        node_locs.push(ValLoc.unassigned())
+        i += 1
+    }
+
+    let mut blk_start_pos = Vec[i32].with_capacity(nb)
+    let mut blk_end_pos = Vec[i32].with_capacity(nb)
+    i = 0
+    while i < nb {
+        blk_start_pos.push(-1)
+        blk_end_pos.push(-1)
+        i += 1
+    }
+
+    // 1. Linearize live nodes in RPO order and assign even/odd program positions.
+    let rpo = g.compute_rpo()
+    let mut cur_pos: i32 = 0
+    let mut ri = 0
+    while ri < rpo.len() {
+        let bid = rpo.as_slice()[ri]
+        let _ = blk_start_pos.set(bid as i64, cur_pos)
+        let bnodes = g.blocks.as_slice()[bid as i64].nodes.as_slice()
+        let mut ni = 0
+        while ni < bnodes.len() {
+            let nid = bnodes[ni]
+            if !g.nodes.as_slice()[nid as i64].dead {
+                let _ = node_pos.set(nid as i64, cur_pos)
+                extend_range(mut starts, mut ends, nid, cur_pos)
+                cur_pos += 2
+            }
+            ni += 1
+        }
+        let _ = blk_end_pos.set(bid as i64, cur_pos)
+        ri += 1
+    }
+
+    // 2. Extend live intervals to cover every use (instruction operands + FrameState refs + loop backedges).
+    ri = 0
+    while ri < rpo.len() {
+        let bid = rpo.as_slice()[ri]
+        let bnodes = g.blocks.as_slice()[bid as i64].nodes.as_slice()
+        let mut ni = 0
+        while ni < bnodes.len() {
+            let nid = bnodes[ni]
+            let node = g.node_view(nid)
+            if node.dead {
+                ni += 1
+                continue
+            }
+            let p = node_pos.as_slice()[nid as i64]
+            if node.in0 >= 0 { extend_range(mut starts, mut ends, node.in0, p) }
+            if node.in1 >= 0 { extend_range(mut starts, mut ends, node.in1, p) }
+            if node.in2 >= 0 { extend_range(mut starts, mut ends, node.in2, p) }
+            let ex_s = g.nodes.as_slice()[nid as i64].extra_inputs.as_slice()
+            let pp_s = g.nodes.as_slice()[nid as i64].phi_preds.as_slice()
+            let mut ei = 0
+            while ei < ex_s.len() {
+                let inp = ex_s[ei]
+                if inp >= 0 {
+                    // For Phi operands coming from a predecessor block, keep alive until pred's end!
+                    if node.op == SSA_PHI && ei < pp_s.len() {
+                        let pblk = pp_s[ei]
+                        if pblk >= 0 && (pblk as i64) < nb {
+                            let pend = blk_end_pos.as_slice()[pblk as i64]
+                            extend_range(mut starts, mut ends, inp, pend)
+                        }
+                    } else {
+                        extend_range(mut starts, mut ends, inp, p)
+                    }
+                }
+                ei += 1
+            }
+            // FrameState references MUST remain live up to the guarding/deopting instruction!
+            if node.fs_id >= 0 && (node.fs_id as i64) < g.framestates.len() {
+                let fs_entries = g.framestates.states.as_slice()[node.fs_id as i64].entries.as_slice()
+                let mut fei = 0
+                while fei < fs_entries.len() {
+                    let fe = fs_entries[fei]
+                    if fe.ssa_node >= 0 && fe.loc.kind != LOC_VIRTUAL_OBJ {
+                        extend_range(mut starts, mut ends, fe.ssa_node, p)
+                    }
+                    fei += 1
+                }
+                let fs_vobjs = g.framestates.states.as_slice()[node.fs_id as i64].vobjs.as_slice()
+                let mut vi = 0
+                while vi < fs_vobjs.len() {
+                    let flds = fs_vobjs[vi].fields.as_slice()
+                    let mut fi = 0
+                    while fi < flds.len() {
+                        if flds[fi].ssa_node >= 0 && flds[fi].loc.kind != LOC_VIRTUAL_OBJ {
+                            extend_range(mut starts, mut ends, flds[fi].ssa_node, p)
+                        }
+                        fi += 1
+                    }
+                    vi += 1
+                }
+            }
+            ni += 1
+        }
+        ri += 1
+    }
+
+    // 2b. Loop liveness extension: any value defined before a loop header and used
+    //     inside the loop must stay alive through the entire loop's last block end!
+    let mut bi: i64 = 0
+    while bi < nb {
+        if g.blocks.as_slice()[bi].is_loop_header {
+            let hdr_start = blk_start_pos.as_slice()[bi]
+            let mut loop_max_end = blk_end_pos.as_slice()[bi]
+            let mut bj: i64 = 0
+            while bj < nb {
+                if g.blocks.as_slice()[bj].loop_depth > 0 && g.dominates(bi as i32, bj as i32) {
+                    if blk_end_pos.as_slice()[bj] > loop_max_end {
+                        loop_max_end = blk_end_pos.as_slice()[bj]
+                    }
+                }
+                bj += 1
+            }
+            let mut k: i64 = 0
+            while k < nn {
+                let s = starts.as_slice()[k]
+                let e = ends.as_slice()[k]
+                if s >= 0 && s <= hdr_start && e >= hdr_start && e < loop_max_end {
+                    let _ = ends.set(k, loop_max_end)
+                }
+                k += 1
+            }
+        }
+        bi += 1
+    }
+
+    // 3. Build LiveInterval list and sort by ascending start_pos (insertion sort — small bounded N <= 8192).
+    let mut intervals = Vec[LiveInterval].new()
+    i = 0
+    while i < nn {
+        let node = g.node_view(i as i32)
+        let s = starts.as_slice()[i]
+        if !node.dead && s >= 0 && node_produces_value(node.op, node.ty) {
+            let c_flag = is_const_op(node.op)
+            let rcls = if ty_is_fp(node.ty) { REG_CLASS_FPR } else { REG_CLASS_GPR }
+            let init_loc = if c_flag { const_val_loc(node) } else { ValLoc.unassigned() }
+            intervals.push(LiveInterval {
+                node_id: node.id,
+                val_ty: node.ty,
+                reg_class: rcls,
+                is_gc_ref: ty_is_gc_ref(node.ty) && !c_flag,
+                is_const: c_flag,
+                start_pos: s,
+                end_pos: ends.as_slice()[i],
+                loc: init_loc,
+            })
+        }
+        i += 1
+    }
+
+    // Insertion sort by start_pos.
+    let mut si: i64 = 1
+    while si < intervals.len() {
+        let key = intervals.as_slice()[si]
+        let mut j = si - 1
+        while j >= 0 && intervals.as_slice()[j].start_pos > key.start_pos {
+            let prev = intervals.as_slice()[j]
+            let _ = intervals.set(j + 1, prev)
+            j -= 1
+        }
+        let _ = intervals.set(j + 1, key)
+        si += 1
+    }
+
+    // 4. Allocate GPR and FPR banks via Linear-Scan.
+    let gpr_pool = build_gpr_pool(cfg)
+    let fpr_pool = build_fpr_pool(cfg)
+    let (spills_after_gpr, gpr_mask) = allocate_bank(mut intervals, REG_CLASS_GPR, gpr_pool, 0)
+    let (total_spills, fpr_mask) = allocate_bank(mut intervals, REG_CLASS_FPR, fpr_pool, spills_after_gpr)
+
+    // 5. Populate `node_locs` and bind locations into every `FrameState` & `VirtualObjDesc`!
+    let mut ii: i64 = 0
+    while ii < intervals.len() {
+        let iv = intervals.as_slice()[ii]
+        let _ = node_locs.set(iv.node_id as i64, iv.loc)
+        g.framestates.bind_node_location(iv.node_id, iv.val_ty, iv.loc)
+        ii += 1
+    }
+
+    // 6. Build precise safepoint `StackMapTable` (exact GC-ref GPR bitmask + spill slots).
+    let mut stackmaps = StackMapTable.new()
+    ri = 0
+    while ri < rpo.len() {
+        let bid = rpo.as_slice()[ri]
+        let bnodes = g.blocks.as_slice()[bid as i64].nodes.as_slice()
+        let mut ni = 0
+        while ni < bnodes.len() {
+            let nid = bnodes[ni]
+            let node = g.node_view(nid)
+            if !node.dead && is_safepoint_op(node.op) && node.fs_id >= 0 {
+                let sp_pos = node_pos.as_slice()[nid as i64]
+                let mut gc_gpr_mask: u64 = 0
+                let mut gc_spills = Vec[i32].new()
+
+                // Collect every live GC-ref interval active across `sp_pos` (excluding the value defined AT sp_pos itself).
+                let mut k: i64 = 0
+                while k < intervals.len() {
+                    let iv = intervals.as_slice()[k]
+                    if iv.is_gc_ref && iv.start_pos < sp_pos && iv.end_pos >= sp_pos {
+                        if iv.loc.kind == LOC_GPR && iv.loc.reg_or_slot >= 0 && iv.loc.reg_or_slot < 64 {
+                            gc_gpr_mask = gc_gpr_mask | (1u64 << (iv.loc.reg_or_slot as u64))
+                        } else if iv.loc.kind == LOC_SPILL {
+                            gc_spills.push(iv.loc.reg_or_slot)
+                        }
+                    }
+                    k += 1
+                }
+
+                let live_vobjs = if (node.fs_id as i64) < g.framestates.len() {
+                    g.framestates.states.as_slice()[node.fs_id as i64].vobjs.len() as i32
+                } else {
+                    0
+                }
+                let _ = stackmaps.push(StackMapEntry {
+                    safepoint_id: -1,
+                    code_offset: sp_pos * 4, // Refined to exact machine byte offset in lower.kova
+                    kbc_pc: node.kbc_pc,
+                    fs_id: node.fs_id,
+                    gpr_gc_mask: gc_gpr_mask,
+                    spill_gc_slots: gc_spills,
+                    live_vobj_count: live_vobjs,
+                })
+            }
+            ni += 1
+        }
+        ri += 1
+    }
+
+    return RegAllocResult {
+        arch: cfg.arch,
+        intervals: intervals,
+        node_locs: node_locs,
+        node_pos: node_pos,
+        spill_slot_count: total_spills,
+        gpr_used_mask: gpr_mask,
+        fpr_used_mask: fpr_mask,
+        stackmaps: stackmaps,
+    }
+}

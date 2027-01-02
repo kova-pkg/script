@@ -1,0 +1,729 @@
+//! Precise FrameState snapshots, VirtualObject materialization recipes,
+//! StackMap metadata, and Deopt ExecFrame recovery for the T2 Compact SSA JIT.
+//!
+//! Architecture invariants (§2.3, §2.9, §2.12, §2.17):
+//! - Every side-effecting, guarding, or deopting SSA op carries a valid FrameStateId.
+//! - KBC PC is the canonical semantic recovery point; `resume_after` prevents
+//!   re-executing side effects after a call/store completes.
+//! - Scalar-replaced VirtualObjects attach `VirtualObjDesc` recipes to live
+//!   FrameStates so Deopt materializes exact JS objects with identical shape,
+//!   field values, and shared object identity on the fly.
+//! - StackMaps record exact GC-reference bitmasks (GPRs + spill slots) at every
+//!   safepoint independently of FrameState value-recovery recipes.
+
+package x.script.jit.optimizing
+
+import std.collections.{HashMap, Vec}
+import x.script.{ScriptValue, TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_OBJECT, TAG_UNDEFINED, bits_to_f64}
+
+// SSA value representation types (shared across optimizing JIT modules).
+pub const TY_ANY: u8 = 0      // 16B tagged ScriptValue (may be GC ref)
+pub const TY_I32: u8 = 1      // Unboxed 32-bit signed integer (not GC ref)
+pub const TY_F64: u8 = 2      // Unboxed 64-bit IEEE-754 float (not GC ref)
+pub const TY_BOOL: u8 = 3     // Unboxed boolean 0/1 (not GC ref)
+pub const TY_OBJ: u8 = 4      // Heap object handle u32 (GC ref)
+pub const TY_VOBJ: u8 = 5     // Scalar-replaced virtual object (non-heap until materialize)
+pub const TY_VOID: u8 = 6     // Control/effect-only op (no value)
+
+pub fn ty_is_gc_ref(ty: u8) -> bool {
+    return ty == TY_OBJ || ty == TY_ANY
+}
+
+pub fn ty_is_fp(ty: u8) -> bool {
+    return ty == TY_F64
+}
+
+// Physical / constant / virtual location encodings for FrameState & RegAlloc.
+pub const LOC_UNASSIGNED: u8 = 0
+pub const LOC_GPR: u8 = 1
+pub const LOC_FPR: u8 = 2
+pub const LOC_SPILL: u8 = 3
+pub const LOC_CONST_I32: u8 = 4
+pub const LOC_CONST_F64: u8 = 5
+pub const LOC_CONST_BOOL: u8 = 6
+pub const LOC_CONST_TAGGED: u8 = 7
+pub const LOC_VIRTUAL_OBJ: u8 = 8
+
+// Virtual object allocation kinds for Partial Escape Analysis (§2.12).
+pub const VOBJ_ORDINARY: u8 = 0
+pub const VOBJ_ITER_RESULT: u8 = 1
+pub const VOBJ_CLOSURE: u8 = 2
+
+// Canonical Deopt reason codes.
+pub const DEOPT_NONE: u32 = 0
+pub const DEOPT_TYPE_GUARD: u32 = 1
+pub const DEOPT_SHAPE_GUARD: u32 = 2
+pub const DEOPT_OVERFLOW_I32: u32 = 3
+pub const DEOPT_RANGE_CHECK: u32 = 4
+pub const DEOPT_ASSUMPTION_INVALID: u32 = 5
+pub const DEOPT_CALL_TARGET_MISMATCH: u32 = 6
+pub const DEOPT_FUEL_EXHAUSTED: u32 = 7
+pub const DEOPT_UNSUPPORTED_OP: u32 = 8
+pub const DEOPT_FORCED_TEST: u32 = 9
+
+@derive(BitwiseCopy)
+pub struct ValLoc {
+    pub kind: u8,
+    pub tag: u8,
+    pub reg_or_slot: i32,
+    pub imm_i64: i64,
+    pub aux_u32: u32,
+}
+
+impl ValLoc {
+    pub fn unassigned() -> ValLoc {
+        return ValLoc { kind: LOC_UNASSIGNED, tag: 0, reg_or_slot: -1, imm_i64: 0, aux_u32: 0 }
+    }
+
+    pub fn gpr(reg: i32) -> ValLoc {
+        return ValLoc { kind: LOC_GPR, tag: 0, reg_or_slot: reg, imm_i64: 0, aux_u32: 0 }
+    }
+
+    pub fn fpr(reg: i32) -> ValLoc {
+        return ValLoc { kind: LOC_FPR, tag: 0, reg_or_slot: reg, imm_i64: 0, aux_u32: 0 }
+    }
+
+    pub fn spill(slot: i32) -> ValLoc {
+        return ValLoc { kind: LOC_SPILL, tag: 0, reg_or_slot: slot, imm_i64: 0, aux_u32: 0 }
+    }
+
+    pub fn const_i32(v: i64) -> ValLoc {
+        return ValLoc { kind: LOC_CONST_I32, tag: TAG_INT, reg_or_slot: -1, imm_i64: v, aux_u32: 0 }
+    }
+
+    pub fn const_f64_bits(bits: i64) -> ValLoc {
+        return ValLoc { kind: LOC_CONST_F64, tag: TAG_FLOAT, reg_or_slot: -1, imm_i64: bits, aux_u32: 0 }
+    }
+
+    pub fn const_bool(b: bool) -> ValLoc {
+        return ValLoc { kind: LOC_CONST_BOOL, tag: TAG_BOOL, reg_or_slot: -1, imm_i64: if b { 1 } else { 0 }, aux_u32: 0 }
+    }
+
+    pub fn const_tagged(tag: u8, payload: i64, aux: u32) -> ValLoc {
+        return ValLoc { kind: LOC_CONST_TAGGED, tag: tag, reg_or_slot: -1, imm_i64: payload, aux_u32: aux }
+    }
+
+    pub fn virtual_obj(vobj_id: i32) -> ValLoc {
+        return ValLoc { kind: LOC_VIRTUAL_OBJ, tag: TAG_OBJECT, reg_or_slot: vobj_id, imm_i64: 0, aux_u32: 0 }
+    }
+}
+
+@derive(BitwiseCopy)
+pub struct VirtualFieldRecipe {
+    pub slot: u32,
+    pub prop_key: u32,
+    pub ssa_node: i32,
+    pub val_ty: u8,
+    pub loc: ValLoc,
+}
+
+pub struct VirtualObjDesc {
+    pub vobj_id: i32,
+    pub shape_id: u32,
+    pub alloc_kind: u8,
+    pub fields: Vec[VirtualFieldRecipe],
+}
+
+impl VirtualObjDesc {
+    pub fn new(vobj_id: i32, shape_id: u32, alloc_kind: u8) -> VirtualObjDesc {
+        return VirtualObjDesc {
+            vobj_id: vobj_id,
+            shape_id: shape_id,
+            alloc_kind: alloc_kind,
+            fields: Vec[VirtualFieldRecipe].new(),
+        }
+    }
+
+    pub fn clone_desc(self) -> VirtualObjDesc {
+        return VirtualObjDesc {
+            vobj_id: self.vobj_id,
+            shape_id: self.shape_id,
+            alloc_kind: self.alloc_kind,
+            fields: self.fields.clone(),
+        }
+    }
+}
+
+@derive(BitwiseCopy)
+pub struct FrameStateEntry {
+    pub vreg: u16,
+    pub ssa_node: i32,
+    pub val_ty: u8,
+    pub loc: ValLoc,
+}
+
+pub struct FrameState {
+    pub id: i32,
+    pub func_id: u32,
+    pub kbc_pc: i32,
+    pub resume_after: bool,
+    pub fuel_pos: i64,
+    pub caller_fs_id: i32,
+    pub return_vreg: i32,
+    pub inline_depth: i32,
+    pub entries: Vec[FrameStateEntry],
+    pub vobjs: Vec[VirtualObjDesc],
+}
+
+impl FrameState {
+    pub fn new(id: i32, func_id: u32, kbc_pc: i32, resume_after: bool, fuel_pos: i64) -> FrameState {
+        return FrameState {
+            id: id,
+            func_id: func_id,
+            kbc_pc: kbc_pc,
+            resume_after: resume_after,
+            fuel_pos: fuel_pos,
+            caller_fs_id: -1,
+            return_vreg: -1,
+            inline_depth: 0,
+            entries: Vec[FrameStateEntry].new(),
+            vobjs: Vec[VirtualObjDesc].new(),
+        }
+    }
+
+    pub fn clone_with_id(self, new_id: i32) -> FrameState {
+        let mut vobjs_copy = Vec[VirtualObjDesc].with_capacity(self.vobjs.len())
+        let src = self.vobjs.as_slice()
+        let mut i = 0
+        while i < src.len() {
+            vobjs_copy.push(src[i].clone_desc())
+            i += 1
+        }
+        return FrameState {
+            id: new_id,
+            func_id: self.func_id,
+            kbc_pc: self.kbc_pc,
+            resume_after: self.resume_after,
+            fuel_pos: self.fuel_pos,
+            caller_fs_id: self.caller_fs_id,
+            return_vreg: self.return_vreg,
+            inline_depth: self.inline_depth,
+            entries: self.entries.clone(),
+            vobjs: vobjs_copy,
+        }
+    }
+
+    pub fn has_vobj(self, vobj_id: i32) -> bool {
+        let vs = self.vobjs.as_slice()
+        let mut i = 0
+        while i < vs.len() {
+            if vs[i].vobj_id == vobj_id {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    pub fn upsert_vobj(mut self, move desc: VirtualObjDesc) -> void {
+        let vid = desc.vobj_id
+        let mut i = 0
+        while i < self.vobjs.len() {
+            if self.vobjs.as_slice()[i].vobj_id == vid {
+                let _ = self.vobjs.set(i, move desc)
+                return
+            }
+            i += 1
+        }
+        self.vobjs.push(move desc)
+    }
+}
+
+pub struct FrameStateTable {
+    pub states: Vec[FrameState],
+}
+
+impl FrameStateTable {
+    pub fn new() -> FrameStateTable {
+        return FrameStateTable { states: Vec[FrameState].with_capacity(32) }
+    }
+
+    pub fn len(self) -> i64 {
+        return self.states.len()
+    }
+
+    pub fn add(mut self, move fs: FrameState) -> i32 {
+        let id = self.states.len() as i32
+        let mut owned = move fs
+        owned.id = id
+        self.states.push(move owned)
+        return id
+    }
+
+    pub fn clone_state(mut self, fs_id: i32) -> i32 {
+        if fs_id < 0 || (fs_id as i64) >= self.states.len() {
+            return -1
+        }
+        let new_id = self.states.len() as i32
+        let cloned = self.states.as_slice()[fs_id as i64].clone_with_id(new_id)
+        self.states.push(move cloned)
+        return new_id
+    }
+
+    /// Replace all SSA node references `old_node` -> `new_node` (and optional `new_ty`)
+    /// across all FrameStates and attached VirtualObject field recipes.
+    pub fn patch_ssa_node(mut self, old_node: i32, new_node: i32, new_ty: u8) -> void {
+        let mut i = 0
+        while i < self.states.len() {
+            let mut j = 0
+            while j < self.states.as_slice()[i].entries.len() {
+                let e = self.states.as_slice()[i].entries.as_slice()[j]
+                if e.ssa_node == old_node {
+                    let _ = self.states.as_mut_slice()[i].entries.set(j, FrameStateEntry {
+                        vreg: e.vreg,
+                        ssa_node: new_node,
+                        val_ty: new_ty,
+                        loc: e.loc,
+                    })
+                }
+                j += 1
+            }
+            let mut k = 0
+            while k < self.states.as_slice()[i].vobjs.len() {
+                let mut f = 0
+                while f < self.states.as_slice()[i].vobjs.as_slice()[k].fields.len() {
+                    let fr = self.states.as_slice()[i].vobjs.as_slice()[k].fields.as_slice()[f]
+                    if fr.ssa_node == old_node {
+                        let _ = self.states.as_mut_slice()[i].vobjs.as_mut_slice()[k].fields.set(f, VirtualFieldRecipe {
+                            slot: fr.slot,
+                            prop_key: fr.prop_key,
+                            ssa_node: new_node,
+                            val_ty: new_ty,
+                            loc: fr.loc,
+                        })
+                    }
+                    f += 1
+                }
+                k += 1
+            }
+            i += 1
+        }
+    }
+
+    /// Bind an SSA node to a resolved `ValLoc` across every FrameState and virtual field recipe.
+    pub fn bind_node_location(mut self, ssa_node: i32, val_ty: u8, loc: ValLoc) -> void {
+        let mut i = 0
+        while i < self.states.len() {
+            let mut j = 0
+            while j < self.states.as_slice()[i].entries.len() {
+                let e = self.states.as_slice()[i].entries.as_slice()[j]
+                if e.ssa_node == ssa_node && e.loc.kind != LOC_VIRTUAL_OBJ {
+                    let _ = self.states.as_mut_slice()[i].entries.set(j, FrameStateEntry {
+                        vreg: e.vreg,
+                        ssa_node: e.ssa_node,
+                        val_ty: val_ty,
+                        loc: loc,
+                    })
+                }
+                j += 1
+            }
+            let mut k = 0
+            while k < self.states.as_slice()[i].vobjs.len() {
+                let mut f = 0
+                while f < self.states.as_slice()[i].vobjs.as_slice()[k].fields.len() {
+                    let fr = self.states.as_slice()[i].vobjs.as_slice()[k].fields.as_slice()[f]
+                    if fr.ssa_node == ssa_node && fr.loc.kind != LOC_VIRTUAL_OBJ {
+                        let _ = self.states.as_mut_slice()[i].vobjs.as_mut_slice()[k].fields.set(f, VirtualFieldRecipe {
+                            slot: fr.slot,
+                            prop_key: fr.prop_key,
+                            ssa_node: fr.ssa_node,
+                            val_ty: val_ty,
+                            loc: loc,
+                        })
+                    }
+                    f += 1
+                }
+                k += 1
+            }
+            i += 1
+        }
+    }
+}
+
+// ============================================================================
+// Precise GC StackMap metadata (§2.17)
+// ============================================================================
+
+pub struct StackMapEntry {
+    pub safepoint_id: i32,
+    pub code_offset: i32,
+    pub kbc_pc: i32,
+    pub fs_id: i32,
+    pub gpr_gc_mask: u64,
+    pub spill_gc_slots: Vec[i32],
+    pub live_vobj_count: i32,
+}
+
+impl StackMapEntry {
+    pub fn has_gpr_root(self, reg: i32) -> bool {
+        if reg < 0 || reg >= 64 {
+            return false
+        }
+        return ((self.gpr_gc_mask >> (reg as u64)) & 1u64) != 0
+    }
+
+    pub fn has_spill_root(self, slot: i32) -> bool {
+        let s = self.spill_gc_slots.as_slice()
+        let mut i = 0
+        while i < s.len() {
+            if s[i] == slot {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+}
+
+pub struct StackMapTable {
+    pub entries: Vec[StackMapEntry],
+}
+
+impl StackMapTable {
+    pub fn new() -> StackMapTable {
+        return StackMapTable { entries: Vec[StackMapEntry].new() }
+    }
+
+    pub fn len(self) -> i64 {
+        return self.entries.len()
+    }
+
+    pub fn push(mut self, move entry: StackMapEntry) -> i32 {
+        let id = self.entries.len() as i32
+        let mut owned = move entry
+        owned.safepoint_id = id
+        self.entries.push(move owned)
+        return id
+    }
+
+    pub fn find_by_fs(self, fs_id: i32) -> Option[i64] {
+        let es = self.entries.as_slice()
+        let mut i = 0
+        while i < es.len() {
+            if es[i].fs_id == fs_id {
+                return Some(i)
+            }
+            i += 1
+        }
+        return None
+    }
+}
+
+// ============================================================================
+// Deopt Runtime Recovery & On-the-Fly Virtual Object Materializer (§2.9, §2.12)
+// ============================================================================
+
+/// Snapshot of physical registers and stack spill slots captured at a Deopt exit.
+pub struct DeoptMachineState {
+    pub gpr_vals: Vec[i64],
+    pub fpr_bits: Vec[i64],
+    pub spill_vals: Vec[i64],
+    pub next_obj_id: u32,
+}
+
+impl DeoptMachineState {
+    pub fn new(gpr_count: i64, fpr_count: i64, spill_count: i64, next_obj_id: u32) -> DeoptMachineState {
+        let mut gprs = Vec[i64].with_capacity(gpr_count)
+        let mut i = 0
+        while i < gpr_count {
+            gprs.push(0)
+            i += 1
+        }
+        let mut fprs = Vec[i64].with_capacity(fpr_count)
+        i = 0
+        while i < fpr_count {
+            fprs.push(0)
+            i += 1
+        }
+        let mut spills = Vec[i64].with_capacity(spill_count)
+        i = 0
+        while i < spill_count {
+            spills.push(0)
+            i += 1
+        }
+        return DeoptMachineState {
+            gpr_vals: gprs,
+            fpr_bits: fprs,
+            spill_vals: spills,
+            next_obj_id: next_obj_id,
+        }
+    }
+
+    pub fn set_gpr(mut self, reg: i32, val: i64) -> void {
+        if reg >= 0 && (reg as i64) < self.gpr_vals.len() {
+            let _ = self.gpr_vals.set(reg as i64, val)
+        }
+    }
+
+    pub fn set_fpr_bits(mut self, reg: i32, bits: i64) -> void {
+        if reg >= 0 && (reg as i64) < self.fpr_bits.len() {
+            let _ = self.fpr_bits.set(reg as i64, bits)
+        }
+    }
+
+    pub fn set_spill(mut self, slot: i32, val: i64) -> void {
+        if slot >= 0 && (slot as i64) < self.spill_vals.len() {
+            let _ = self.spill_vals.set(slot as i64, val)
+        }
+    }
+}
+
+@derive(BitwiseCopy)
+pub struct MaterializedField {
+    pub slot: u32,
+    pub prop_key: u32,
+    pub value: ScriptValue,
+}
+
+pub struct MaterializedObject {
+    pub obj_id: u32,
+    pub vobj_id: i32,
+    pub shape_id: u32,
+    pub alloc_kind: u8,
+    pub fields: Vec[MaterializedField],
+}
+
+impl MaterializedObject {
+    pub fn find_field_by_slot(self, slot: u32) -> Option[ScriptValue] {
+        let fs = self.fields.as_slice()
+        let mut i = 0
+        while i < fs.len() {
+            if fs[i].slot == slot {
+                return Some(fs[i].value)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn find_field_by_key(self, prop_key: u32) -> Option[ScriptValue] {
+        let fs = self.fields.as_slice()
+        let mut i = 0
+        while i < fs.len() {
+            if fs[i].prop_key == prop_key {
+                return Some(fs[i].value)
+            }
+            i += 1
+        }
+        return None
+    }
+}
+
+pub struct RecoveredExecFrame {
+    pub func_id: u32,
+    pub kbc_pc: i32,
+    pub resume_after: bool,
+    pub fuel_pos: i64,
+    pub inline_depth: i32,
+    pub return_vreg: i32,
+    pub vregs: Vec[ScriptValue],
+}
+
+pub struct DeoptRecoveryResult {
+    pub frames: Vec[RecoveredExecFrame],
+    pub materialized: Vec[MaterializedObject],
+}
+
+fn box_raw_by_ty(raw: i64, val_ty: u8) -> ScriptValue {
+    if val_ty == TY_I32 {
+        return ScriptValue.from_i64(raw)
+    }
+    if val_ty == TY_F64 {
+        return ScriptValue.from_f64(bits_to_f64(raw))
+    }
+    if val_ty == TY_BOOL {
+        return ScriptValue.from_bool(raw != 0)
+    }
+    if val_ty == TY_OBJ {
+        return ScriptValue.from_object(raw as u32)
+    }
+    return ScriptValue.from_i64(raw)
+}
+
+fn read_loc_value(
+    loc: ValLoc,
+    val_ty: u8,
+    machine: DeoptMachineState,
+    vobj_id_to_obj: HashMap[i64, i64],
+) -> ScriptValue {
+    if loc.kind == LOC_CONST_I32 {
+        return ScriptValue.from_i64(loc.imm_i64)
+    }
+    if loc.kind == LOC_CONST_F64 {
+        return ScriptValue.from_f64(bits_to_f64(loc.imm_i64))
+    }
+    if loc.kind == LOC_CONST_BOOL {
+        return ScriptValue.from_bool(loc.imm_i64 != 0)
+    }
+    if loc.kind == LOC_CONST_TAGGED {
+        return ScriptValue { tag: loc.tag, flags: 0, extra: 0, aux: loc.aux_u32, payload: loc.imm_i64 }
+    }
+    if loc.kind == LOC_VIRTUAL_OBJ {
+        if let Some(oid) = vobj_id_to_obj.get_copy(loc.reg_or_slot as i64) {
+            return ScriptValue.from_object(oid as u32)
+        }
+        return ScriptValue.undefined()
+    }
+    if loc.kind == LOC_GPR {
+        let idx = loc.reg_or_slot as i64
+        if idx >= 0 && idx < machine.gpr_vals.len() {
+            return box_raw_by_ty(machine.gpr_vals.as_slice()[idx], val_ty)
+        }
+        return ScriptValue.undefined()
+    }
+    if loc.kind == LOC_FPR {
+        let idx = loc.reg_or_slot as i64
+        if idx >= 0 && idx < machine.fpr_bits.len() {
+            return ScriptValue.from_f64(bits_to_f64(machine.fpr_bits.as_slice()[idx]))
+        }
+        return ScriptValue.undefined()
+    }
+    if loc.kind == LOC_SPILL {
+        let idx = loc.reg_or_slot as i64
+        if idx >= 0 && idx < machine.spill_vals.len() {
+            return box_raw_by_ty(machine.spill_vals.as_slice()[idx], val_ty)
+        }
+        return ScriptValue.undefined()
+    }
+    return ScriptValue.undefined()
+}
+
+/// Reconstruct the complete inline `ExecFrame` chain and materialize all
+/// scalar-replaced `VirtualObjDesc` objects with exact shape, fields, and
+/// deduplicated object identity from a captured `DeoptMachineState`.
+pub fn recover_from_deopt(
+    fs_table: FrameStateTable,
+    fs_id: i32,
+    mut machine: DeoptMachineState,
+) -> Result[DeoptRecoveryResult, String] {
+    if fs_id < 0 || (fs_id as i64) >= fs_table.states.len() {
+        return Err("invalid FrameStateId for deopt recovery")
+    }
+
+    // Collect inline frame chain from innermost -> outermost, then reverse to caller -> callee.
+    let mut chain_ids = Vec[i32].new()
+    let mut cur = fs_id
+    let mut guard_steps = 0
+    while cur >= 0 {
+        if guard_steps > 32 {
+            return Err("cyclic FrameState caller chain")
+        }
+        if (cur as i64) >= fs_table.states.len() {
+            return Err("out-of-range caller FrameStateId")
+        }
+        chain_ids.push(cur)
+        cur = fs_table.states.as_slice()[cur as i64].caller_fs_id
+        guard_steps += 1
+    }
+
+    // Phase 1: Assign stable unique heap object IDs to every distinct VirtualObjDesc
+    // across the entire inline chain first (handles aliasing & cyclic/nested vobjs!).
+    let mut vobj_to_oid = HashMap[i64, i64].with_capacity(16)
+    let mut materialized = Vec[MaterializedObject].new()
+
+    let mut ci = chain_ids.len() - 1
+    while ci >= 0 {
+        let fid = chain_ids.as_slice()[ci]
+        let vobjs = fs_table.states.as_slice()[fid as i64].vobjs.as_slice()
+        let mut vi = 0
+        while vi < vobjs.len() {
+            let vid = vobjs[vi].vobj_id as i64
+            if vobj_to_oid.get_copy(vid) == None {
+                let oid = machine.next_obj_id
+                machine.next_obj_id += 1
+                let _ = vobj_to_oid.insert(vid, oid as i64)
+                materialized.push(MaterializedObject {
+                    obj_id: oid,
+                    vobj_id: vobjs[vi].vobj_id,
+                    shape_id: vobjs[vi].shape_id,
+                    alloc_kind: vobjs[vi].alloc_kind,
+                    fields: Vec[MaterializedField].with_capacity(vobjs[vi].fields.len()),
+                })
+            }
+            vi += 1
+        }
+        ci -= 1
+    }
+
+    // Phase 2: Populate every materialized object's fields (now all nested vobj IDs resolve!).
+    let mut mi = 0
+    while mi < materialized.len() {
+        let target_vid = materialized.as_slice()[mi].vobj_id
+        // Locate its recipe in the chain (innermost wins if refined).
+        let mut found = false
+        let mut k = 0
+        while k < chain_ids.len() && !found {
+            let fid = chain_ids.as_slice()[k]
+            let vobjs = fs_table.states.as_slice()[fid as i64].vobjs.as_slice()
+            let mut vi = 0
+            while vi < vobjs.len() {
+                if vobjs[vi].vobj_id == target_vid {
+                    let flds = vobjs[vi].fields.as_slice()
+                    let mut fi = 0
+                    while fi < flds.len() {
+                        let fr = flds[fi]
+                        let val = read_loc_value(fr.loc, fr.val_ty, machine, vobj_to_oid)
+                        materialized.as_mut_slice()[mi].fields.push(MaterializedField {
+                            slot: fr.slot,
+                            prop_key: fr.prop_key,
+                            value: val,
+                        })
+                        fi += 1
+                    }
+                    found = true
+                    break
+                }
+                vi += 1
+            }
+            k += 1
+        }
+        mi += 1
+    }
+
+    // Phase 3: Reconstruct each ExecFrame's virtual register file (outermost -> innermost).
+    let mut frames = Vec[RecoveredExecFrame].with_capacity(chain_ids.len())
+    ci = chain_ids.len() - 1
+    while ci >= 0 {
+        let fid = chain_ids.as_slice()[ci]
+        let entries = fs_table.states.as_slice()[fid as i64].entries.as_slice()
+        let mut max_vreg: i64 = -1
+        let mut ei = 0
+        while ei < entries.len() {
+            if (entries[ei].vreg as i64) > max_vreg {
+                max_vreg = entries[ei].vreg as i64
+            }
+            ei += 1
+        }
+        let reg_len = max_vreg + 1
+        let mut vregs = Vec[ScriptValue].with_capacity(if reg_len > 0 { reg_len } else { 0 })
+        let mut r = 0
+        while r < reg_len {
+            vregs.push(ScriptValue.undefined())
+            r += 1
+        }
+        ei = 0
+        while ei < entries.len() {
+            let e = entries[ei]
+            let val = read_loc_value(e.loc, e.val_ty, machine, vobj_to_oid)
+            let _ = vregs.set(e.vreg as i64, val)
+            ei += 1
+        }
+        let fs_slice = fs_table.states.as_slice()
+        let f_idx = fid as i64
+        frames.push(RecoveredExecFrame {
+            func_id: fs_slice[f_idx].func_id,
+            kbc_pc: fs_slice[f_idx].kbc_pc,
+            resume_after: fs_slice[f_idx].resume_after,
+            fuel_pos: fs_slice[f_idx].fuel_pos,
+            inline_depth: fs_slice[f_idx].inline_depth,
+            return_vreg: fs_slice[f_idx].return_vreg,
+            vregs: vregs,
+        })
+        ci -= 1
+    }
+
+    return Ok(DeoptRecoveryResult {
+        frames: frames,
+        materialized: materialized,
+    })
+}

@@ -1,0 +1,1174 @@
+//! Speculative Type Specialization, Unboxing, Loop Phi Unboxing, Shape Guard
+//! Hoisting, Range/Bounds Check Elimination, Load/Store Forwarding, GVN/CSE/DCE,
+//! and Graal Assumption Anchoring (§2.8, §2.10).
+
+package x.script.jit.optimizing
+
+import framestate
+import graph
+import std.collections.{HashMap, Vec}
+import x.script.{
+    BIN_ADD, BIN_DIV, BIN_EQ_STRICT, BIN_GE, BIN_GT, BIN_LE, BIN_LT, BIN_MUL,
+    BIN_NE_STRICT, BIN_SUB,
+    TAG_FLOAT, TAG_INT,
+    bits_to_f64, f64_to_bits,
+}
+
+@derive(BitwiseCopy)
+pub struct SpecializeStats {
+    pub ops_specialized_i32: i64,
+    pub ops_specialized_f64: i64,
+    pub phis_unboxed: i64,
+    pub tags_eliminated: i64,
+    pub boxes_eliminated: i64,
+    pub unboxes_eliminated: i64,
+    pub shape_guards_hoisted: i64,
+    pub shape_guards_eliminated: i64,
+    pub tag_guards_hoisted: i64,
+    pub bounds_checks_eliminated: i64,
+    pub loads_forwarded: i64,
+    pub stores_eliminated: i64,
+    pub gvn_cse_eliminated: i64,
+    pub constants_folded: i64,
+    pub dce_killed: i64,
+    pub assumptions_anchored: i64,
+}
+
+impl SpecializeStats {
+    pub fn zero() -> SpecializeStats {
+        return SpecializeStats {
+            ops_specialized_i32: 0,
+            ops_specialized_f64: 0,
+            phis_unboxed: 0,
+            tags_eliminated: 0,
+            boxes_eliminated: 0,
+            unboxes_eliminated: 0,
+            shape_guards_hoisted: 0,
+            shape_guards_eliminated: 0,
+            tag_guards_hoisted: 0,
+            bounds_checks_eliminated: 0,
+            loads_forwarded: 0,
+            stores_eliminated: 0,
+            gvn_cse_eliminated: 0,
+            constants_folded: 0,
+            dce_killed: 0,
+            assumptions_anchored: 0,
+        }
+    }
+}
+
+fn is_cmp_subop(subop: u32) -> bool {
+    let s = subop as u16
+    return s == BIN_LT || s == BIN_LE || s == BIN_GT || s == BIN_GE || s == BIN_EQ_STRICT || s == BIN_NE_STRICT
+}
+
+fn is_i32_arith_subop(subop: u32) -> bool {
+    let s = subop as u16
+    return s == BIN_ADD || s == BIN_SUB || s == BIN_MUL
+}
+
+fn is_f64_arith_subop(subop: u32) -> bool {
+    let s = subop as u16
+    return s == BIN_ADD || s == BIN_SUB || s == BIN_MUL || s == BIN_DIV
+}
+
+fn node_is_proven_i32(g: SsaGraph, nid: i32) -> bool {
+    if nid < 0 || (nid as i64) >= g.nodes.len() { return false }
+    let n = g.node_view(nid)
+    if n.dead { return false }
+    if n.ty == TY_I32 { return true }
+    if n.op == SSA_BOX_I32 { return true }
+    if n.op == SSA_GUARD_TAG && n.aux_u32 == (TAG_INT as u32) { return true }
+    return false
+}
+
+fn node_is_proven_f64(g: SsaGraph, nid: i32) -> bool {
+    if nid < 0 || (nid as i64) >= g.nodes.len() { return false }
+    let n = g.node_view(nid)
+    if n.dead { return false }
+    if n.ty == TY_F64 { return true }
+    if n.op == SSA_BOX_F64 { return true }
+    if n.op == SSA_GUARD_TAG && n.aux_u32 == (TAG_FLOAT as u32) { return true }
+    return false
+}
+
+/// Phase 1: Lower `SSA_GENERIC_BINARY` into speculative unboxed i32/f64 ops
+/// guided by `FeedbackProfile` or already-proven operand types.
+fn specialize_generic_ops(mut g: SsaGraph, feedback: FeedbackProfile, mut stats: SpecializeStats) -> void {
+    let n_count = g.nodes.len()
+    let mut i: i64 = 0
+    while i < n_count {
+        if g.bailed_out { return }
+        let node = g.node_view(i as i32)
+        if node.dead || node.op != SSA_GENERIC_BINARY {
+            i += 1
+            continue
+        }
+        let nid = node.id
+        let lhs = node.in0
+        let rhs = node.in1
+        let subop = node.aux_u32
+        let fs_id = node.fs_id
+        let pc = node.kbc_pc
+
+        let mut fb_kind: u8 = FB_NONE
+        if let Some(afb) = feedback.get_arith(pc) {
+            fb_kind = afb.kind
+        }
+        if fb_kind == FB_NONE {
+            if node_is_proven_i32(g, lhs) && node_is_proven_i32(g, rhs) {
+                fb_kind = FB_I32
+            } else if node_is_proven_f64(g, lhs) && node_is_proven_f64(g, rhs) {
+                fb_kind = FB_F64
+            }
+        }
+
+        if fb_kind == FB_I32 && (is_i32_arith_subop(subop) || is_cmp_subop(subop)) {
+            let l_u = if g.nodes.as_slice()[lhs as i64].ty == TY_I32 {
+                lhs
+            } else {
+                let gl = g.insert_before_node(nid, SSA_GUARD_TAG, TY_ANY, lhs, SSA_INVALID_NODE, SSA_INVALID_NODE, TAG_INT as u32, DEOPT_TYPE_GUARD, 0, fs_id, pc)
+                g.insert_before_node(nid, SSA_UNBOX_I32, TY_I32, gl, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, fs_id, pc)
+            }
+            let r_u = if g.nodes.as_slice()[rhs as i64].ty == TY_I32 {
+                rhs
+            } else {
+                let gr = g.insert_before_node(nid, SSA_GUARD_TAG, TY_ANY, rhs, SSA_INVALID_NODE, SSA_INVALID_NODE, TAG_INT as u32, DEOPT_TYPE_GUARD, 0, fs_id, pc)
+                g.insert_before_node(nid, SSA_UNBOX_I32, TY_I32, gr, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, fs_id, pc)
+            }
+
+            if is_cmp_subop(subop) {
+                let cmp = g.insert_before_node(nid, SSA_CMP_I32, TY_BOOL, l_u, r_u, SSA_INVALID_NODE, subop, 0, 0, SSA_INVALID_FS, pc)
+                g.replace_all_uses(nid, cmp)
+                g.kill_node(nid)
+            } else {
+                let arith_op = if (subop as u16) == BIN_ADD { SSA_ADD_I32_OVF }
+                               else if (subop as u16) == BIN_SUB { SSA_SUB_I32_OVF }
+                               else { SSA_MUL_I32_OVF }
+                let raw = g.insert_before_node(nid, arith_op, TY_I32, l_u, r_u, SSA_INVALID_NODE, DEOPT_OVERFLOW_I32, 0, 0, fs_id, pc)
+                let boxed = g.insert_before_node(nid, SSA_BOX_I32, TY_ANY, raw, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, pc)
+                g.replace_all_uses(nid, boxed)
+                g.kill_node(nid)
+            }
+            stats.ops_specialized_i32 += 1
+        } else if fb_kind == FB_F64 && (is_f64_arith_subop(subop) || is_cmp_subop(subop)) {
+            let l_u = if g.nodes.as_slice()[lhs as i64].ty == TY_F64 {
+                lhs
+            } else {
+                let gl = g.insert_before_node(nid, SSA_GUARD_TAG, TY_ANY, lhs, SSA_INVALID_NODE, SSA_INVALID_NODE, TAG_FLOAT as u32, DEOPT_TYPE_GUARD, 0, fs_id, pc)
+                g.insert_before_node(nid, SSA_UNBOX_F64, TY_F64, gl, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, fs_id, pc)
+            }
+            let r_u = if g.nodes.as_slice()[rhs as i64].ty == TY_F64 {
+                rhs
+            } else {
+                let gr = g.insert_before_node(nid, SSA_GUARD_TAG, TY_ANY, rhs, SSA_INVALID_NODE, SSA_INVALID_NODE, TAG_FLOAT as u32, DEOPT_TYPE_GUARD, 0, fs_id, pc)
+                g.insert_before_node(nid, SSA_UNBOX_F64, TY_F64, gr, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, fs_id, pc)
+            }
+
+            if is_cmp_subop(subop) {
+                let cmp = g.insert_before_node(nid, SSA_CMP_F64, TY_BOOL, l_u, r_u, SSA_INVALID_NODE, subop, 0, 0, SSA_INVALID_FS, pc)
+                g.replace_all_uses(nid, cmp)
+                g.kill_node(nid)
+            } else {
+                let arith_op = if (subop as u16) == BIN_ADD { SSA_ADD_F64 }
+                               else if (subop as u16) == BIN_SUB { SSA_SUB_F64 }
+                               else if (subop as u16) == BIN_MUL { SSA_MUL_F64 }
+                               else { SSA_DIV_F64 }
+                let raw = g.insert_before_node(nid, arith_op, TY_F64, l_u, r_u, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, pc)
+                let boxed = g.insert_before_node(nid, SSA_BOX_F64, TY_ANY, raw, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, pc)
+                g.replace_all_uses(nid, boxed)
+                g.kill_node(nid)
+            }
+            stats.ops_specialized_f64 += 1
+        }
+        i += 1
+    }
+}
+
+fn phi_operand_is_i32_or_phi(g: SsaGraph, inp: i32, self_pid: i32) -> bool {
+    if inp == self_pid { return true }
+    let n = g.node_view(inp)
+    if n.op == SSA_BOX_I32 || n.ty == TY_I32 { return true }
+    if n.op == SSA_PHI {
+        // Allow Phi cycles whose non-Phi operands are all BoxI32 / TY_I32.
+        let sub = g.nodes.as_slice()[inp as i64].extra_inputs.as_slice()
+        let mut k = 0
+        while k < sub.len() {
+            let s = sub[k]
+            if s != inp && s != self_pid {
+                let sn = g.node_view(s)
+                if sn.op != SSA_BOX_I32 && sn.ty != TY_I32 && sn.op != SSA_PHI {
+                    return false
+                }
+            }
+            k += 1
+        }
+        return true
+    }
+    return false
+}
+
+fn phi_operand_is_f64_or_phi(g: SsaGraph, inp: i32, self_pid: i32) -> bool {
+    if inp == self_pid { return true }
+    let n = g.node_view(inp)
+    if n.op == SSA_BOX_F64 || n.ty == TY_F64 { return true }
+    if n.op == SSA_PHI {
+        let sub = g.nodes.as_slice()[inp as i64].extra_inputs.as_slice()
+        let mut k = 0
+        while k < sub.len() {
+            let s = sub[k]
+            if s != inp && s != self_pid {
+                let sn = g.node_view(s)
+                if sn.op != SSA_BOX_F64 && sn.ty != TY_F64 && sn.op != SSA_PHI {
+                    return false
+                }
+            }
+            k += 1
+        }
+        return true
+    }
+    return false
+}
+
+/// Phase 2: Unbox loop-carried & diamond-merged `SSA_PHI` nodes (converting boxed
+/// `TY_ANY` phis to native `TY_I32` or `TY_F64` SSA values, including Phi cycles!).
+fn unbox_loop_phis(mut g: SsaGraph, mut stats: SpecializeStats) -> void {
+    let mut pass = 0
+    while pass < 3 {
+        let prev_unboxed = stats.phis_unboxed
+        let nb = g.blocks.len()
+        let mut bi: i64 = 0
+        while bi < nb {
+            if g.bailed_out { return }
+            let bnodes = g.blocks.as_slice()[bi].nodes.clone()
+            let mut ni = 0
+            while ni < bnodes.len() {
+                let pid = bnodes.as_slice()[ni]
+                let pnode = g.node_view(pid)
+                if pnode.dead || pnode.op != SSA_PHI || pnode.ty != TY_ANY {
+                    ni += 1
+                    continue
+                }
+                let inputs = g.nodes.as_slice()[pid as i64].extra_inputs.clone()
+                if inputs.len() < 2 {
+                    ni += 1
+                    continue
+                }
+
+                // Check if all incoming operands are BoxI32 / TY_I32 / compatible Phi.
+                let mut all_i32 = true
+                let mut all_f64 = true
+                let mut has_box_i32 = false
+                let mut has_box_f64 = false
+                let mut k = 0
+                while k < inputs.len() {
+                    let inp = inputs.as_slice()[k]
+                    if inp != pid {
+                        let in_node = g.node_view(inp)
+                        if in_node.op == SSA_BOX_I32 || in_node.ty == TY_I32 {
+                            has_box_i32 = true
+                        }
+                        if !phi_operand_is_i32_or_phi(g, inp, pid) {
+                            all_i32 = false
+                        }
+                        if in_node.op == SSA_BOX_F64 || in_node.ty == TY_F64 {
+                            has_box_f64 = true
+                        }
+                        if !phi_operand_is_f64_or_phi(g, inp, pid) {
+                            all_f64 = false
+                        }
+                    }
+                    k += 1
+                }
+
+                if all_i32 && has_box_i32 {
+                    g.nodes.as_mut_slice()[pid as i64].ty = TY_I32
+                    k = 0
+                    while k < inputs.len() {
+                        let inp = inputs.as_slice()[k]
+                        if inp != pid && g.nodes.as_slice()[inp as i64].op == SSA_BOX_I32 {
+                            let raw_in = g.nodes.as_slice()[inp as i64].in0
+                            let _ = g.nodes.as_mut_slice()[pid as i64].extra_inputs.set(k, raw_in)
+                        }
+                        k += 1
+                    }
+                    let box_wrap = g.insert_after_phis(bi as i32, SSA_BOX_I32, TY_ANY, pid, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, pnode.kbc_pc)
+                    let mut u: i64 = 0
+                    while u < g.nodes.len() {
+                        if u != (box_wrap as i64) && u != (pid as i64) && !g.nodes.as_slice()[u].dead {
+                            if g.nodes.as_slice()[u].in0 == pid { g.nodes.as_mut_slice()[u].in0 = box_wrap }
+                            if g.nodes.as_slice()[u].in1 == pid { g.nodes.as_mut_slice()[u].in1 = box_wrap }
+                            if g.nodes.as_slice()[u].in2 == pid { g.nodes.as_mut_slice()[u].in2 = box_wrap }
+                            let mut ej = 0
+                            while ej < g.nodes.as_slice()[u].extra_inputs.len() {
+                                if g.nodes.as_slice()[u].extra_inputs.as_slice()[ej] == pid {
+                                    // Keep raw `pid` for already-unboxed TY_I32 Phis!
+                                    if g.nodes.as_slice()[u].op == SSA_PHI && g.nodes.as_slice()[u].ty == TY_I32 {
+                                        // already TY_I32
+                                    } else {
+                                        let _ = g.nodes.as_mut_slice()[u].extra_inputs.set(ej, box_wrap)
+                                    }
+                                }
+                                ej += 1
+                            }
+                        }
+                        u += 1
+                    }
+                    g.framestates.patch_ssa_node(pid, pid, TY_I32)
+                    stats.phis_unboxed += 1
+                } else if all_f64 && has_box_f64 {
+                    g.nodes.as_mut_slice()[pid as i64].ty = TY_F64
+                    k = 0
+                    while k < inputs.len() {
+                        let inp = inputs.as_slice()[k]
+                        if inp != pid && g.nodes.as_slice()[inp as i64].op == SSA_BOX_F64 {
+                            let raw_in = g.nodes.as_slice()[inp as i64].in0
+                            let _ = g.nodes.as_mut_slice()[pid as i64].extra_inputs.set(k, raw_in)
+                        }
+                        k += 1
+                    }
+                    let box_wrap = g.insert_after_phis(bi as i32, SSA_BOX_F64, TY_ANY, pid, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, pnode.kbc_pc)
+                    let mut u: i64 = 0
+                    while u < g.nodes.len() {
+                        if u != (box_wrap as i64) && u != (pid as i64) && !g.nodes.as_slice()[u].dead {
+                            if g.nodes.as_slice()[u].in0 == pid { g.nodes.as_mut_slice()[u].in0 = box_wrap }
+                            if g.nodes.as_slice()[u].in1 == pid { g.nodes.as_mut_slice()[u].in1 = box_wrap }
+                            if g.nodes.as_slice()[u].in2 == pid { g.nodes.as_mut_slice()[u].in2 = box_wrap }
+                            let mut ej = 0
+                            while ej < g.nodes.as_slice()[u].extra_inputs.len() {
+                                if g.nodes.as_slice()[u].extra_inputs.as_slice()[ej] == pid {
+                                    if g.nodes.as_slice()[u].op == SSA_PHI && g.nodes.as_slice()[u].ty == TY_F64 {
+                                        // already TY_F64
+                                    } else {
+                                        let _ = g.nodes.as_mut_slice()[u].extra_inputs.set(ej, box_wrap)
+                                    }
+                                }
+                                ej += 1
+                            }
+                        }
+                        u += 1
+                    }
+                    g.framestates.patch_ssa_node(pid, pid, TY_F64)
+                    stats.phis_unboxed += 1
+                }
+
+                ni += 1
+            }
+            bi += 1
+        }
+        if stats.phis_unboxed == prev_unboxed {
+            break
+        }
+        pass += 1
+    }
+}
+
+/// Phase 3: Eliminate redundant `GuardTag`, `UnboxI32(BoxI32(x))`, `UnboxF64(BoxF64(x))`,
+/// hoist loop-invariant `GuardTag` + `Unbox` to loop preheaders, and rewrite
+/// FrameState references to BoxI32/BoxF64 -> raw unboxed values for deopt-side boxing.
+fn annihilate_boxes_and_tag_guards(mut g: SsaGraph, mut stats: SpecializeStats) -> void {
+    // 3a. Local & dominator-based GuardTag / Box / Unbox cancellation.
+    let mut changed = true
+    let mut iter = 0
+    while changed && iter < 8 {
+        changed = false
+        iter += 1
+        let rpo = g.compute_rpo()
+        let mut ri = 0
+        while ri < rpo.len() {
+            let bid = rpo.as_slice()[ri]
+            let bnodes = g.blocks.as_slice()[bid as i64].nodes.clone()
+            let mut ni = 0
+            while ni < bnodes.len() {
+                let nid = bnodes.as_slice()[ni]
+                let node = g.node_view(nid)
+                if node.dead {
+                    ni += 1
+                    continue
+                }
+                if node.op == SSA_GUARD_TAG {
+                    let src = node.in0
+                    if src >= 0 {
+                        let snode = g.node_view(src)
+                        let exp_tag = node.aux_u32
+                        let redundant = (snode.op == SSA_BOX_I32 && exp_tag == (TAG_INT as u32)) ||
+                            (snode.op == SSA_BOX_F64 && exp_tag == (TAG_FLOAT as u32)) ||
+                            (snode.op == SSA_GUARD_TAG && snode.aux_u32 == exp_tag)
+                        if redundant {
+                            g.replace_all_uses(nid, src)
+                            g.kill_node(nid)
+                            stats.tags_eliminated += 1
+                            changed = true
+                            ni += 1
+                            continue
+                        }
+                        // Check if a dominating GuardTag(src, exp_tag) already exists.
+                        let mut dom_found: i32 = SSA_INVALID_NODE
+                        let mut k: i64 = 0
+                        while k < g.nodes.len() {
+                            let cand = g.node_view(k as i32)
+                            if !cand.dead && cand.id != nid && cand.op == SSA_GUARD_TAG &&
+                               cand.in0 == src && cand.aux_u32 == exp_tag &&
+                               g.dominates(cand.block_id, bid) &&
+                               (cand.block_id != bid || cand.id < nid) {
+                                dom_found = cand.id
+                                break
+                            }
+                            k += 1
+                        }
+                        if dom_found != SSA_INVALID_NODE {
+                            g.replace_all_uses(nid, dom_found)
+                            g.kill_node(nid)
+                            stats.tags_eliminated += 1
+                            changed = true
+                            ni += 1
+                            continue
+                        }
+                    }
+                } else if node.op == SSA_UNBOX_I32 {
+                    let src = node.in0
+                    if src >= 0 && g.nodes.as_slice()[src as i64].op == SSA_BOX_I32 {
+                        let raw = g.nodes.as_slice()[src as i64].in0
+                        g.replace_all_uses(nid, raw)
+                        g.kill_node(nid)
+                        stats.unboxes_eliminated += 1
+                        changed = true
+                    } else if src >= 0 && g.nodes.as_slice()[src as i64].ty == TY_I32 {
+                        g.replace_all_uses(nid, src)
+                        g.kill_node(nid)
+                        stats.unboxes_eliminated += 1
+                        changed = true
+                    }
+                } else if node.op == SSA_UNBOX_F64 {
+                    let src = node.in0
+                    if src >= 0 && g.nodes.as_slice()[src as i64].op == SSA_BOX_F64 {
+                        let raw = g.nodes.as_slice()[src as i64].in0
+                        g.replace_all_uses(nid, raw)
+                        g.kill_node(nid)
+                        stats.unboxes_eliminated += 1
+                        changed = true
+                    } else if src >= 0 && g.nodes.as_slice()[src as i64].ty == TY_F64 {
+                        g.replace_all_uses(nid, src)
+                        g.kill_node(nid)
+                        stats.unboxes_eliminated += 1
+                        changed = true
+                    }
+                }
+                ni += 1
+            }
+            ri += 1
+        }
+    }
+
+    // 3b. Hoist loop-invariant GuardTag & UnboxI32/UnboxF64 to loop preheader.
+    let nb = g.blocks.len()
+    let mut bi: i64 = 0
+    while bi < nb {
+        let blk_depth = g.blocks.as_slice()[bi].loop_depth
+        let hdr = g.blocks.as_slice()[bi].loop_header_id
+        if blk_depth > 0 && hdr >= 0 {
+            let pre = g.blocks.as_slice()[hdr as i64].preheader_id
+            if pre >= 0 {
+                let bnodes = g.blocks.as_slice()[bi].nodes.clone()
+                let mut ni = 0
+                while ni < bnodes.len() {
+                    let nid = bnodes.as_slice()[ni]
+                    let node = g.node_view(nid)
+                    if !node.dead && (node.op == SSA_GUARD_TAG || node.op == SSA_UNBOX_I32 || node.op == SSA_UNBOX_F64) {
+                        let src = node.in0
+                        if src >= 0 {
+                            let src_blk = g.nodes.as_slice()[src as i64].block_id
+                            if src_blk != hdr && g.dominates(src_blk, pre) {
+                                g.move_node_before_terminator(nid, pre)
+                                if node.op == SSA_GUARD_TAG {
+                                    stats.tag_guards_hoisted += 1
+                                }
+                            }
+                        }
+                    }
+                    ni += 1
+                }
+            }
+        }
+        bi += 1
+    }
+
+    // 3c. Deopt-side boxing: rewrite FrameStates referencing BoxI32(x)/BoxF64(x)
+    // to reference `x` directly (with TY_I32/TY_F64) so Box ops inside loops become dead!
+    let mut i: i64 = 0
+    while i < g.nodes.len() {
+        let node = g.node_view(i as i32)
+        if !node.dead && node.op == SSA_BOX_I32 && node.in0 >= 0 {
+            g.framestates.patch_ssa_node(node.id, node.in0, TY_I32)
+        } else if !node.dead && node.op == SSA_BOX_F64 && node.in0 >= 0 {
+            g.framestates.patch_ssa_node(node.id, node.in0, TY_F64)
+        }
+        i += 1
+    }
+
+    // 3d. Sink BoxI32 / BoxF64 out of loops to observable non-loop boundaries (§2.8.2):
+    //     If a Box inside a loop is ONLY used by nodes outside loops (e.g. Return in exit block),
+    //     materialize the Box in the external consumer block and kill the in-loop Box!
+    let box_scan = g.nodes.len()
+    i = 0
+    while i < box_scan {
+        let node = g.node_view(i as i32)
+        if !node.dead && (node.op == SSA_BOX_I32 || node.op == SSA_BOX_F64) && node.in0 >= 0 {
+            let b_depth = g.blocks.as_slice()[node.block_id as i64].loop_depth
+            if b_depth > 0 {
+                let mut has_in_loop_use = false
+                let mut ext_users = Vec[i32].new()
+                let mut u: i64 = 0
+                while u < g.nodes.len() {
+                    let un = g.node_view(u as i32)
+                    if !un.dead {
+                        let mut uses_box = un.in0 == node.id || un.in1 == node.id || un.in2 == node.id
+                        if !uses_box {
+                            let ex = g.nodes.as_slice()[u].extra_inputs.as_slice()
+                            let mut ej = 0
+                            while ej < ex.len() {
+                                if ex[ej] == node.id { uses_box = true; break }
+                                ej += 1
+                            }
+                        }
+                        if uses_box {
+                            if g.blocks.as_slice()[un.block_id as i64].loop_depth > 0 {
+                                has_in_loop_use = true
+                                break
+                            }
+                            ext_users.push(un.id)
+                        }
+                    }
+                    u += 1
+                }
+                if !has_in_loop_use && ext_users.len() > 0 {
+                    let mut ei = 0
+                    while ei < ext_users.len() {
+                        let uid = ext_users.as_slice()[ei]
+                        let sunk = g.insert_before_node(uid, node.op, TY_ANY, node.in0, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, node.kbc_pc)
+                        if g.nodes.as_slice()[uid as i64].in0 == node.id { g.nodes.as_mut_slice()[uid as i64].in0 = sunk }
+                        if g.nodes.as_slice()[uid as i64].in1 == node.id { g.nodes.as_mut_slice()[uid as i64].in1 = sunk }
+                        if g.nodes.as_slice()[uid as i64].in2 == node.id { g.nodes.as_mut_slice()[uid as i64].in2 = sunk }
+                        let mut ej = 0
+                        while ej < g.nodes.as_slice()[uid as i64].extra_inputs.len() {
+                            if g.nodes.as_slice()[uid as i64].extra_inputs.as_slice()[ej] == node.id {
+                                let _ = g.nodes.as_mut_slice()[uid as i64].extra_inputs.set(ej, sunk)
+                            }
+                            ej += 1
+                        }
+                        ei += 1
+                    }
+                    g.kill_node(node.id)
+                    stats.boxes_eliminated += 1
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+/// Phase 4: Anchor Graal Assumptions (`ShapeLayoutStable`, `ProtoChainStable`,
+/// `ArrayReprStable`) once in entry block dominating the whole function (§2.10).
+fn anchor_assumptions(mut g: SsaGraph, mut stats: SpecializeStats) -> void {
+    if g.blocks.len() == 0 { return }
+    let mut shapes_seen = HashMap[i64, i64].new()
+    let mut has_array_ops = false
+    let mut first_fs: i32 = SSA_INVALID_FS
+
+    let mut i: i64 = 0
+    while i < g.nodes.len() {
+        let node = g.node_view(i as i32)
+        if !node.dead {
+            if first_fs == SSA_INVALID_FS && node.fs_id >= 0 {
+                first_fs = node.fs_id
+            }
+            if node.op == SSA_GUARD_SHAPE && node.aux_u32 > 0 {
+                let _ = shapes_seen.insert(node.aux_u32 as i64, 1)
+            } else if node.op == SSA_LOAD_ELEM || node.op == SSA_STORE_ELEM || node.op == SSA_ARRAY_LEN {
+                has_array_ops = true
+            }
+        }
+        i += 1
+    }
+
+    if first_fs == SSA_INVALID_FS {
+        return
+    }
+
+    // Anchor one ShapeLayoutStable assumption per distinct guarded shape.
+    i = 0
+    let mut anchored_shapes = HashMap[i64, i64].new()
+    while i < g.nodes.len() {
+        let node = g.node_view(i as i32)
+        if !node.dead && node.op == SSA_GUARD_SHAPE && node.aux_u32 > 0 {
+            let sid = node.aux_u32 as i64
+            if anchored_shapes.get_copy(sid) == None {
+                let _ = anchored_shapes.insert(sid, 1)
+                let a = g.assumptions.register(ASSUMP_SHAPE_LAYOUT_STABLE, node.aux_u32)
+                let _ = g.insert_before_terminator(0, SSA_GUARD_ASSUMPTION, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, a.id, a.epoch, ASSUMP_SHAPE_LAYOUT_STABLE as i64, first_fs, 0)
+                stats.assumptions_anchored += 1
+            }
+        }
+        i += 1
+    }
+
+    if has_array_ops {
+        let a = g.assumptions.register(ASSUMP_ARRAY_REPR_STABLE, 0)
+        let _ = g.insert_before_terminator(0, SSA_GUARD_ASSUMPTION, TY_VOID, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, a.id, a.epoch, ASSUMP_ARRAY_REPR_STABLE as i64, first_fs, 0)
+        stats.assumptions_anchored += 1
+    }
+}
+
+fn loop_has_shape_mutation(g: SsaGraph, loop_header: i32) -> bool {
+    let nb = g.blocks.len()
+    let mut bi: i64 = 0
+    while bi < nb {
+        let b_depth = g.blocks.as_slice()[bi].loop_depth
+        let b_id = g.blocks.as_slice()[bi].id
+        if b_depth > 0 && (b_id == loop_header || g.dominates(loop_header, b_id)) {
+            let ns = g.blocks.as_slice()[bi].nodes.as_slice()
+            let mut ni = 0
+            while ni < ns.len() {
+                let node = g.node_view(ns[ni])
+                if !node.dead {
+                    if node.op == SSA_CALL || node.op == SSA_GENERIC_BINARY || node.op == SSA_GENERIC_UNARY {
+                        return true
+                    }
+                }
+                ni += 1
+            }
+        }
+        bi += 1
+    }
+    return false
+}
+
+/// Phase 5: Loop-Invariant Shape Guard Hoisting & Dominator-based Redundant
+/// `GuardShape` Elimination (§2.8.2, §3.2 #10).
+fn hoist_and_elim_shape_guards(mut g: SsaGraph, mut stats: SpecializeStats) -> void {
+    // 5a. Hoist loop-invariant GuardShape out of loops into their preheaders!
+    let nb = g.blocks.len()
+    let mut bi: i64 = 0
+    while bi < nb {
+        let bdepth = g.blocks.as_slice()[bi].loop_depth
+        let hdr = g.blocks.as_slice()[bi].loop_header_id
+        if bdepth > 0 && hdr >= 0 {
+            let pre = g.blocks.as_slice()[hdr as i64].preheader_id
+            if pre >= 0 && !loop_has_shape_mutation(g, hdr) {
+                let bnodes = g.blocks.as_slice()[bi].nodes.clone()
+                let mut ni = 0
+                while ni < bnodes.len() {
+                    let nid = bnodes.as_slice()[ni]
+                    let node = g.node_view(nid)
+                    if !node.dead && node.op == SSA_GUARD_SHAPE && node.in0 >= 0 {
+                        let obj = node.in0
+                        let obj_blk = g.nodes.as_slice()[obj as i64].block_id
+                        if obj_blk != hdr && g.dominates(obj_blk, pre) {
+                            g.move_node_before_terminator(nid, pre)
+                            stats.shape_guards_hoisted += 1
+                        }
+                    }
+                    ni += 1
+                }
+            }
+        }
+        bi += 1
+    }
+
+    // 5b. Eliminate redundant dominated GuardShape(obj, shape_id).
+    let rpo = g.compute_rpo()
+    let mut ri = 0
+    while ri < rpo.len() {
+        let bid = rpo.as_slice()[ri]
+        let bnodes = g.blocks.as_slice()[bid as i64].nodes.clone()
+        let mut ni = 0
+        while ni < bnodes.len() {
+            let nid = bnodes.as_slice()[ni]
+            let node = g.node_view(nid)
+            if !node.dead && node.op == SSA_GUARD_SHAPE && node.in0 >= 0 {
+                let obj = node.in0
+                let exp_shape = node.aux_u32
+                let mut dom_guard: i32 = SSA_INVALID_NODE
+                // Also eliminate if obj is itself a GuardShape with same shape or AllocVirtualObj with matching shape.
+                let obj_node = g.node_view(obj)
+                if obj_node.op == SSA_GUARD_SHAPE && obj_node.aux_u32 == exp_shape {
+                    dom_guard = obj
+                } else if obj_node.op == SSA_ALLOC_VIRTUAL_OBJ && obj_node.aux_u32 == exp_shape && exp_shape > 0 {
+                    dom_guard = obj
+                } else {
+                    // Search for a dominating GuardShape(obj, exp_shape) with no shape mutation along path.
+                    let mut k: i64 = 0
+                    while k < g.nodes.len() {
+                        let cand = g.node_view(k as i32)
+                        if !cand.dead && cand.id != nid && cand.op == SSA_GUARD_SHAPE &&
+                           cand.in0 == obj && cand.aux_u32 == exp_shape &&
+                           g.dominates(cand.block_id, bid) &&
+                           (cand.block_id != bid || cand.id < nid) {
+                            // Verify no intervening Call in same block between cand and nid.
+                            let mut safe = true
+                            if cand.block_id == bid {
+                                let cur_nodes = g.blocks.as_slice()[bid as i64].nodes.as_slice()
+                                let mut seen_cand = false
+                                let mut ci = 0
+                                while ci < cur_nodes.len() {
+                                    let cn = cur_nodes[ci]
+                                    if cn == cand.id { seen_cand = true }
+                                    else if cn == nid { break }
+                                    else if seen_cand && g.nodes.as_slice()[cn as i64].op == SSA_CALL {
+                                        safe = false
+                                        break
+                                    }
+                                    ci += 1
+                                }
+                            } else {
+                                let hdr_b = g.blocks.as_slice()[bid as i64].loop_header_id
+                                if hdr_b >= 0 && loop_has_shape_mutation(g, hdr_b) {
+                                    safe = false
+                                }
+                            }
+                            if safe {
+                                dom_guard = cand.id
+                                break
+                            }
+                        }
+                        k += 1
+                    }
+                }
+
+                if dom_guard != SSA_INVALID_NODE {
+                    g.replace_all_uses(nid, dom_guard)
+                    g.kill_node(nid)
+                    stats.shape_guards_eliminated += 1
+                }
+            }
+            ni += 1
+        }
+        ri += 1
+    }
+}
+
+/// Phase 6: Range Analysis & Bounds Check Elimination (§2.8.3).
+/// Proves `0 <= i < arr.length` for canonical loop induction variables and
+/// constant indices, eliminating redundant `SSA_GUARD_RANGE` checks in hot loops.
+fn eliminate_bounds_checks(mut g: SsaGraph, mut stats: SpecializeStats) -> void {
+    // 6a. Hoist loop-invariant SSA_ARRAY_LEN out of call-free loops.
+    let nb = g.blocks.len()
+    let mut bi: i64 = 0
+    while bi < nb {
+        let bdepth = g.blocks.as_slice()[bi].loop_depth
+        let hdr = g.blocks.as_slice()[bi].loop_header_id
+        if bdepth > 0 && hdr >= 0 {
+            let pre = g.blocks.as_slice()[hdr as i64].preheader_id
+            if pre >= 0 && !loop_has_shape_mutation(g, hdr) {
+                let bnodes = g.blocks.as_slice()[bi].nodes.clone()
+                let mut ni = 0
+                while ni < bnodes.len() {
+                    let nid = bnodes.as_slice()[ni]
+                    let node = g.node_view(nid)
+                    if !node.dead && node.op == SSA_ARRAY_LEN && node.in0 >= 0 {
+                        let arr_blk = g.nodes.as_slice()[node.in0 as i64].block_id
+                        if arr_blk != hdr && g.dominates(arr_blk, pre) {
+                            g.move_node_before_terminator(nid, pre)
+                        }
+                    }
+                    ni += 1
+                }
+            }
+        }
+        bi += 1
+    }
+
+    // 6b. Collect induction variable bounds from loop headers:
+    //     iv = Phi(preheader: c0 >= 0, backedge: AddI32Ovf(iv, cstep > 0))
+    //     Header ends with Branch(CmpI32(BIN_LT, iv, limit), true_blk, false_blk)
+    //     => in blocks dominated by true_blk, 0 <= iv < limit!
+    let mut proven_iv = Vec[i32].new()
+    let mut proven_limit = Vec[i32].new()
+    let mut proven_dom_blk = Vec[i32].new()
+
+    bi = 0
+    while bi < nb {
+        let is_lh = g.blocks.as_slice()[bi].is_loop_header
+        let pre_id = g.blocks.as_slice()[bi].preheader_id
+        let b_nlen = g.blocks.as_slice()[bi].nodes.len()
+        if is_lh && pre_id >= 0 && b_nlen > 0 {
+            let term_id = g.blocks.as_slice()[bi].nodes.as_slice()[b_nlen - 1]
+            let term = g.node_view(term_id)
+            if !term.dead && term.op == SSA_BRANCH && term.in0 >= 0 {
+                let cond = g.node_view(term.in0)
+                if !cond.dead && cond.op == SSA_CMP_I32 && (cond.aux_u32 as u16) == BIN_LT {
+                    let iv_id = cond.in0
+                    let limit_id = cond.in1
+                    if iv_id >= 0 && g.nodes.as_slice()[iv_id as i64].op == SSA_PHI && g.nodes.as_slice()[iv_id as i64].block_id == (bi as i32) {
+                        let phi_inps = g.nodes.as_slice()[iv_id as i64].extra_inputs.as_slice()
+                        let phi_preds = g.nodes.as_slice()[iv_id as i64].phi_preds.as_slice()
+                        let mut init_nonneg = false
+                        let mut step_pos = false
+                        let mut k = 0
+                        while k < phi_inps.len() {
+                            let inp = phi_inps[k]
+                            let pred = phi_preds[k]
+                            let in_node = g.node_view(inp)
+                            if pred == pre_id {
+                                if in_node.op == SSA_CONST_I32 && in_node.imm_i64 >= 0 {
+                                    init_nonneg = true
+                                }
+                            } else {
+                                if in_node.op == SSA_ADD_I32_OVF && in_node.in0 == iv_id && in_node.in1 >= 0 {
+                                    let st_node = g.node_view(in_node.in1)
+                                    if st_node.op == SSA_CONST_I32 && st_node.imm_i64 > 0 {
+                                        step_pos = true
+                                    }
+                                }
+                            }
+                            k += 1
+                        }
+                        if init_nonneg && step_pos {
+                            proven_iv.push(iv_id)
+                            proven_limit.push(limit_id)
+                            proven_dom_blk.push(term.aux_u32 as i32)
+                        }
+                    }
+                }
+            }
+        }
+        bi += 1
+    }
+
+    // 6c. Eliminate proven GuardRange nodes.
+    let mut i: i64 = 0
+    while i < g.nodes.len() {
+        let node = g.node_view(i as i32)
+        if !node.dead && node.op == SSA_GUARD_RANGE && node.in0 >= 0 && node.in1 >= 0 {
+            let idx_id = node.in0
+            let len_id = node.in1
+            let idx_node = g.node_view(idx_id)
+            let len_node = g.node_view(len_id)
+            let mut elim = false
+
+            // Constant-proven range: 0 <= const_idx < const_len
+            if idx_node.op == SSA_CONST_I32 && len_node.op == SSA_CONST_I32 {
+                if idx_node.imm_i64 >= 0 && idx_node.imm_i64 < len_node.imm_i64 {
+                    elim = true
+                }
+            }
+
+            // Induction-variable proven range: 0 <= iv < limit && limit == len (or same ArrayLen(arr))
+            if !elim {
+                let mut pi = 0
+                while pi < proven_iv.len() {
+                    let piv = proven_iv.as_slice()[pi]
+                    let plim = proven_limit.as_slice()[pi]
+                    let pdom = proven_dom_blk.as_slice()[pi]
+                    let idx_matches = idx_id == piv ||
+                        (idx_node.op == SSA_UNBOX_I32 && idx_node.in0 == piv) ||
+                        (idx_node.op == SSA_BOX_I32 && idx_node.in0 == piv)
+                    let lim_matches = len_id == plim ||
+                        (len_node.op == SSA_ARRAY_LEN && plim >= 0 &&
+                         g.nodes.as_slice()[plim as i64].op == SSA_ARRAY_LEN &&
+                         len_node.in0 == g.nodes.as_slice()[plim as i64].in0)
+                    if idx_matches && lim_matches && g.dominates(pdom, node.block_id) {
+                        elim = true
+                        break
+                    }
+                    pi += 1
+                }
+            }
+
+            // Dominator duplicate GuardRange(idx, len) (including two ArrayLen nodes for the same array!).
+            if !elim {
+                let mut k: i64 = 0
+                while k < g.nodes.len() {
+                    let cand = g.node_view(k as i32)
+                    if !cand.dead && cand.id != node.id && cand.op == SSA_GUARD_RANGE &&
+                       cand.in0 == idx_id &&
+                       g.dominates(cand.block_id, node.block_id) &&
+                       (cand.block_id != node.block_id || cand.id < node.id) {
+                        let same_len = cand.in1 == len_id ||
+                            (cand.in1 >= 0 && len_node.op == SSA_ARRAY_LEN &&
+                             g.nodes.as_slice()[cand.in1 as i64].op == SSA_ARRAY_LEN &&
+                             g.nodes.as_slice()[cand.in1 as i64].in0 == len_node.in0)
+                        if same_len {
+                            elim = true
+                            break
+                        }
+                    }
+                    k += 1
+                }
+            }
+
+            if elim {
+                g.kill_node(node.id)
+                stats.bounds_checks_eliminated += 1
+            }
+        }
+        i += 1
+    }
+}
+
+fn pack_field_key(obj_id: i32, slot: u32) -> i64 {
+    return ((obj_id as i64) << 32) | (slot as i64)
+}
+
+/// Phase 7: Load/Store Forwarding & Dead Overwritten Store Elimination (§2.8.1).
+fn forward_loads_stores(mut g: SsaGraph, mut stats: SpecializeStats) -> void {
+    let nb = g.blocks.len()
+    let mut bi: i64 = 0
+    while bi < nb {
+        let bnodes = g.blocks.as_slice()[bi].nodes.clone()
+        // Per-block known field value & last store node keyed by (obj_id, slot).
+        let mut known_val = HashMap[i64, i64].new()
+        let mut last_store = HashMap[i64, i64].new()
+
+        let mut ni = 0
+        while ni < bnodes.len() {
+            let nid = bnodes.as_slice()[ni]
+            let node = g.node_view(nid)
+            if node.dead {
+                ni += 1
+                continue
+            }
+            if node.op == SSA_CALL || node.op == SSA_GENERIC_BINARY || node.op == SSA_GENERIC_UNARY {
+                // Unknown call may observe or mutate heap -> invalidate cache.
+                known_val.clear()
+                last_store.clear()
+            } else if node.op == SSA_STORE_FIELD || node.op == SSA_STORE_SLOT {
+                let fkey = pack_field_key(node.in0, node.aux_u32)
+                // If there was a previous un-observed store to the exact same (obj, slot)
+                // in this basic block with no intervening load/call/deopt, kill the earlier dead store.
+                if let Some(prev_st) = last_store.get_copy(fkey) {
+                    g.kill_node(prev_st as i32)
+                    stats.stores_eliminated += 1
+                }
+                let _ = known_val.insert(fkey, node.in1 as i64)
+                let _ = last_store.insert(fkey, nid as i64)
+            } else if node.op == SSA_LOAD_FIELD || node.op == SSA_LOAD_SLOT {
+                let fkey = pack_field_key(node.in0, node.aux_u32)
+                if let Some(v) = known_val.get_copy(fkey) {
+                    g.replace_all_uses(nid, v as i32)
+                    g.kill_node(nid)
+                    stats.loads_forwarded += 1
+                } else {
+                    let _ = known_val.insert(fkey, nid as i64)
+                    // A load observes any prior store to this key so it is no longer dead.
+                    let _ = last_store.remove(fkey)
+                }
+            } else if node.op == SSA_SAFEPOINT_POLL || node.op == SSA_DEOPT ||
+                      node.op == SSA_GUARD_TAG || node.op == SSA_GUARD_SHAPE ||
+                      node.op == SSA_GUARD_RANGE {
+                // A deopt/safepoint may observe prior stores on exit -> clear dead-store candidates,
+                // while keeping `known_val` intact (guards don't mutate heap!).
+                last_store.clear()
+            }
+            ni += 1
+        }
+        bi += 1
+    }
+}
+
+/// Phase 8: Constant Folding, Dominator-based GVN/CSE, and Dead Code Elimination.
+pub fn run_gvn_cse_dce(mut g: SsaGraph, mut stats: SpecializeStats) -> void {
+    // 8a. Constant folding for i32/f64 arithmetic and comparisons.
+    let mut i: i64 = 0
+    while i < g.nodes.len() {
+        let node = g.node_view(i as i32)
+        if node.dead {
+            i += 1
+            continue
+        }
+        if (node.op == SSA_ADD_I32_OVF || node.op == SSA_SUB_I32_OVF || node.op == SSA_MUL_I32_OVF || node.op == SSA_CMP_I32) &&
+           node.in0 >= 0 && node.in1 >= 0 {
+            let l = g.node_view(node.in0)
+            let r = g.node_view(node.in1)
+            if l.op == SSA_CONST_I32 && r.op == SSA_CONST_I32 {
+                if node.op == SSA_CMP_I32 {
+                    let s = node.aux_u32 as u16
+                    let b = if s == BIN_LT { l.imm_i64 < r.imm_i64 }
+                            else if s == BIN_LE { l.imm_i64 <= r.imm_i64 }
+                            else if s == BIN_GT { l.imm_i64 > r.imm_i64 }
+                            else if s == BIN_GE { l.imm_i64 >= r.imm_i64 }
+                            else if s == BIN_EQ_STRICT { l.imm_i64 == r.imm_i64 }
+                            else { l.imm_i64 != r.imm_i64 }
+                    let c = g.insert_before_node(node.id, SSA_CONST_BOOL, TY_BOOL, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, if b { 1 } else { 0 }, SSA_INVALID_FS, node.kbc_pc)
+                    g.replace_all_uses(node.id, c)
+                    g.kill_node(node.id)
+                    stats.constants_folded += 1
+                } else {
+                    let res = if node.op == SSA_ADD_I32_OVF { l.imm_i64 + r.imm_i64 }
+                              else if node.op == SSA_SUB_I32_OVF { l.imm_i64 - r.imm_i64 }
+                              else { l.imm_i64 * r.imm_i64 }
+                    // Only fold if result stays within signed 32-bit range (exact overflow semantics!).
+                    if res >= -2147483648 && res <= 2147483647 {
+                        let c = g.insert_before_node(node.id, SSA_CONST_I32, TY_I32, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, res, SSA_INVALID_FS, node.kbc_pc)
+                        g.replace_all_uses(node.id, c)
+                        g.kill_node(node.id)
+                        stats.constants_folded += 1
+                    }
+                }
+            }
+        } else if (node.op == SSA_ADD_F64 || node.op == SSA_SUB_F64 || node.op == SSA_MUL_F64) &&
+                  node.in0 >= 0 && node.in1 >= 0 {
+            let l = g.node_view(node.in0)
+            let r = g.node_view(node.in1)
+            if l.op == SSA_CONST_F64 && r.op == SSA_CONST_F64 {
+                let lf = bits_to_f64(l.imm_i64)
+                let rf = bits_to_f64(r.imm_i64)
+                let rf_res = if node.op == SSA_ADD_F64 { lf + rf }
+                             else if node.op == SSA_SUB_F64 { lf - rf }
+                             else { lf * rf }
+                let c = g.insert_before_node(node.id, SSA_CONST_F64, TY_F64, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, f64_to_bits(rf_res), SSA_INVALID_FS, node.kbc_pc)
+                g.replace_all_uses(node.id, c)
+                g.kill_node(node.id)
+                stats.constants_folded += 1
+            }
+        }
+        i += 1
+    }
+
+    // 8b. Dominator-based GVN / CSE for pure SSA ops.
+    let rpo = g.compute_rpo()
+    let mut ri = 0
+    while ri < rpo.len() {
+        let bid = rpo.as_slice()[ri]
+        let bnodes = g.blocks.as_slice()[bid as i64].nodes.clone()
+        let mut ni = 0
+        while ni < bnodes.len() {
+            let nid = bnodes.as_slice()[ni]
+            let node = g.node_view(nid)
+            if !node.dead && ssa_op_is_pure_gvn(node.op) {
+                let mut k: i64 = 0
+                while k < g.nodes.len() {
+                    let cand = g.node_view(k as i32)
+                    if !cand.dead && cand.id != nid && cand.op == node.op &&
+                       cand.in0 == node.in0 && cand.in1 == node.in1 && cand.in2 == node.in2 &&
+                       cand.aux_u32 == node.aux_u32 && cand.aux2_u32 == node.aux2_u32 &&
+                       cand.imm_i64 == node.imm_i64 &&
+                       g.dominates(cand.block_id, bid) &&
+                       (cand.block_id != bid || cand.id < nid) {
+                        g.replace_all_uses(nid, cand.id)
+                        g.kill_node(nid)
+                        stats.gvn_cse_eliminated += 1
+                        break
+                    }
+                    k += 1
+                }
+            }
+            ni += 1
+        }
+        ri += 1
+    }
+
+    // 8c. Mark-sweep Dead Code Elimination (DCE).
+    let nn = g.nodes.len()
+    let mut live = Vec[u8].with_capacity(nn)
+    i = 0
+    while i < nn {
+        live.push(0)
+        i += 1
+    }
+    let mut work = Vec[i32].new()
+
+    // Seed roots: side-effecting / control-flow nodes + nodes referenced by live FrameStates.
+    i = 0
+    while i < nn {
+        let node = g.node_view(i as i32)
+        if !node.dead && ssa_op_has_side_effect(node.op) {
+            let _ = live.set(i, 1)
+            work.push(node.id)
+            if node.fs_id >= 0 && (node.fs_id as i64) < g.framestates.len() {
+                let fs_entries = g.framestates.states.as_slice()[node.fs_id as i64].entries.as_slice()
+                let mut ei = 0
+                while ei < fs_entries.len() {
+                    let sn = fs_entries[ei].ssa_node
+                    if sn >= 0 && (sn as i64) < nn && !g.nodes.as_slice()[sn as i64].dead && live.as_slice()[sn as i64] == 0 {
+                        let _ = live.set(sn as i64, 1)
+                        work.push(sn)
+                    }
+                    ei += 1
+                }
+                let fs_vobjs = g.framestates.states.as_slice()[node.fs_id as i64].vobjs.as_slice()
+                let mut vi = 0
+                while vi < fs_vobjs.len() {
+                    let flds = fs_vobjs[vi].fields.as_slice()
+                    let mut fi = 0
+                    while fi < flds.len() {
+                        let sn = flds[fi].ssa_node
+                        if sn >= 0 && (sn as i64) < nn && !g.nodes.as_slice()[sn as i64].dead && live.as_slice()[sn as i64] == 0 {
+                            let _ = live.set(sn as i64, 1)
+                            work.push(sn)
+                        }
+                        fi += 1
+                    }
+                    vi += 1
+                }
+            }
+        }
+        i += 1
+    }
+
+    // Propagate liveness backwards through SSA operands.
+    while work.len() > 0 {
+        let cur = work.pop() ?? -1
+        if cur < 0 { break }
+        let node = g.node_view(cur)
+        if node.in0 >= 0 && live.as_slice()[node.in0 as i64] == 0 {
+            let _ = live.set(node.in0 as i64, 1)
+            work.push(node.in0)
+        }
+        if node.in1 >= 0 && live.as_slice()[node.in1 as i64] == 0 {
+            let _ = live.set(node.in1 as i64, 1)
+            work.push(node.in1)
+        }
+        if node.in2 >= 0 && live.as_slice()[node.in2 as i64] == 0 {
+            let _ = live.set(node.in2 as i64, 1)
+            work.push(node.in2)
+        }
+        let ex_in = g.nodes.as_slice()[cur as i64].extra_inputs.as_slice()
+        let mut ei = 0
+        while ei < ex_in.len() {
+            let inp = ex_in[ei]
+            if inp >= 0 && live.as_slice()[inp as i64] == 0 {
+                let _ = live.set(inp as i64, 1)
+                work.push(inp)
+            }
+            ei += 1
+        }
+    }
+
+    // Sweep unreachable pure nodes (including now-dead BoxI32/BoxF64 inside loops!).
+    i = 0
+    while i < nn {
+        let node = g.node_view(i as i32)
+        if !node.dead && live.as_slice()[i] == 0 && node.op != SSA_PARAM {
+            if node.op == SSA_BOX_I32 || node.op == SSA_BOX_F64 {
+                stats.boxes_eliminated += 1
+            }
+            g.kill_node(node.id)
+            stats.dce_killed += 1
+        }
+        i += 1
+    }
+
+    g.compact_block_schedules()
+}
+
+/// Run the complete P2 speculative specialization & scalar optimization pipeline.
+pub fn run_specialize(mut g: SsaGraph, feedback: FeedbackProfile) -> SpecializeStats {
+    let mut stats = SpecializeStats.zero()
+    g.compute_dominators()
+    g.detect_natural_loops()
+
+    specialize_generic_ops(mut g, feedback, mut stats)
+    unbox_loop_phis(mut g, mut stats)
+    annihilate_boxes_and_tag_guards(mut g, mut stats)
+    anchor_assumptions(mut g, mut stats)
+    hoist_and_elim_shape_guards(mut g, mut stats)
+    eliminate_bounds_checks(mut g, mut stats)
+    forward_loads_stores(mut g, mut stats)
+    run_gvn_cse_dce(mut g, mut stats)
+
+    // Recompute CFG metadata after optimization.
+    g.compute_dominators()
+    g.detect_natural_loops()
+    return stats
+}
