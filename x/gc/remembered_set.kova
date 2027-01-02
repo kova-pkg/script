@@ -16,6 +16,11 @@ pub const DEFAULT_REMSET_MAX_ENTRIES: u32 = 4096
 pub const REMSET_CARD_SHIFT: u32 = 4              // 16 slots per card
 pub const REMSET_CARD_WORDS: u32 = 64             // 64 * 64 = 4096 card bits (512 bytes)
 
+pub struct RememberedSetConfigResult {
+    pub actual_bytes: u64,
+    pub err: Option[GcError],
+}
+
 pub struct RememberedSet {
     entries: Vec[GcRef],
     keep_flags: Vec[u8],
@@ -89,36 +94,64 @@ impl RememberedSet {
     }
 
     /// Pre-reserves bounded storage for up to `max_entries` deduplicated Old owners.
-    /// Safe to lower `max_entries` (e.g., for testing overflow); never shrinks backing storage.
-    pub fn try_configure_cap(mut self, max_entries: u32) -> Result[u64, GcError] {
+    /// Always refreshes `self.reserved_bytes` to the authoritative physical backing
+    /// capacity even on partial allocation failure (R2 P0-4 / P1-2).
+    pub fn try_configure_cap_tracked(mut self, max_entries: u32) -> RememberedSetConfigResult {
         let target = max_entries as i64
+        let mut failure: Option[GcError] = None
         if target > self.entries.capacity() {
             self.entries.try_reserve_total(target) catch {
-                return Err(GcError.AllocationFailed)
+                failure = Some(GcError.AllocationFailed)
             }
         }
-        if target > self.keep_flags.capacity() {
+        if failure.is_none() && target > self.keep_flags.capacity() {
             self.keep_flags.try_reserve_total(target) catch {
-                return Err(GcError.AllocationFailed)
+                failure = Some(GcError.AllocationFailed)
             }
         }
-        if (REMSET_CARD_WORDS as i64) > self.card_bitmap.capacity() {
+        if failure.is_none() && (REMSET_CARD_WORDS as i64) > self.card_bitmap.capacity() {
             self.card_bitmap.try_reserve_total(REMSET_CARD_WORDS as i64) catch {
-                return Err(GcError.AllocationFailed)
+                failure = Some(GcError.AllocationFailed)
             }
         }
-        while self.card_bitmap.len() < (REMSET_CARD_WORDS as i64) {
-            self.card_bitmap.push_reserved(0) catch {
-                return Err(GcError.CapacityExceeded)
+        if failure.is_none() {
+            while self.card_bitmap.len() < (REMSET_CARD_WORDS as i64) {
+                self.card_bitmap.push_reserved(0) catch {
+                    failure = Some(GcError.CapacityExceeded)
+                    break
+                }
             }
         }
-        self.max_entries = max_entries
-        if (self.entries.len() as u32) > max_entries {
-            self.overflowed = true
+        if failure.is_none() {
+            self.max_entries = max_entries
+            if (self.entries.len() as u32) > max_entries {
+                self.overflowed = true
+            }
         }
-        let bytes = self.actual_bytes()?
-        self.reserved_bytes = bytes
-        return Ok(bytes)
+        match self.actual_bytes() {
+            Ok(bytes) => {
+                self.reserved_bytes = bytes
+                return RememberedSetConfigResult { actual_bytes: bytes, err: failure }
+            },
+            Err(e) => {
+                return RememberedSetConfigResult { actual_bytes: self.reserved_bytes, err: Some(e) }
+            },
+        }
+    }
+
+    pub fn try_configure_cap(mut self, max_entries: u32) -> Result[u64, GcError] {
+        let res = self.try_configure_cap_tracked(max_entries)
+        if let Some(e) = res.err {
+            return Err(e)
+        }
+        return Ok(res.actual_bytes)
+    }
+
+    /// Latches overflow so the next collection escalates to a clean Major baseline.
+    @no_alloc
+    @no_suspend
+    pub fn latch_overflow(mut self) -> void {
+        self.overflowed = true
     }
 
     @pure

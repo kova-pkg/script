@@ -28,6 +28,7 @@ struct TableRegistryEntry {
     corrupt: bool,
     has_pending_alloc: bool,
     last_alloc_slot: u32,
+    last_alloc_approx_bytes: u64,
     meta_bytes: u64,
 }
 
@@ -43,6 +44,7 @@ impl TableRegistryEntry {
             corrupt: false,
             has_pending_alloc: false,
             last_alloc_slot: INVALID_U32,
+            last_alloc_approx_bytes: 0,
             meta_bytes: 0,
         }
     }
@@ -114,6 +116,7 @@ pub struct GcDriver {
     active_sweep_table: u32,
     remset_cursor: u32,
     active_remset_index: u32,
+    active_promoting_ref: Option[GcRef],
     remset_keep_all: bool,
     tables: Vec[TableRegistryEntry],
     registry_vec_bytes: u64,
@@ -161,6 +164,7 @@ impl GcDriver {
             active_sweep_table: INVALID_U32,
             remset_cursor: 0,
             active_remset_index: INVALID_U32,
+            active_promoting_ref: None,
             remset_keep_all: false,
             tables: Vec[TableRegistryEntry].new(),
             registry_vec_bytes: 0,
@@ -191,6 +195,9 @@ impl GcDriver {
         return drv
     }
 
+    @pure
+    @no_alloc
+    @no_suspend
     pub fn driver_id(self) -> u64 {
         return self.driver_id
     }
@@ -216,7 +223,20 @@ impl GcDriver {
     }
 
     pub fn set_minor_gc_enabled(mut self, enabled: bool) -> void {
+        if self.phase != GcPhase.Idle {
+            return
+        }
+        let was_enabled = self.nursery.is_enabled()
         self.nursery.set_enabled(enabled)
+        if !was_enabled && enabled {
+            let st = self.controller.stats()
+            if st.major_runs > 0 || st.promoted_objects > 0 {
+                // Unbarriered Old -> Young writes may have occurred while minor GC was disabled;
+                // escalate the next collection to a clean Major baseline.
+                self.remembered_set.latch_overflow()
+                self.sync_generational_stats()
+            }
+        }
     }
 
     pub fn nursery_config(self) -> NurseryConfig {
@@ -224,7 +244,18 @@ impl GcDriver {
     }
 
     pub fn configure_nursery(mut self, cfg: NurseryConfig) -> void {
+        if self.phase != GcPhase.Idle {
+            return
+        }
+        let was_enabled = self.nursery.is_enabled()
         self.nursery.set_config(cfg)
+        if !was_enabled && cfg.enabled {
+            let st = self.controller.stats()
+            if st.major_runs > 0 || st.promoted_objects > 0 {
+                self.remembered_set.latch_overflow()
+                self.sync_generational_stats()
+            }
+        }
     }
 
     pub fn set_major_promotion_trigger(mut self, trigger: u64) -> void {
@@ -242,14 +273,15 @@ impl GcDriver {
         if delta > 0 {
             match self.controller.try_reserve_with_retry(delta, BudgetCategory.RememberedSet, false) {
                 ReservationDecision.Approved(move r) => {
-                    let actual_bytes = self.remembered_set.try_configure_cap(max_entries) catch err {
-                        let _ = self.controller.cancel(move r)
-                        return Err(err)
-                    }
-                    let actual_delta = if actual_bytes > old_bytes { actual_bytes - old_bytes } else { 0 }
+                    let res = self.remembered_set.try_configure_cap_tracked(max_entries)
+                    let actual_delta = if res.actual_bytes > old_bytes { res.actual_bytes - old_bytes } else { 0 }
                     match self.controller.adjust_and_commit(move r, actual_delta, true) {
                         Ok(_) => {},
                         Err(err) => { return Err(err.kind) },
+                    }
+                    if let Some(fe) = res.err {
+                        self.sync_generational_stats()
+                        return Err(fe)
                     }
                 },
                 ReservationDecision.NeedsEmergencyGc { required_bytes: _ } => {
@@ -260,7 +292,11 @@ impl GcDriver {
                 },
             }
         } else {
-            let _ = self.remembered_set.try_configure_cap(max_entries)?
+            let res = self.remembered_set.try_configure_cap_tracked(max_entries)
+            if let Some(fe) = res.err {
+                self.sync_generational_stats()
+                return Err(fe)
+            }
         }
         self.sync_generational_stats()
         return Ok(void)
@@ -982,9 +1018,9 @@ impl GcDriver {
     }
 
     /// Zero-allocation JIT / Nursery fastpath slot reservation (P3b, §2.16).
-    /// Succeeds ONLY when `Idle`, nursery has slot/byte headroom, no collection is
-    /// pending, RememberedSet has not overflowed, and `table_id` has a pre-reserved
-    /// free slot. Otherwise signals immediate slowpath fallback with zero mutation.
+    /// Package-internal so callers always allocate via `GcSlotTable[T].try_alloc_fast`
+    /// / `gc_nursery_try_alloc_fast`, keeping driver metadata and payload slots in lockstep.
+    @internal
     @no_alloc
     @no_suspend
     pub fn try_alloc_slot_fast(
@@ -1012,6 +1048,7 @@ impl GcDriver {
         if !self.has_free_slot(table_id) {
             return FastAllocResult.slowpath(false)
         }
+        let effective_bytes = if approx_bytes > 0 { approx_bytes } else { self.nursery.slot_approx_bytes() }
         let mut slot_raw: u32 = INVALID_U32
         let mut reused = false
         if let Some(r) = self.tables.as_mut_slice()[tidx].free_list.pop() {
@@ -1031,7 +1068,7 @@ impl GcDriver {
             slot_raw = hw
             reused = false
         }
-        if let Err(_) = self.nursery.record_young_alloc(tidx, slot_raw, approx_bytes) {
+        if let Err(_) = self.nursery.record_young_alloc(tidx, slot_raw, effective_bytes) {
             // Roll back cleanly if nursery segment lacks pre-reserved capacity.
             if reused {
                 self.tables.as_mut_slice()[tidx].state.as_mut_slice()[slot_raw as i64] = 0
@@ -1046,9 +1083,11 @@ impl GcDriver {
         if leave_pending {
             self.tables.as_mut_slice()[tidx].has_pending_alloc = true
             self.tables.as_mut_slice()[tidx].last_alloc_slot = slot_raw
+            self.tables.as_mut_slice()[tidx].last_alloc_approx_bytes = effective_bytes
         } else {
             self.tables.as_mut_slice()[tidx].has_pending_alloc = false
             self.tables.as_mut_slice()[tidx].last_alloc_slot = INVALID_U32
+            self.tables.as_mut_slice()[tidx].last_alloc_approx_bytes = 0
             self.controller.record_logical_alloc()
         }
         self.last_alloc_was_young = true
@@ -1077,6 +1116,7 @@ impl GcDriver {
             self.tables.as_mut_slice()[tidx].live_count += 1
             self.tables.as_mut_slice()[tidx].has_pending_alloc = true
             self.tables.as_mut_slice()[tidx].last_alloc_slot = reused
+            self.tables.as_mut_slice()[tidx].last_alloc_approx_bytes = approx
             self.last_alloc_was_young = true
             self.sync_generational_stats()
             return Ok(GcSlotId.new(reused))
@@ -1097,12 +1137,15 @@ impl GcDriver {
         self.tables.as_mut_slice()[tidx].live_count += 1
         self.tables.as_mut_slice()[tidx].has_pending_alloc = true
         self.tables.as_mut_slice()[tidx].last_alloc_slot = hw
+        self.tables.as_mut_slice()[tidx].last_alloc_approx_bytes = approx
         self.last_alloc_was_young = true
         self.sync_generational_stats()
         return Ok(GcSlotId.new(hw))
     }
 
     @internal
+    @no_alloc
+    @no_suspend
     pub fn commit_alloc_slot_id(mut self, table_id: GcTableId, slot_id: GcSlotId) -> void {
         let tidx = table_id.raw as i64
         if tidx < 0 || tidx >= self.tables.len() {
@@ -1113,11 +1156,14 @@ impl GcDriver {
         {
             self.tables.as_mut_slice()[tidx].has_pending_alloc = false
             self.tables.as_mut_slice()[tidx].last_alloc_slot = INVALID_U32
+            self.tables.as_mut_slice()[tidx].last_alloc_approx_bytes = 0
         }
     }
 
     /// Validated rollback restricted strictly to an uncommitted fresh slot in `Idle` (R2 P0-2).
     @internal
+    @no_alloc
+    @no_suspend
     pub fn rollback_alloc_slot_id(
         mut self,
         table_id: GcTableId,
@@ -1144,15 +1190,17 @@ impl GcDriver {
         if (st & SLOT_ALIVE) == 0 || (st & (SLOT_MARKED | SLOT_IN_FLIGHT)) != 0 {
             return Err(GcError.InvalidRef)
         }
+        let rollback_bytes = self.tables.as_slice()[tidx].last_alloc_approx_bytes
         self.tables.as_mut_slice()[tidx].state.as_mut_slice()[sidx] = 0
         if (st & SLOT_YOUNG) != 0 {
-            self.nursery.rollback_young_alloc(tidx, slot_id.raw, self.nursery.slot_approx_bytes())
+            self.nursery.rollback_young_alloc(tidx, slot_id.raw, rollback_bytes)
         }
         if self.tables.as_slice()[tidx].live_count > 0 {
             self.tables.as_mut_slice()[tidx].live_count -= 1
         }
         self.tables.as_mut_slice()[tidx].has_pending_alloc = false
         self.tables.as_mut_slice()[tidx].last_alloc_slot = INVALID_U32
+        self.tables.as_mut_slice()[tidx].last_alloc_approx_bytes = 0
         if was_reused {
             self.tables.as_mut_slice()[tidx].free_list.push_reserved(slot_id.raw) catch {
                 return Err(GcError.CorruptTable)
@@ -1231,6 +1279,7 @@ impl GcDriver {
         self.active_sweep_table = INVALID_U32
         self.remset_cursor = 0
         self.active_remset_index = INVALID_U32
+        self.active_promoting_ref = None
         self.remset_keep_all = false
         self.worklist.clear()
         self.ephemerons.clear()
@@ -1275,7 +1324,12 @@ impl GcDriver {
             let mut s = 0
             while s < hw {
                 let cur = self.tables.as_slice()[t].state.as_slice()[s]
-                self.tables.as_mut_slice()[t].state.as_mut_slice()[s] = cur & ~(SLOT_MARKED | SLOT_IN_FLIGHT)
+                let clear_mask = if (cur & SLOT_YOUNG) != 0 {
+                    SLOT_MARKED | SLOT_IN_FLIGHT | SLOT_REMEMBERED
+                } else {
+                    SLOT_MARKED | SLOT_IN_FLIGHT
+                }
+                self.tables.as_mut_slice()[t].state.as_mut_slice()[s] = cur & ~clear_mask
                 s += 1
             }
             t += 1
@@ -1286,11 +1340,12 @@ impl GcDriver {
     }
 
     /// Starts an O(young_slots + remembered_edges) Minor GC cycle (`Idle -> Marking`).
-    /// Rejects with `GcError.CapacityExceeded` if the `RememberedSet` has overflowed,
+    /// Rejects with `GcError.InvalidPhase` if minor GC is disabled, or
+    /// `GcError.CapacityExceeded` if the `RememberedSet` has overflowed,
     /// signalling the caller to escalate to a full Major GC (`begin_collection`).
     pub fn begin_minor_collection(mut self, reason: GcReason) -> Result[void, GcError] {
-        if self.phase != GcPhase.Idle {
-            return Err(GcError.WrongPhase)
+        if self.phase != GcPhase.Idle || !self.nursery.is_enabled() {
+            return Err(GcError.InvalidPhase)
         }
         if self.remembered_set.is_overflowed() {
             return Err(GcError.CapacityExceeded)
@@ -1298,7 +1353,7 @@ impl GcDriver {
         self.reset_common_cycle_state(reason, true)
         self.remembered_set.reset_keep_flags()
 
-        // Reset mark & in-flight bits ONLY on young slots (O(young_slots), NOT O(high_water)!).
+        // Reset mark, in-flight, and scratch remembered bits ONLY on young slots (O(young_slots)!).
         let tcount = self.tables.len()
         let mut t = 0
         while t < tcount {
@@ -1313,7 +1368,7 @@ impl GcDriver {
                     if sidx >= 0 && sidx < self.tables.as_slice()[t].state.len() {
                         let cur = self.tables.as_slice()[t].state.as_slice()[sidx]
                         self.tables.as_mut_slice()[t].state.as_mut_slice()[sidx] =
-                            cur & ~(SLOT_MARKED | SLOT_IN_FLIGHT)
+                            cur & ~(SLOT_MARKED | SLOT_IN_FLIGHT | SLOT_REMEMBERED)
                     }
                 }
                 yi += 1
@@ -1365,6 +1420,48 @@ impl GcDriver {
         return Ok(CollectionKind.Major)
     }
 
+    @no_alloc
+    @no_suspend
+    fn set_remembered_bit(mut self, owner: GcRef) -> void {
+        let tidx = owner.table_id.raw as i64
+        let sidx = owner.slot_id.raw as i64
+        if tidx >= 0 && tidx < self.tables.len() && sidx >= 0 && sidx < self.tables.as_slice()[tidx].state.len() {
+            let cur = self.tables.as_slice()[tidx].state.as_slice()[sidx]
+            if (cur & SLOT_ALIVE) != 0 {
+                self.tables.as_mut_slice()[tidx].state.as_mut_slice()[sidx] = cur | SLOT_REMEMBERED
+            }
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    fn note_minor_parent_references_target(mut self, target_st: u8) -> void {
+        if !self.is_minor_cycle {
+            return
+        }
+        if slot_is_young(target_st) && slot_age(target_st) + 1 < self.nursery.tenure_age() {
+            if self.active_remset_index != INVALID_U32 {
+                self.remembered_set.mark_keep(self.active_remset_index)
+            }
+            if let Some(prom_parent) = self.active_promoting_ref {
+                self.set_remembered_bit(prom_parent)
+            }
+        }
+    }
+
+    /// Retains the currently traced Old or promoting-Young parent in the
+    /// RememberedSet whenever `target` is a Young slot that will remain Young
+    /// after this Minor GC (e.g., WeakMap/WeakSet with Young key + primitive value).
+    @no_alloc
+    @no_suspend
+    pub fn retain_remembered_if_young(mut self, target: GcRef) -> void {
+        if !self.is_minor_cycle {
+            return
+        }
+        let st = self.slot_state_byte(target)
+        self.note_minor_parent_references_target(st)
+    }
+
     /// Marks `reference` if valid, alive, and not yet marked. Enqueues into pre-reserved
     /// worklist with zero heap allocation (G2).
     /// During Minor GC, Old generation targets are already assumed alive and are NOT
@@ -1390,18 +1487,15 @@ impl GcDriver {
                 // Old object: conservatively alive during Minor GC; do not trace old heap.
                 return false
             }
-            // If we are currently tracing a remembered Old owner and this Young child
-            // will still be Young after this Minor GC, retain the owner in RememberedSet!
-            if self.active_remset_index != INVALID_U32 {
-                if slot_age(st) + 1 < self.nursery.tenure_age() {
-                    self.remembered_set.mark_keep(self.active_remset_index)
-                }
-            }
+            // Retain Old remembered owner or mark promoting Young parent if this Young child stays Young.
+            self.note_minor_parent_references_target(st)
         }
         if (st & SLOT_MARKED) != 0 {
             return false
         }
-        self.tables.as_mut_slice()[tidx].state.as_mut_slice()[sidx] = st | SLOT_MARKED
+        // Re-read state in case `note_minor_parent_references_target` set SLOT_REMEMBERED on a self-cycle.
+        let cur_st = self.tables.as_slice()[tidx].state.as_slice()[sidx]
+        self.tables.as_mut_slice()[tidx].state.as_mut_slice()[sidx] = cur_st | SLOT_MARKED
         let pushed = self.worklist.push_reserved(reference)
         match pushed {
             Ok(_) => {
@@ -1412,7 +1506,7 @@ impl GcDriver {
                 return true
             },
             Err(_) => {
-                self.tables.as_mut_slice()[tidx].state.as_mut_slice()[sidx] = st
+                self.tables.as_mut_slice()[tidx].state.as_mut_slice()[sidx] = cur_st
                 return false
             },
         }
@@ -1456,15 +1550,9 @@ impl GcDriver {
         if key.table_id.raw as i64 >= self.tables.len() || value.table_id.raw as i64 >= self.tables.len() {
             return Err(GcError.InvalidRef)
         }
-        if self.is_minor_cycle && self.active_remset_index != INVALID_U32 {
-            let kst = self.slot_state_byte(key)
-            let vst = self.slot_state_byte(value)
-            let tenure = self.nursery.tenure_age()
-            if (slot_is_young(kst) && slot_age(kst) + 1 < tenure)
-                || (slot_is_young(vst) && slot_age(vst) + 1 < tenure)
-            {
-                self.remembered_set.mark_keep(self.active_remset_index)
-            }
+        if self.is_minor_cycle {
+            self.note_minor_parent_references_target(self.slot_state_byte(key))
+            self.note_minor_parent_references_target(self.slot_state_byte(value))
         }
         self.ephemerons.push_reserved(key, value)?;
         return Ok(void)
@@ -1490,7 +1578,11 @@ impl GcDriver {
                             self.tables.as_mut_slice()[tidx].state.as_mut_slice()[sidx] = st | SLOT_IN_FLIGHT
                             if self.outstanding_traces > 0 {
                                 self.remset_keep_all = true
+                                if let Some(prev_prom) = self.active_promoting_ref {
+                                    self.set_remembered_bit(prev_prom)
+                                }
                             }
+                            self.active_promoting_ref = None
                             self.active_remset_index = idx
                             self.outstanding_traces += 1
                             return Some(TraceTicket.create(self.driver_id, self.cycle_epoch, owner))
@@ -1500,12 +1592,30 @@ impl GcDriver {
             }
         }
         let reference = self.worklist.pop()?
+        let is_minor = self.is_minor_cycle
+        let tenure = self.nursery.tenure_age()
         let tidx = reference.table_id.raw as i64
         let sidx = reference.slot_id.raw as i64
-        let entries = self.tables.as_mut_slice()
-        let states = entries[tidx].state.as_mut_slice()
-        states[sidx] = states[sidx] | SLOT_IN_FLIGHT
+        let st_before = self.tables.as_slice()[tidx].state.as_slice()[sidx]
+        let is_promoting = is_minor
+            && slot_is_young(st_before)
+            && (slot_age(st_before) + 1 >= tenure)
+        if is_minor && self.outstanding_traces > 0 {
+            if self.active_remset_index != INVALID_U32 {
+                self.remset_keep_all = true
+            }
+            if let Some(prev_prom) = self.active_promoting_ref {
+                self.set_remembered_bit(prev_prom)
+            }
+        }
+        let mut next_st = st_before | SLOT_IN_FLIGHT
+        if is_promoting && self.outstanding_traces > 0 {
+            // Pipelined multi-ticket trace: conservatively record promoting object in RememberedSet.
+            next_st = next_st | SLOT_REMEMBERED
+        }
+        self.tables.as_mut_slice()[tidx].state.as_mut_slice()[sidx] = next_st
         self.active_remset_index = INVALID_U32
+        self.active_promoting_ref = if is_promoting { Some(reference) } else { None }
         self.outstanding_traces += 1
         return Some(TraceTicket.create(self.driver_id, self.cycle_epoch, reference))
     }
@@ -1543,6 +1653,7 @@ impl GcDriver {
         self.outstanding_traces -= 1
         if self.outstanding_traces == 0 {
             self.active_remset_index = INVALID_U32
+            self.active_promoting_ref = None
         }
         t.mark_completed()
         return Ok(void)
@@ -1753,15 +1864,30 @@ impl GcDriver {
                         if (st & SLOT_ALIVE) != 0 && (st & SLOT_YOUNG) != 0 {
                             let next_age = slot_age(st) + 1
                             if next_age >= tenure {
+                                let needs_remset = slot_is_remembered(st)
                                 self.tables.as_mut_slice()[tidx].state.as_mut_slice()[sidx] =
-                                    slot_promote_to_old(st) & ~SLOT_MARKED
+                                    slot_promote_to_old(st) & ~(SLOT_MARKED | SLOT_REMEMBERED)
+                                if needs_remset {
+                                    let promoted_ref = GcRef.new(t.table_id(), GcSlotId.new(sraw))
+                                    match self.remembered_set.try_insert_reserved(promoted_ref) {
+                                        Ok(_) => {
+                                            let cur_old = self.tables.as_slice()[tidx].state.as_slice()[sidx]
+                                            self.tables.as_mut_slice()[tidx].state.as_mut_slice()[sidx] = cur_old | SLOT_REMEMBERED
+                                            let new_idx = self.remembered_set.len() - 1
+                                            self.remembered_set.mark_keep(new_idx)
+                                        },
+                                        Err(_) => {
+                                            // Overflow latched automatically in RememberedSet for Major GC escalation.
+                                        },
+                                    }
+                                }
                                 self.cycle_promoted_objects = match checked_add_u32(self.cycle_promoted_objects, 1) {
                                     Ok(v) => v,
                                     Err(_) => MAX_U32,
                                 }
                             } else {
                                 self.tables.as_mut_slice()[tidx].state.as_mut_slice()[sidx] =
-                                    slot_with_age(st & ~SLOT_MARKED, next_age)
+                                    slot_with_age(st & ~(SLOT_MARKED | SLOT_REMEMBERED), next_age)
                                 if keep != yi {
                                     self.nursery.set_table_young_slot_at(tidx, keep, sraw)
                                 }

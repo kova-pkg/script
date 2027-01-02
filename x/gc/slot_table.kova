@@ -154,9 +154,12 @@ impl[T] GcSlotTable[T] {
         return Ok(void)
     }
 
-    /// Nursery / JIT fastpath allocation: avoids backing growth when pre-reserved
-    /// capacity and nursery budget have headroom, falling back cleanly to `alloc`.
-    pub fn alloc_fast(
+    /// Strictly zero-allocation, non-suspending nursery / JIT fastpath allocation (P3b, §2.16).
+    /// Keeps `GcDriver` slot metadata and `GcSlotTable[T].slots` in strict lockstep.
+    /// Returns `Err(AllocError)` without allocating when slowpath or Minor GC is required.
+    @no_alloc
+    @no_suspend
+    pub fn try_alloc_fast(
         mut self,
         mut d: GcDriver,
         move value: T,
@@ -167,7 +170,12 @@ impl[T] GcSlotTable[T] {
         }
         let fast = d.try_alloc_slot_fast(self.table_id, approx_bytes, true)
         if !fast.ok {
-            return self.alloc_with_retry(mut d, move value, false)
+            let err_kind = if fast.needs_minor_gc {
+                GcError.NeedsEmergencyGc
+            } else {
+                GcError.CapacityExceeded
+            }
+            return Err(AllocError[T] { kind: err_kind, value: move value })
         }
         let slot_id = fast.slot_id
         let was_reused = fast.reused
@@ -212,6 +220,25 @@ impl[T] GcSlotTable[T] {
         d.commit_alloc_slot_id(self.table_id, slot_id)
         d.record_logical_alloc()
         return Ok(slot_id)
+    }
+
+    /// Nursery / JIT fastpath allocation with automatic slowpath fallback to `alloc_with_retry`.
+    pub fn alloc_fast(
+        mut self,
+        mut d: GcDriver,
+        move value: T,
+        approx_bytes: u64,
+    ) -> Result[GcSlotId, AllocError[T]] {
+        match self.try_alloc_fast(mut d, move value, approx_bytes) {
+            Ok(sid) => return Ok(sid),
+            Err(err) => {
+                if err.kind == GcError.ForeignCollector || err.kind == GcError.CorruptTable {
+                    return Err(move err)
+                }
+                let AllocError { kind: _, value: back } = move err
+                return self.alloc_with_retry(mut d, move back, false)
+            },
+        }
     }
 
     /// Allocates a slot for `value` (Idle only). On any failure, preserves ownership of `value`

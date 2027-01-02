@@ -123,12 +123,6 @@ impl JitStackMapRoots {
     }
 }
 
-struct RootStackVisitCtx {
-    driver: GcDriver,
-    visited: u32,
-    marked: u32,
-}
-
 @derive(BitwiseCopy)
 pub struct RootVisitStats {
     pub visited_roots: u32,

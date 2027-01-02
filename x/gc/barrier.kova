@@ -9,6 +9,7 @@ package x.gc
 import identity
 import nursery
 import driver
+import slot_table
 
 pub const BARRIER_NOOP: i64 = 0
 pub const BARRIER_RECORDED: i64 = 1
@@ -84,31 +85,31 @@ pub fn gc_weak_write_barrier(mut d: GcDriver, owner: GcRef, key: GcRef, value: G
 }
 
 /// JIT-callable zero-allocation nursery allocation fastpath (§2.16).
-/// Reserves a fresh Young `GcSlotId` in `table_id` without heap allocation when
-/// nursery budget & pre-reserved table capacity permit; otherwise returns
-/// `FastAllocResult.slowpath(...)` so JIT emits a clean slowpath call.
+/// Routes directly through `GcSlotTable[T].try_alloc_fast` so `GcDriver` metadata
+/// and `table.slots` remain in strict lockstep (zero `CorruptTable` desync).
 @no_alloc
 @no_suspend
-pub fn gc_nursery_try_alloc_fast(
+pub fn gc_nursery_try_alloc_fast[T](
     mut d: GcDriver,
-    table_id: GcTableId,
+    mut table: GcSlotTable[T],
+    move value: T,
     approx_bytes: u64,
-) -> FastAllocResult {
-    return d.try_alloc_slot_fast(table_id, approx_bytes, false)
+) -> Result[GcSlotId, AllocError[T]] {
+    return table.try_alloc_fast(mut d, move value, approx_bytes)
 }
 
-/// Raw-integer JIT/C-ABI nursery allocation fastpath wrapper.
+/// Raw-integer JIT/C-ABI nursery allocation fastpath wrapper for handle tables
+/// (such as `Realm.gc_obj_slots: GcSlotTable[u8]`).
 /// Returns allocated `slot_id.raw as i64` (>= 0) on fastpath hit, or `-1` on slowpath fallback.
 @no_alloc
 @no_suspend
 pub fn gc_nursery_try_alloc_fast_raw(
     mut d: GcDriver,
-    table_id_raw: u32,
+    mut table: GcSlotTable[u8],
     approx_bytes: u64,
 ) -> i64 {
-    let res = d.try_alloc_slot_fast(GcTableId.new(table_id_raw), approx_bytes, false)
-    if res.ok {
-        return res.slot_id.raw as i64
+    return match table.try_alloc_fast(mut d, 1, approx_bytes) {
+        Ok(sid) => sid.raw as i64,
+        Err(_) => -1,
     }
-    return -1
 }

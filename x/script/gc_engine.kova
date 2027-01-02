@@ -23,7 +23,7 @@ import x.gc.{
     GcStats as XGcStats, GcStringPool, GcTableId, GcWeakInternPool, InternId,
     JitStackMapRoots, NurseryConfig, RootOrigin, RootStack, RootVisitor,
     StringId, TraceTicket, WeakCleanupTicket, WeakParticipantId,
-    gc_nursery_try_alloc_fast, gc_weak_write_barrier, gc_write_barrier,
+    gc_weak_write_barrier, gc_write_barrier,
 }
 
 pub const DEFAULT_GC_HARD_LIMIT_BYTES: u64 = 67108864 // 64 MiB
@@ -226,7 +226,21 @@ impl Realm {
         let _ = gc_weak_write_barrier(mut self.gc_driver, owner_ref, key_ref, val_ref)
     }
 
-    /// Barrier-instrumented object property write hook.
+    /// Generational post-write barrier for closed upvalue mutations (Old upvalue -> Young value).
+    @no_alloc
+    @no_suspend
+    pub fn gc_upvalue_write_barrier_val(mut self, upv_id: u32, val: ScriptValue) -> void {
+        let parent_ref = GcRef.new(self.gc_tbl_upvalues, GcSlotId.new(upv_id))
+        if val.tag == TAG_OBJECT {
+            let child_ref = GcRef.new(self.gc_tbl_objects, GcSlotId.new(val.obj_id()))
+            let _ = gc_write_barrier(mut self.gc_driver, parent_ref, child_ref)
+        } else if val.tag == TAG_HEAP_STR {
+            let child_ref = GcRef.new(self.heap_strings.table_id(), GcSlotId.new(val.heap_str_id()))
+            let _ = gc_write_barrier(mut self.gc_driver, parent_ref, child_ref)
+        }
+    }
+
+    /// Barrier-instrumented object property write hook (covers value + weak-interned key).
     pub fn gc_set_prop_with_barrier(
         mut self,
         obj_id: u32,
@@ -236,6 +250,13 @@ impl Realm {
     ) -> Result[void, ScriptError] {
         self.define_own_prop(obj_id, key, val, attrs)?
         self.gc_write_barrier_val(obj_id, val)
+        if is_weak_atom_key(key) {
+            let _ = gc_write_barrier(
+                mut self.gc_driver,
+                GcRef.new(self.gc_tbl_objects, GcSlotId.new(obj_id)),
+                GcRef.new(self.weak_atoms.table_id(), GcSlotId.new(key & 0x3fffffff)),
+            )
+        }
         return Ok(void)
     }
 
@@ -1213,11 +1234,14 @@ impl Realm {
                     } else if pair.key.is_symbol() {
                         self.gc_mark_val(pair.val)
                     } else if pair.key.is_object() {
+                        let kref = GcRef.new(self.gc_tbl_objects, GcSlotId.new(pair.key.obj_id()))
+                        // Always retain an Old or promoting-Young WeakMap/WeakSet owner when
+                        // a Young key stays Young, even if `pair.val` is primitive (P0-3).
+                        self.gc_driver.retain_remembered_if_young(kref)
                         if self.gc_ephemeron_conservative {
                             self.gc_mark_val(pair.key)
                             self.gc_mark_val(pair.val)
                         } else {
-                            let kref = GcRef.new(self.gc_tbl_objects, GcSlotId.new(pair.key.obj_id()))
                             if pair.val.tag == TAG_OBJECT {
                                 let vref = GcRef.new(self.gc_tbl_objects, GcSlotId.new(pair.val.obj_id()))
                                 if let Err(_) = self.gc_driver.defer_ephemeron(kref, vref) {
@@ -1582,7 +1606,10 @@ impl Realm {
             self.gc_dead_buf.try_reserve_total(need_dead) catch {}
         }
 
-        let started_ok = if force_major || self.gc_driver.remembered_set_is_overflowed() {
+        let effective_force_major = force_major
+            || !self.gc_driver.is_minor_gc_enabled()
+            || self.gc_driver.remembered_set_is_overflowed()
+        let started_ok = if effective_force_major {
             match self.gc_driver.begin_collection(reason) {
                 Ok(_) => true,
                 Err(_) => false,
@@ -1591,7 +1618,7 @@ impl Realm {
             match self.gc_driver.begin_minor_collection(reason) {
                 Ok(_) => true,
                 Err(_) => {
-                    // RememberedSet overflow fallback -> escalate cleanly to Major GC!
+                    // RememberedSet overflow or disabled-minor fallback -> escalate cleanly to Major GC!
                     match self.gc_driver.begin_collection(reason) {
                         Ok(_) => true,
                         Err(_) => false,
@@ -1611,6 +1638,9 @@ impl Realm {
         if jit_roots.root_count() > 0 {
             let mut visitor = RootVisitor.new()
             let _ = visitor.visit_jit_stackmap(mut self.gc_driver, jit_roots)
+        }
+        if self.gc_ephemeron_conservative {
+            self.gc_mark_all_weak_map_entries_conservative()
         }
         let _ = self.gc_driver.finish_roots()
 
