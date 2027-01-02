@@ -353,6 +353,16 @@ impl SharedCodeCache {
         self.evictions += 1
     }
 
+    /// Evict the single least-recently-used unpinned entry, enqueuing its W^X slot
+    /// in `retired_slots` so the owning pool can reclaim pages immediately.
+    pub fn evict_one_lru_unpinned(mut self) -> bool {
+        let Some(victim) = self.find_lru_unpinned_victim() else {
+            return false
+        }
+        self.evict_entry_at(victim)
+        return true
+    }
+
     /// Admit a verified, Realm-independent `CodeImage` into the shared cache.
     /// Evicts unpinned LRU entries if needed to stay strictly within `max_bytes`.
     /// If an active entry with the identical key already exists, records any

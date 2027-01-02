@@ -651,6 +651,7 @@ impl RegisterVm {
             cache_image_id: 0,
             backoff_remaining: 0,
             backoff_step: 0,
+            t1_osr_checked: false,
             t1_unsupported: false,
             t2_attempted: false,
             t2_compiled: false,
@@ -877,17 +878,29 @@ impl RegisterVm {
             return T1DispatchOutcome.ErrorPending
         }
 
+        // Guard real_fuel BEFORE invoking native code: if fuel == 0, defer to interpreter
+        // so loopless functions at fuel == 0 finish identically without false FuelExhausted.
+        let real_fuel = self.realm.counters.iter_get(CNT_FUEL)
+        if real_fuel <= 0 {
+            return T1DispatchOutcome.NotTaken
+        }
+
         // For OSR entries, validate runtime OSR preconditions against the compiled OsrEntryPlan.
+        // Cross-Realm shared images may have different func_idx values for identical KBC verified by
+        // CodeCacheKey.unit_hash, so normalize check_frame.func_idx to plan.func_idx while strictly
+        // verifying frame register capacity, header PC, empty handlers, fuel, and live-in reprs.
         if is_osr {
             let mut osr_ok = false
             if entry_idx >= 0 && entry_idx < self.jit_store_slot.as_slice()[0].cache.entries.len() {
                 if let Some(plan) = self.jit_store_slot.as_slice()[0].cache.entries.as_slice()[entry_idx].osr_plan {
                     let mut check_frame = self.realm.exec_state.frames.iter_get(top_idx)
-                    check_frame.pc = link.entry_pc
-                    let active_h = self.realm.exec_state.handlers.len() - check_frame.handler_base
-                    let cur_fuel = self.realm.counters.iter_get(CNT_FUEL)
-                    let reg_win = self.realm.exec_state.reg_stack.as_slice()[base..base + f_rcount]
-                    osr_ok = validate_osr_entry(plan, check_frame, reg_win, cur_fuel, active_h)
+                    if check_frame.reg_count >= f_rcount {
+                        check_frame.func_idx = plan.func_idx
+                        check_frame.pc = link.entry_pc
+                        let active_h = self.realm.exec_state.handlers.len() - check_frame.handler_base
+                        let reg_win = self.realm.exec_state.reg_stack.as_slice()[base..base + f_rcount]
+                        osr_ok = validate_osr_entry(plan, check_frame, reg_win, real_fuel, active_h)
+                    }
                 }
             }
             if !osr_ok {
@@ -905,77 +918,47 @@ impl RegisterVm {
         }
         let realm_id = self.realm.realm_id
 
+        // Unified 4096-step fuel slicing across BOTH InterruptHandle and non-handle tasks:
+        // guarantees prompt cancellation (`std.task.is_canceled()`), cooperative scheduling
+        // (`should_yield()`), and external `InterruptHandle` preemption inside hot T1 loops.
+        let slice = if real_fuel > 4096 { 4096 } else { real_fuel }
+        let mut slice_fuel: i64 = slice
+        let slice_fuel_ptr = builtin.lossy_to[u64](unsafe { builtin.addr(&slice_fuel) })
+        let Some(mut exit) = self.jit_store_slot.as_mut_slice()[0].invoke_bound_in_place(
+            entry_idx,
+            realm_id,
+            regs_ptr,
+            f_rcount,
+            consts_ptr,
+            consts_len,
+            slice_fuel_ptr,
+            0,
+            0,
+            0,
+            0,
+        ) else {
+            return T1DispatchOutcome.NotTaken
+        }
+
         self.jit_store_slot.as_mut_slice()[0].metrics.t1_native_entries += 1
         if is_osr {
             self.jit_store_slot.as_mut_slice()[0].metrics.t1_osr_entries += 1
         }
 
-        let mut exit_opt: Option[NativeExitState] = None
-        if let Some(h) = intr_handle {
-            // Chunk fuel in 4096-step slices when an external InterruptHandle is attached
-            // so cross-fiber cancellation & cooperative safepoints fire promptly.
-            let real_fuel = self.realm.counters.iter_get(CNT_FUEL)
-            if real_fuel <= 0 {
-                self.jit_store_slot.as_mut_slice()[0].metrics.t1_fuel_exits += 1
-                self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = link.entry_pc
-                let _ = self.realm.counters.set(CNT_FUEL, 0)
-                self.set_frame_pending_err(top_idx, ScriptError.runtime(ScriptErrKind.FuelExhausted, "RangeError", "script execution fuel limit exceeded"))
+        let consumed = if slice_fuel < 0 { slice } else if slice_fuel > slice { 0 } else { slice - slice_fuel }
+        let new_fuel = if real_fuel > consumed { real_fuel - consumed } else { 0 }
+        let _ = self.realm.counters.set(CNT_FUEL, new_fuel)
+        exit.remaining_fuel = new_fuel
+
+        if exit.kind == NativeExitKind.FuelExhausted && new_fuel > 0 {
+            if let Err(err) = cooperative_safepoint(intr_handle) {
+                self.jit_store_slot.as_mut_slice()[0].metrics.t1_interrupt_exits += 1
+                self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = exit.kbc_pc
+                self.set_frame_pending_err(top_idx, err)
                 return T1DispatchOutcome.ErrorPending
             }
-            let slice = if real_fuel > 4096 { 4096 } else { real_fuel }
-            let mut slice_fuel: i64 = slice
-            let slice_fuel_ptr = builtin.lossy_to[u64](unsafe { builtin.addr(&slice_fuel) })
-            exit_opt = self.jit_store_slot.as_mut_slice()[0].invoke_bound_in_place(
-                entry_idx,
-                realm_id,
-                regs_ptr,
-                f_rcount,
-                consts_ptr,
-                consts_len,
-                slice_fuel_ptr,
-                0,
-                0,
-                0,
-                0,
-            )
-            let consumed = if slice_fuel < 0 { slice } else if slice_fuel > slice { 0 } else { slice - slice_fuel }
-            let new_fuel = if real_fuel > consumed { real_fuel - consumed } else { 0 }
-            let _ = self.realm.counters.set(CNT_FUEL, new_fuel)
-            if let Some(mut ex) = exit_opt {
-                ex.remaining_fuel = new_fuel
-                if ex.kind == NativeExitKind.FuelExhausted && new_fuel > 0 {
-                    if let Err(err) = cooperative_safepoint(Some(h)) {
-                        self.jit_store_slot.as_mut_slice()[0].metrics.t1_interrupt_exits += 1
-                        self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = ex.kbc_pc
-                        self.set_frame_pending_err(top_idx, err)
-                        return T1DispatchOutcome.ErrorPending
-                    }
-                    // Slice elapsed without interrupt: resume seamlessly in interpreter at exact PC.
-                    self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = ex.kbc_pc
-                    return T1DispatchOutcome.ResumeAt(ex.kbc_pc)
-                }
-                exit_opt = Some(ex)
-            }
-        } else {
-            let fuel_base = builtin.lossy_to[u64](unsafe { builtin.addr(self.realm.counters.as_mut_slice().as_ptr()) })
-            let fuel_ptr = fuel_base + ((CNT_FUEL * 8) as u64)
-            exit_opt = self.jit_store_slot.as_mut_slice()[0].invoke_bound_in_place(
-                entry_idx,
-                realm_id,
-                regs_ptr,
-                f_rcount,
-                consts_ptr,
-                consts_len,
-                fuel_ptr,
-                0,
-                0,
-                0,
-                0,
-            )
-        }
-
-        let Some(exit) = exit_opt else {
-            return T1DispatchOutcome.NotTaken
+            self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = exit.kbc_pc
+            return T1DispatchOutcome.ResumeAt(exit.kbc_pc)
         }
 
         if exit.kind == NativeExitKind.Return {
@@ -1034,10 +1017,10 @@ impl RegisterVm {
         }
         let mi = mod_idx as i64
         let fi = func_idx as i64
-        let has_cached = self.code_cache_len() > 0
         let allow_compile = self.tier_policy == TierPolicy.Adaptive && entry_count >= self.tiering.params.t1_entry_threshold
+        let want_cache_only = self.tier_policy == TierPolicy.CacheOnly && self.code_cache_len() > 0
         let want_t2 = self.t2_enabled && self.tier_policy == TierPolicy.Adaptive && entry_count >= self.tiering.params.t2_entry_threshold
-        if !allow_compile && !has_cached && !want_t2 {
+        if !allow_compile && !want_cache_only && !want_t2 {
             return T1DispatchOutcome.NotTaken
         }
         // Fast one-time T1 eligibility check BEFORE hashing or region allocation
@@ -1130,7 +1113,8 @@ impl RegisterVm {
         if self.jit_regions.as_slice()[link_idx].t1_unsupported && !self.t2_enabled {
             return T1DispatchOutcome.NotTaken
         }
-        if !self.jit_regions.as_slice()[link_idx].t1_unsupported {
+        if !self.jit_regions.as_slice()[link_idx].t1_osr_checked {
+            self.jit_regions.as_mut_slice()[link_idx].t1_osr_checked = true
             if let Some(compiler) = self.jit_compiler {
                 let can_osr_fn = compiler.can_compile_t1_osr
                 if !can_osr_fn(
@@ -3810,6 +3794,9 @@ impl RegisterVm {
                                 self.realm.set_counter(CNT_IC_HITS, hits + 1)
                                 self.p0_metrics.pic_mono_hits += 1
                                 let _ = self.realm.objects.as_mut_slice()[oid].slots.set(pic.e0.slot as i64, val)
+                                if self.realm.gen_minor_enabled {
+                                    self.realm.gc_write_barrier_val(oid as u32, val)
+                                }
                                 self.on_object_assumption_mutated(oid)
                                 return Ok(void)
                             }
@@ -3820,6 +3807,9 @@ impl RegisterVm {
                                 self.realm.set_counter(CNT_IC_HITS, hits + 1)
                                 self.p0_metrics.pic_poly_hits += 1
                                 let _ = self.realm.objects.as_mut_slice()[oid].slots.set(pslot as i64, val)
+                                if self.realm.gen_minor_enabled {
+                                    self.realm.gc_write_barrier_val(oid as u32, val)
+                                }
                                 self.on_object_assumption_mutated(oid)
                                 return Ok(void)
                             }
@@ -3830,6 +3820,9 @@ impl RegisterVm {
                                 self.realm.set_counter(CNT_IC_HITS, hits + 1)
                                 self.p0_metrics.pic_mega_hits += 1
                                 let _ = self.realm.objects.as_mut_slice()[oid].slots.set(mslot as i64, val)
+                                if self.realm.gen_minor_enabled {
+                                    self.realm.gc_write_barrier_val(oid as u32, val)
+                                }
                                 self.on_object_assumption_mutated(oid)
                                 return Ok(void)
                             }
@@ -3841,6 +3834,9 @@ impl RegisterVm {
                         let hits = self.realm.counter(CNT_IC_HITS)
                         self.realm.set_counter(CNT_IC_HITS, hits + 1)
                         let _ = self.realm.objects.as_mut_slice()[oid].slots.set(ic.slot, val)
+                        if self.realm.gen_minor_enabled {
+                            self.realm.gc_write_barrier_val(oid as u32, val)
+                        }
                         self.on_object_assumption_mutated(oid)
                         return Ok(void)
                     }
@@ -3863,6 +3859,9 @@ impl RegisterVm {
                             }
                         }
                         let _ = self.realm.objects.as_mut_slice()[oid].slots.set(prop.slot as i64, val)
+                        if self.realm.gen_minor_enabled {
+                            self.realm.gc_write_barrier_val(oid as u32, val)
+                        }
                         self.on_object_assumption_mutated(oid)
                         return Ok(void)
                     }
@@ -4040,6 +4039,42 @@ impl RegisterVm {
         return Ok(void)
     }
 
+    fn flush_hot_p0_counters(
+        mut self,
+        ticks: i64,
+        hot_ic_hits: i64,
+        hot_quick_hits: i64,
+        hot_super_hits: i64,
+        hot_backedges: i64,
+    ) -> void {
+        let _ = self.dispatch_ticks.set(0, ticks)
+        if hot_ic_hits > 0 {
+            let cur_h = self.realm.counters.iter_get(CNT_IC_HITS)
+            let _ = self.realm.counters.set(CNT_IC_HITS, cur_h + hot_ic_hits)
+            self.p0_metrics.pic_mono_hits += hot_ic_hits
+        }
+        if hot_quick_hits > 0 {
+            self.p0_metrics.quickened_hits += hot_quick_hits
+        }
+        if hot_super_hits > 0 {
+            self.p0_metrics.superinstr_hits += hot_super_hits
+        }
+        if hot_backedges > 0 {
+            self.p0_metrics.loop_backedges += hot_backedges
+        }
+    }
+
+    fn deliver_t1_return(mut self, top_idx: i64, rval: ScriptValue, floor: i64) -> Option[RunExit] {
+        let is_derived = self.frame_meta.as_slice()[top_idx].is_derived_ctor
+        let this_init = self.frame_meta.as_slice()[top_idx].ctor_this_initialized
+        let popped = self.pop_and_cleanup_top_frame(true)
+        return match self.deliver_return(popped, is_derived, this_init, rval, floor) {
+            Ok(Some(exit)) => Some(exit),
+            Ok(None) => None,
+            Err(fatal) => Some(self.unwind_to_floor(floor, fatal)),
+        }
+    }
+
     // Unified iterative dispatcher. NEVER unwinds past `floor` (Guardrail P0-3).
     pub fn run_until_floor(mut self, floor: i64) -> RunExit {
         let lang = self.lang
@@ -4064,7 +4099,6 @@ impl RegisterVm {
         let mut hot_quick_hits: i64 = 0
         let mut hot_super_hits: i64 = 0
         let mut hot_backedges: i64 = 0
-        let mut try_t1_entry: bool = false
         while self.realm.exec_state.frames.len() > floor {
             if reload_frame {
                 ticks = self.dispatch_ticks.iter_get(0)
@@ -4400,49 +4434,39 @@ impl RegisterVm {
             }
             is_isolated = self.frame_meta.as_slice()[top_idx].is_isolated
             code_len = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].code.len()
-            try_t1_entry = pc == 0
             reload_frame = false
-            }
-
-            // ----------------------------------------------------------------
-            // Live Tier-1 Baseline JIT Function-Entry Dispatch
-            // (Cold eval pays ZERO allocations: skipped until entry threshold
-            //  or existing SharedCodeCache hit!)
-            // ----------------------------------------------------------------
-            if try_t1_entry {
-                try_t1_entry = false
-                if pc == 0 && self.tier_policy != TierPolicy.InterpreterOnly && self.jit_compiler != None &&
-                    !is_isolated && unit_idx >= 0 &&
-                    (self.t2_enabled || self.feedback.units.as_slice()[unit_idx].jit_entry_eligible != 2) &&
-                    self.realm.exec_state.handlers.len() == handler_base &&
-                    self.realm.exec_state.disposals.len() == dispose_base &&
-                    self.realm.exec_state.open_upvals.is_empty() {
-                    let t1_res = self.try_run_t1_func_entry(top_idx, mod_idx, fi as u32, base, f_rcount, unit_idx, fb_idx, ticks)
-                    match t1_res {
-                        T1DispatchOutcome.NotTaken => {},
-                        T1DispatchOutcome.Returned(rval) => {
-                            let _ = self.dispatch_ticks.set(0, ticks)
-                            reload_frame = true
-                            let is_derived = self.frame_meta.as_slice()[top_idx].is_derived_ctor
-                            let this_init = self.frame_meta.as_slice()[top_idx].ctor_this_initialized
-                            let popped = self.pop_and_cleanup_top_frame(true)
-                            match self.deliver_return(popped, is_derived, this_init, rval, floor) {
-                                Ok(Some(exit)) => { return exit },
-                                Ok(None) => { continue },
-                                Err(fatal) => { return self.unwind_to_floor(floor, fatal) },
-                            }
-                        },
-                        T1DispatchOutcome.ResumeAt(new_pc) => {
-                            pc = new_pc
-                            continue
-                        },
-                        T1DispatchOutcome.ErrorPending => {
-                            let _ = self.dispatch_ticks.set(0, ticks)
-                            reload_frame = true
-                            continue
-                        },
-                    }
+            // Live Tier-1 Baseline JIT Function-Entry Dispatch (inside reload_frame only -> 0 per-op branch!)
+            if pc == 0 && self.tier_policy != TierPolicy.InterpreterOnly && self.jit_compiler != None &&
+                !is_isolated && unit_idx >= 0 &&
+                (self.t2_enabled || self.feedback.units.as_slice()[unit_idx].jit_entry_eligible != 2) &&
+                self.realm.exec_state.handlers.len() == handler_base &&
+                self.realm.exec_state.disposals.len() == dispose_base &&
+                self.realm.exec_state.open_upvals.is_empty() {
+                match self.try_run_t1_func_entry(top_idx, mod_idx, fi as u32, base, f_rcount, unit_idx, fb_idx, ticks) {
+                    T1DispatchOutcome.NotTaken => {},
+                    T1DispatchOutcome.Returned(rval) => {
+                        self.flush_hot_p0_counters(ticks, hot_ic_hits, hot_quick_hits, hot_super_hits, hot_backedges)
+                        hot_ic_hits = 0
+                        hot_quick_hits = 0
+                        hot_super_hits = 0
+                        hot_backedges = 0
+                        reload_frame = true
+                        if let Some(exit) = self.deliver_t1_return(top_idx, rval, floor) {
+                            return exit
+                        }
+                        continue
+                    },
+                    T1DispatchOutcome.ResumeAt(new_pc) => {
+                        pc = new_pc
+                        continue
+                    },
+                    T1DispatchOutcome.ErrorPending => {
+                        let _ = self.dispatch_ticks.set(0, ticks)
+                        reload_frame = true
+                        continue
+                    },
                 }
+            }
             }
 
             if pc >= code_len {
@@ -4940,7 +4964,7 @@ impl RegisterVm {
                             if (sh as i32) == q.aux0 && ek == EXOTIC_ORDINARY && (fl & OBJ_FROZEN) == 0 {
                                 let val = self.realm.exec_state.reg_stack.iter_get(base + (q.b as i64))
                                 let _ = self.realm.objects.as_mut_slice()[oid].slots.set(q.aux1 as i64, val)
-                                if self.realm.gc_is_generational_minor_enabled() {
+                                if self.realm.gen_minor_enabled {
                                     self.realm.gc_write_barrier_val(oid as u32, val)
                                 }
                                 if self.assumptions.cell_count() > 0 {
@@ -5155,7 +5179,40 @@ impl RegisterVm {
                                             }
                                             is_isolated = nf_isolated
                                             code_len = nf_clen
-                                            try_t1_entry = true
+                                            if self.tier_policy != TierPolicy.InterpreterOnly && self.jit_compiler != None &&
+                                                !nf_isolated && unit_idx >= 0 &&
+                                                (self.t2_enabled || self.feedback.units.as_slice()[unit_idx].jit_entry_eligible != 2) &&
+                                                self.realm.exec_state.open_upvals.is_empty() {
+                                                let u_ent = self.feedback.units.as_slice()[unit_idx].entry_count
+                                                if u_ent >= self.tiering.params.t1_entry_threshold ||
+                                                    (self.tier_policy == TierPolicy.CacheOnly && self.code_cache_len() > 0) ||
+                                                    (self.t2_enabled && u_ent >= self.tiering.params.t2_entry_threshold) {
+                                                    match self.try_run_t1_func_entry(top_idx, mod_idx, fi as u32, base, f_rcount, unit_idx, fb_idx, ticks) {
+                                                        T1DispatchOutcome.NotTaken => {},
+                                                        T1DispatchOutcome.Returned(rval) => {
+                                                            self.flush_hot_p0_counters(ticks, hot_ic_hits, hot_quick_hits, hot_super_hits, hot_backedges)
+                                                            hot_ic_hits = 0
+                                                            hot_quick_hits = 0
+                                                            hot_super_hits = 0
+                                                            hot_backedges = 0
+                                                            reload_frame = true
+                                                            if let Some(exit) = self.deliver_t1_return(top_idx, rval, floor) {
+                                                                return exit
+                                                            }
+                                                            continue
+                                                        },
+                                                        T1DispatchOutcome.ResumeAt(new_pc) => {
+                                                            pc = new_pc
+                                                            continue
+                                                        },
+                                                        T1DispatchOutcome.ErrorPending => {
+                                                            let _ = self.dispatch_ticks.set(0, ticks)
+                                                            reload_frame = true
+                                                            continue
+                                                        },
+                                                    }
+                                                }
+                                            }
                                             continue
                                         }
                                     }
@@ -5262,6 +5319,9 @@ impl RegisterVm {
                                 if pic.state == PIC_STATE_MONO && pic.e0.shape_id == (sh as i32) && pic.e0.kind == PIC_KIND_OWN_DATA && (pic.e0.attrs & PROP_WRITABLE) != 0 {
                                     let val = self.realm.exec_state.reg_stack.iter_get(rb)
                                     let _ = self.realm.objects.as_mut_slice()[oid].slots.set(pic.e0.slot as i64, val)
+                                    if self.realm.gen_minor_enabled {
+                                        self.realm.gc_write_barrier_val(oid as u32, val)
+                                    }
                                     if self.assumptions.cell_count() > 0 {
                                         self.on_object_assumption_mutated(oid)
                                         if plan_idx >= 0 && !self.quickening.plans.as_slice()[plan_idx].valid {
@@ -5278,7 +5338,7 @@ impl RegisterVm {
                                     if pslot >= 0 {
                                         let val = self.realm.exec_state.reg_stack.iter_get(rb)
                                         let _ = self.realm.objects.as_mut_slice()[oid].slots.set(pslot as i64, val)
-                                        if self.realm.gc_is_generational_minor_enabled() {
+                                        if self.realm.gen_minor_enabled {
                                             self.realm.gc_write_barrier_val(oid as u32, val)
                                         }
                                         if self.assumptions.cell_count() > 0 {
@@ -5372,20 +5432,19 @@ impl RegisterVm {
                         }
                         let total_be = if unit_idx >= 0 { self.feedback.units.as_slice()[unit_idx].backedge_count } else { hot_backedges }
                         if self.code_cache_len() > 0 || total_be >= self.tiering.params.t1_backedge_threshold {
-                            let osr_res = self.try_run_t1_osr(top_idx, mod_idx, fi as u32, ins.imm, ins_pc, base, f_rcount, unit_idx, fb_idx, ticks, total_be)
-                            match osr_res {
+                            match self.try_run_t1_osr(top_idx, mod_idx, fi as u32, ins.imm, ins_pc, base, f_rcount, unit_idx, fb_idx, ticks, total_be) {
                                 T1DispatchOutcome.NotTaken => {},
                                 T1DispatchOutcome.Returned(rval) => {
-                                    let _ = self.dispatch_ticks.set(0, ticks)
+                                    self.flush_hot_p0_counters(ticks, hot_ic_hits, hot_quick_hits, hot_super_hits, hot_backedges)
+                                    hot_ic_hits = 0
+                                    hot_quick_hits = 0
+                                    hot_super_hits = 0
+                                    hot_backedges = 0
                                     reload_frame = true
-                                    let is_derived = self.frame_meta.as_slice()[top_idx].is_derived_ctor
-                                    let this_init = self.frame_meta.as_slice()[top_idx].ctor_this_initialized
-                                    let popped = self.pop_and_cleanup_top_frame(true)
-                                    match self.deliver_return(popped, is_derived, this_init, rval, floor) {
-                                        Ok(Some(exit)) => { return exit },
-                                        Ok(None) => { continue },
-                                        Err(fatal) => { return self.unwind_to_floor(floor, fatal) },
+                                    if let Some(exit) = self.deliver_t1_return(top_idx, rval, floor) {
+                                        return exit
                                     }
+                                    continue
                                 },
                                 T1DispatchOutcome.ResumeAt(new_pc) => {
                                     pc = new_pc
@@ -5426,20 +5485,19 @@ impl RegisterVm {
                         }
                         let total_be = if unit_idx >= 0 { self.feedback.units.as_slice()[unit_idx].backedge_count } else { hot_backedges }
                         if self.code_cache_len() > 0 || total_be >= self.tiering.params.t1_backedge_threshold {
-                            let osr_res = self.try_run_t1_osr(top_idx, mod_idx, fi as u32, ins.imm, ins_pc, base, f_rcount, unit_idx, fb_idx, ticks, total_be)
-                            match osr_res {
+                            match self.try_run_t1_osr(top_idx, mod_idx, fi as u32, ins.imm, ins_pc, base, f_rcount, unit_idx, fb_idx, ticks, total_be) {
                                 T1DispatchOutcome.NotTaken => {},
                                 T1DispatchOutcome.Returned(rval) => {
-                                    let _ = self.dispatch_ticks.set(0, ticks)
+                                    self.flush_hot_p0_counters(ticks, hot_ic_hits, hot_quick_hits, hot_super_hits, hot_backedges)
+                                    hot_ic_hits = 0
+                                    hot_quick_hits = 0
+                                    hot_super_hits = 0
+                                    hot_backedges = 0
                                     reload_frame = true
-                                    let is_derived = self.frame_meta.as_slice()[top_idx].is_derived_ctor
-                                    let this_init = self.frame_meta.as_slice()[top_idx].ctor_this_initialized
-                                    let popped = self.pop_and_cleanup_top_frame(true)
-                                    match self.deliver_return(popped, is_derived, this_init, rval, floor) {
-                                        Ok(Some(exit)) => { return exit },
-                                        Ok(None) => { continue },
-                                        Err(fatal) => { return self.unwind_to_floor(floor, fatal) },
+                                    if let Some(exit) = self.deliver_t1_return(top_idx, rval, floor) {
+                                        return exit
                                     }
+                                    continue
                                 },
                                 T1DispatchOutcome.ResumeAt(new_pc) => {
                                     pc = new_pc

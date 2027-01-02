@@ -725,7 +725,15 @@ impl SharedJitStore {
             return None
         }
         let was_mapped = self.pool.is_mapped()
-        let Some(published) = self.pool.publish(img.code_bytes.as_slice()) else {
+        let mut published_opt = self.pool.publish(img.code_bytes.as_slice())
+        while published_opt == None && !self.pool.denied {
+            if !self.cache.evict_one_lru_unpinned() {
+                break
+            }
+            self.reclaim_retired()
+            published_opt = self.pool.publish(img.code_bytes.as_slice())
+        }
+        let Some(published) = published_opt else {
             return None
         }
         if !was_mapped && self.pool.is_mapped() {
@@ -743,6 +751,7 @@ impl SharedJitStore {
             Ok(i) => i,
             Err(_) => {
                 let _ = self.pool.reclaim_slot_checked(published.slab_id, published.slot_index, published.generation)
+                self.reclaim_retired()
                 return None
             },
         }
@@ -846,6 +855,7 @@ pub struct JitRegionLink {
     pub cache_image_id: u64,
     pub backoff_remaining: i64,
     pub backoff_step: i64,
+    pub t1_osr_checked: bool,
     pub t1_unsupported: bool,
     pub t2_attempted: bool,
     pub t2_compiled: bool,

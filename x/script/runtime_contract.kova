@@ -268,6 +268,14 @@ impl DeoptReason {
         if code == 5 { return DeoptReason.IcMiss }
         if code == 6 { return DeoptReason.FuelDepleted }
         if code == 7 { return DeoptReason.InterruptRequested }
+        if code == 8 { return DeoptReason.ForcedDeopt }
+        if code == 9 { return DeoptReason.IntOverflow }
+        if code == 10 { return DeoptReason.ShapeGuardFailed }
+        if code == 11 { return DeoptReason.AssumptionInvalidated }
+        if code == 12 { return DeoptReason.CallTargetMismatch }
+        if code == 13 { return DeoptReason.BoundsCheckFailed }
+        if code == 14 { return DeoptReason.FuelBoundary }
+        if code == 15 { return DeoptReason.UnsupportedExotic }
         return DeoptReason.ForcedDeopt
     }
 

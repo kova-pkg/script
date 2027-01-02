@@ -492,6 +492,7 @@ pub struct Realm {
     pub gc_dead_buf: Vec[u32],
     pub gc_root_scratch: Vec[ScriptValue],
     pub gc_ephemeron_conservative: bool,
+    pub gen_minor_enabled: bool,
     pub active_derived_upvals: Vec[u32],
     pub globals: HashMap[i64, ScriptValue],
     pub lexical_globals: HashMap[i64, ScriptValue],
@@ -604,6 +605,7 @@ impl Realm {
             gc_dead_buf: Vec[u32].with_capacity(64),
             gc_root_scratch: Vec[ScriptValue].with_capacity(32),
             gc_ephemeron_conservative: false,
+            gen_minor_enabled: false,
             active_derived_upvals: Vec[u32].with_capacity(8),
             globals: HashMap[i64, ScriptValue].with_capacity(64),
             lexical_globals: HashMap[i64, ScriptValue].with_capacity(16),
@@ -866,6 +868,9 @@ impl Realm {
         }
         if let Some(existing) = existing_opt {
             let _ = self.objects.as_mut_slice()[obj_id as i64].slots.set(existing.slot as i64, val)
+            if self.gen_minor_enabled {
+                self.gc_write_barrier_val(obj_id, val)
+            }
             if existing.attrs != attrs {
                 let next_shape = self.shapes.fork_update_attrs(shape_id, eff_key, attrs)
                 self.objects.as_mut_slice()[obj_id as i64].shape_id = next_shape
@@ -878,6 +883,10 @@ impl Realm {
         let next_shape = self.shapes.transition_add(shape_id, key, attrs)
         self.objects.as_mut_slice()[obj_id as i64].slots.push(val)
         self.objects.as_mut_slice()[obj_id as i64].shape_id = next_shape
+        if self.gen_minor_enabled {
+            self.gc_write_barrier_val(obj_id, val)
+            self.gc_write_barrier_prop_key(obj_id, key)
+        }
         return Ok(void)
     }
 

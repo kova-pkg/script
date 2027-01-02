@@ -271,32 +271,38 @@ impl ScriptEngine {
         let Some(shared) = self.jit_store_slot.pop() else {
             return rt.eval(code)
         }
-        let prev = rt.attach_jit_store(move shared)
-        let res = rt.eval(code)
-        if let Some(move returned) = rt.detach_jit_store() {
-            self.jit_store_slot.push(move returned)
+        let mut prev_slot = Vec[SharedJitStore].with_capacity(1)
+        if let Some(move p) = rt.attach_jit_store(move shared) {
+            prev_slot.push(move p)
         }
-        match move prev {
-            Some(move p) => { let _ = rt.attach_jit_store(move p) },
-            None => {},
+        defer {
+            if let Some(move returned) = rt.detach_jit_store() {
+                self.jit_store_slot.push(move returned)
+            }
+            if let Some(move p) = prev_slot.pop() {
+                let _ = rt.attach_jit_store(move p)
+            }
         }
-        return res
+        return rt.eval(code)
     }
 
     pub fn eval_frozen_in(mut self, mut rt: TsRuntime, move frozen: FrozenModule) -> Result[ScriptValue, ScriptError] {
         let Some(shared) = self.jit_store_slot.pop() else {
             return rt.eval_frozen_module(move frozen)
         }
-        let prev = rt.attach_jit_store(move shared)
-        let res = rt.eval_frozen_module(move frozen)
-        if let Some(move returned) = rt.detach_jit_store() {
-            self.jit_store_slot.push(move returned)
+        let mut prev_slot = Vec[SharedJitStore].with_capacity(1)
+        if let Some(move p) = rt.attach_jit_store(move shared) {
+            prev_slot.push(move p)
         }
-        match move prev {
-            Some(move p) => { let _ = rt.attach_jit_store(move p) },
-            None => {},
+        defer {
+            if let Some(move returned) = rt.detach_jit_store() {
+                self.jit_store_slot.push(move returned)
+            }
+            if let Some(move p) = prev_slot.pop() {
+                let _ = rt.attach_jit_store(move p)
+            }
         }
-        return res
+        return rt.eval_frozen_module(move frozen)
     }
 
     @no_suspend
@@ -313,6 +319,14 @@ impl ScriptEngine {
             return 0
         }
         return self.jit_store_slot.as_slice()[0].cache.len()
+    }
+
+    @no_suspend
+    pub fn jit_store_evictions(self) -> i64 {
+        if self.jit_store_slot.len() == 0 {
+            return 0
+        }
+        return self.jit_store_slot.as_slice()[0].cache.evictions as i64
     }
 
     pub fn destroy(move mut self) -> void {

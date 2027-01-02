@@ -9,11 +9,13 @@
 
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.time.{Deadline}
 import x.gc.{NurseryConfig}
 import x.script.{
-    CompiledFunc, Instr, InterruptHandle, LineMap,
+    CompiledFunc, HostCallCtx, Instr, InterruptHandle, LineMap,
     OP_JUMP, OP_LOAD_INT, OP_RETURN,
-    SandboxLimits, ScriptErrKind, ScriptModule, ScriptValue, TierPolicy,
+    Realm, SandboxLimits, ScriptErrKind, ScriptError, ScriptModule, ScriptValue, TierPolicy,
     m1_verify_and_install_module,
 }
 import x.script.ts.{ScriptEngine, TsRuntime}
@@ -268,8 +270,10 @@ fn test_4_fuel_exhaustion_and_interrupt_in_t1_loop() -> void {
     assert_msg(m2.t1_osr_compiles >= 1, "self-loop must compile T1 OSR")
     assert_msg(m2.t1_fuel_exits >= 1, "self-loop must exhaust fuel inside native T1 code")
 
-    // 4c) External InterruptHandle preemption inside T1 JIT loop!
-    let mut rt3 = TsRuntime.with_limits(SandboxLimits { fuel: 500000, max_call_depth: 64, max_objects: 8192 }, 8 * 1024 * 1024) catch err {
+    // 4c) True cross-fiber live InterruptHandle preemption of an active T1 native OSR loop!
+    // Main thread enters native T1 OSR infinite loop sliced at 4096 steps; a sibling fiber
+    // waits 5ms and triggers `handle.request()`, proving prompt preemption inside T1!
+    let mut rt3 = TsRuntime.with_limits(SandboxLimits { fuel: 500000000, max_call_depth: 64, max_objects: 8192 }, 8 * 1024 * 1024) catch err {
         assert_msg(false, "TsRuntime interrupt failed: " + err.format())
         return
     }
@@ -280,15 +284,29 @@ fn test_4_fuel_exhaustion_and_interrupt_in_t1_loop() -> void {
     }
     defer { let _ = handle.destroy() }
     rt3.vm.set_interrupt(Some(handle))
-    let _ = handle.request()
-    let res3 = rt3.eval("(() => { let s = 0; for (let i = 0; i < 100000; i++) s += i; return s; })();")
+
+    let mut mgr = TaskMgr.isolated(1, 4)
+    let trigger_at = monotonic_now_ns() + 5000000
+    let _ = mgr.spawn(move || {
+        while monotonic_now_ns() < trigger_at {}
+        let _ = handle.request()
+    })
+
+    let res3 = rt3.eval("(() => { let i = 0; while (true) { i = i + 1; } })();")
+    let _ = mgr.join(Deadline.at_ns(monotonic_now_ns() + 5000000000))
     match res3 {
-        Ok(_) => assert_msg(false, "requested interrupt must abort loop"),
+        Ok(_) => assert_msg(false, "cross-fiber interrupt must abort active T1 OSR loop"),
         Err(err) => assert_msg(err.name == "Interrupted", "expected Interrupted, got " + err.name),
     }
+    let m3 = rt3.jit_metrics()
+    assert_msg(m3.t1_osr_compiles >= 1, "test_4c must compile T1 OSR before preemption")
+    assert_msg(m3.t1_osr_entries >= 1, "test_4c must execute native T1 OSR slices before preemption")
+    assert_msg(m3.t1_interrupt_exits >= 1, "test_4c must fire t1_interrupt_exits >= 1 inside T1")
 
     println("PASS test_4_fuel_exhaustion_and_interrupt_in_t1_loop (fuel_exits=" +
-        fmt_i64(m1.t1_fuel_exits + m2.t1_fuel_exits) + ")")
+        fmt_i64(m1.t1_fuel_exits + m2.t1_fuel_exits) +
+        ", intr_osr_entries=" + fmt_i64(m3.t1_osr_entries) +
+        ", intr_exits=" + fmt_i64(m3.t1_interrupt_exits) + ")")
 }
 
 // ============================================================================
@@ -314,15 +332,27 @@ fn test_5_nursery_gc_alongside_t0_and_t1() -> void {
 
     let src =
         "function kernel(n) { return (n * 3 + 1) - n; }\n" +
+        "function writeHolder(h, obj, txt) { h.child = obj; h.text = txt; }\n" +
+        "const holder = { child: null, text: '' };\n" +
         "let total = 0;\n" +
-        "for (let i = 0; i < 4000; i++) {\n" +
+        "// Phase 1: allocate short-lived objects so minor GC promotes `holder` to OLD generation.\n" +
+        "for (let i = 0; i < 2000; i++) {\n" +
         "  const tmp = { id: i, v: kernel(i) };\n" +
         "  total += tmp.v;\n" +
         "}\n" +
-        "total;"
-    let res = must_eval(mut rt, src, "nursery GC + T0/T1 live")
-    // sum_{i=0..3999} (2*i + 1) = 4000^2 = 16000000
-    assert_msg(res.is_int() && res.payload == 16000000, "expected 16000000, got " + fmt_i64(res.payload))
+        "// Phase 2: Old->Young object & heap-string writes through warm OP_SET_PROP_IC / QOP_SET_PROP_*\n" +
+        "// followed by repeated minor GCs (verifies generational write barrier soundness!).\n" +
+        "for (let k = 0; k < 20; k++) {\n" +
+        "  writeHolder(holder, { tag: 700 + k }, 'old_to_young_' + k);\n" +
+        "}\n" +
+        "for (let i = 2000; i < 4000; i++) {\n" +
+        "  const tmp = { id: i, v: kernel(i) };\n" +
+        "  total += tmp.v;\n" +
+        "}\n" +
+        "'' + total + '|' + holder.child.tag + '|' + holder.text;"
+    let res_str = must_eval_str(mut rt, src, "nursery GC + T0/T1 + Old->Young write barrier")
+    // sum_{i=0..3999} (2*i + 1) = 4000^2 = 16000000; last k=19 -> tag=719, text='old_to_young_19'
+    assert_msg(res_str == "16000000|719|old_to_young_19", "expected 16000000|719|old_to_young_19, got " + res_str)
 
     let gc_st = rt.vm.realm.gc_stats_snapshot()
     let m = rt.jit_metrics()
@@ -374,8 +404,12 @@ fn test_6_multi_realm_shared_code_cache_reuse() -> void {
     // Destroy Realm A (and its ArenaMgr!) BEFORE Realm B reuses the CodeImage!
     rt_a.destroy()
 
-    // Realm B (CacheOnly) reuses Realm A's exact CodeImage with ZERO new compiles!
-    let res_b = engine.eval_in(mut rt_b, hot_src) catch err {
+    // Realm B (CacheOnly) defines an extra dummy function BEFORE the identical hot loop so
+    // `func_idx_B != func_idx_A`, proving cross-Realm OSR CodeCache reuse is func_idx-independent!
+    let hot_src_shifted_idx =
+        "function __realmBDummyPad(x, y) { return x - y; }\n" +
+        "(() => { let s = 0; for (let i = 1; i <= 5000; i++) s += i; return s; })();"
+    let res_b = engine.eval_in(mut rt_b, hot_src_shifted_idx) catch err {
         assert_msg(false, "Realm B eval_in failed: " + err.format())
         rt_b.destroy()
         return
@@ -383,7 +417,8 @@ fn test_6_multi_realm_shared_code_cache_reuse() -> void {
     assert_msg(res_b.is_int() && res_b.payload == 12502500, "Realm B sum must be 12502500")
     let mb = engine.metrics()
     assert_eq(mb.t1_compiles, ma.t1_compiles)
-    assert_msg(mb.code_cache_hits >= 1, "Realm B must hit SharedCodeCache")
+    assert_msg(mb.code_cache_hits >= 1, "Realm B must hit SharedCodeCache even with shifted func_idx")
+    assert_msg(mb.t1_osr_entries > ma.t1_osr_entries, "Realm B must execute shared OSR CodeImage natively")
     assert_msg(mb.t1_native_entries > ma.t1_native_entries, "Realm B must execute shared CodeImage natively")
 
     // Verify zero cross-Realm state leakage.
@@ -435,6 +470,49 @@ fn test_7_tier2_ssa_pea_live_pipeline() -> void {
         ", t2_code_bytes=" + fmt_i64(m.t2_code_bytes) + ")")
 }
 
+// ============================================================================
+// 8. W^X Slab Exhaustion -> LRU Eviction & Page Reuse (Zero Stranded Pages)
+// ============================================================================
+
+fn test_8_wx_slab_exhaustion_lru_eviction_reuse() -> void {
+    // 64 KiB W^X slab (4 pages on 16 KiB Apple Silicon / 16 pages on 4 KiB Linux)
+    // with 20 distinct hot functions forces repeated W^X slab eviction + reuse!
+    let limits = SandboxLimits { fuel: 5000000, max_call_depth: 128, max_objects: 65536 }
+    let mut engine = ScriptEngine.with_caps(4 * 1024 * 1024, 65536)
+    defer engine.destroy()
+
+    let mut rt = TsRuntime.with_limits(limits, 16 * 1024 * 1024) catch err {
+        assert_msg(false, "TsRuntime slab eviction failed: " + err.format())
+        return
+    }
+    defer rt.destroy()
+
+    let mut k: i64 = 1
+    while k <= 20 {
+        let ks = fmt_i64(k)
+        let src =
+            "function fn_" + ks + "(x) { return x + " + ks + "; }\n" +
+            "let acc = 0;\n" +
+            "for (let i = 0; i < 40; i++) acc += fn_" + ks + "(i);\n" +
+            "acc;"
+        let val = engine.eval_in(mut rt, src) catch err {
+            assert_msg(false, "slab eviction fn_" + ks + " failed: " + err.format())
+            return
+        }
+        // sum_{i=0..39} (i + k) = 780 + 40 * k
+        assert_eq(val.payload, 780 + 40 * k)
+        k += 1
+    }
+
+    let m = engine.metrics()
+    assert_eq(m.t1_compiles, 20)
+    assert_msg(engine.jit_store_evictions() > 0, "64 KiB W^X slab must evict LRU entries across 20 functions")
+    assert_eq(m.wx_slab_allocs, 1)
+
+    println("PASS test_8_wx_slab_exhaustion_lru_eviction_reuse (compiles=" + fmt_i64(m.t1_compiles) +
+        ", evictions=" + fmt_i64(engine.jit_store_evictions()) + ")")
+}
+
 fn run_all() -> void {
     test_1_cold_eval_zero_jit_and_feedback_overhead()
     test_2_live_auto_tierup_osr_and_func_entry()
@@ -443,6 +521,7 @@ fn run_all() -> void {
     test_5_nursery_gc_alongside_t0_and_t1()
     test_6_multi_realm_shared_code_cache_reuse()
     test_7_tier2_ssa_pea_live_pipeline()
+    test_8_wx_slab_exhaustion_lru_eviction_reuse()
 }
 
 pub fn main() -> void {

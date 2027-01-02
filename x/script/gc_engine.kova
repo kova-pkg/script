@@ -146,6 +146,7 @@ pub fn gc_init_pinned_atoms_impl(mut realm: Realm) -> void {
     // barrier-instrumented callers & JIT paths enable it via
     // `realm.gc_enable_generational_minor(true)`.
     realm.gc_driver.set_minor_gc_enabled(false)
+    realm.gen_minor_enabled = false
 }
 
 impl Realm {
@@ -154,11 +155,14 @@ impl Realm {
     }
 
     pub fn gc_enable_generational_minor(mut self, enabled: bool) -> void {
+        self.gen_minor_enabled = enabled
         self.gc_driver.set_minor_gc_enabled(enabled)
     }
 
+    @no_alloc
+    @no_suspend
     pub fn gc_is_generational_minor_enabled(self) -> bool {
-        return self.gc_driver.is_minor_gc_enabled()
+        return self.gen_minor_enabled
     }
 
     pub fn gc_configure_nursery(mut self, cfg: NurseryConfig) -> void {
@@ -203,6 +207,19 @@ impl Realm {
         } else if child.tag == TAG_HEAP_STR {
             let child_ref = GcRef.new(self.heap_strings.table_id(), GcSlotId.new(child.heap_str_id()))
             let _ = gc_write_barrier(mut self.gc_driver, parent_ref, child_ref)
+        }
+    }
+
+    /// Generational post-write barrier for weak-interned property keys attached to an object.
+    @no_alloc
+    @no_suspend
+    pub fn gc_write_barrier_prop_key(mut self, parent_oid: u32, key: u32) -> void {
+        if is_weak_atom_key(key) {
+            let _ = gc_write_barrier(
+                mut self.gc_driver,
+                GcRef.new(self.gc_tbl_objects, GcSlotId.new(parent_oid)),
+                GcRef.new(self.weak_atoms.table_id(), GcSlotId.new(key & 0x3fffffff)),
+            )
         }
     }
 

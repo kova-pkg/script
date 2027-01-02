@@ -775,6 +775,9 @@ impl LangSemantics for TsSemantics {
                     return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot assign to read-only global property"))
                 }
                 let _ = vm.realm.objects.as_mut_slice()[oidx].slots.set(prop.slot as i64, val)
+                if vm.realm.gen_minor_enabled {
+                    vm.realm.gc_write_barrier_val(oid, val)
+                }
                 if !is_symbol_prop_key(key) {
                     let _ = vm.realm.globals.insert(key as i64, val)
                 }
@@ -844,6 +847,9 @@ impl LangSemantics for TsSemantics {
                             vm.realm.objects.as_mut_slice()[oidx].elements.push(ScriptValue.uninitialized())
                         }
                         let _ = vm.realm.objects.as_mut_slice()[oidx].elements.set(idx, val)
+                        if vm.realm.gen_minor_enabled {
+                            vm.realm.gc_write_barrier_val(oid, val)
+                        }
                         return Ok(void)
                     }
                 } else if ek == EXOTIC_TYPED_ARRAY {
@@ -870,6 +876,9 @@ impl LangSemantics for TsSemantics {
                 return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot assign to read only property"))
             }
             let _ = vm.realm.objects.as_mut_slice()[oidx].slots.set(prop.slot as i64, val)
+            if vm.realm.gen_minor_enabled {
+                vm.realm.gc_write_barrier_val(oid, val)
+            }
             return Ok(void)
         }
 
