@@ -1,0 +1,621 @@
+//! Comprehensive verification suite for Track SJ3 (P3b):
+//! Non-Moving Generational Nursery, Exact Write Barriers, Bounded Remembered Set
+//! with Major-GC Overflow Fallback, Cross-Generation Ephemerons, Unified
+//! RootVisitor (RootStack + JIT StackMap), and JIT Allocation Fastpaths.
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import x.gc.{
+    BARRIER_NOOP, BARRIER_OVERFLOWED, BARRIER_RECORDED,
+    CollectionKind, GcAction, GcConfig, GcDriver, GcError, GcReason, GcRef,
+    GcSlotId, GcSlotTable, JitStackMapRoots, NurseryConfig, RootOrigin,
+    RootStack, RootVisitor, StackMapSlotKind, TENURE_AGE,
+    gc_nursery_try_alloc_fast, gc_nursery_try_alloc_fast_raw, gc_pack_ref,
+    gc_unpack_ref, gc_weak_write_barrier, gc_write_barrier,
+    gc_write_barrier_packed, gc_write_barrier_slow,
+}
+import x.script.{
+    EXOTIC_MAP, MapPair, OrderedMapCell, PROP_DEFAULT, Realm, SandboxLimits,
+    ScriptValue, collect_garbage,
+}
+
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+fn assert_true(cond: bool, msg: String) -> Result[void, String] {
+    if !cond {
+        return Err("ASSERT FAILED: " + msg)
+    }
+    return Ok(void)
+}
+
+struct NodePayload {
+    tag: i64,
+    child: Option[GcRef],
+}
+
+fn drive_xgc_collection(
+    mut d: GcDriver,
+    mut table: GcSlotTable[NodePayload],
+    root_stack: RootStack[GcRef],
+    jit_roots: JitStackMapRoots,
+    reason: GcReason,
+    adaptive: bool,
+    force_major: bool,
+) -> Result[CollectionKind, String] {
+    let kind = if force_major {
+        d.begin_collection(reason) catch { return Err("begin_collection failed") }
+        CollectionKind.Major
+    } else if adaptive {
+        d.begin_adaptive_collection(reason) catch { return Err("begin_adaptive_collection failed") }
+    } else {
+        match d.begin_minor_collection(reason) {
+            Ok(_) => CollectionKind.Minor,
+            Err(_) => {
+                d.begin_collection(reason) catch { return Err("fallback begin_collection failed") }
+                CollectionKind.Major
+            },
+        }
+    }
+
+    let mut visitor = RootVisitor.new()
+    let _ = visitor.visit_gc_ref_root_stack(mut d, root_stack)
+    let _ = visitor.visit_jit_stackmap(mut d, jit_roots)
+    d.finish_roots() catch { return Err("finish_roots failed") }
+
+    let mut done = false
+    while !done {
+        let action = d.advance() catch { return Err("driver.advance failed") }
+        match action {
+            GcAction.Trace => {
+                while let Some(ticket) = d.next_trace() {
+                    let r = ticket.reference()
+                    if r.table_id == table.table_id() {
+                        if let Some(child_opt) = table.view_at(r.slot_id, |n| n.child) {
+                            if let Some(child_ref) = child_opt {
+                                let _ = d.mark(child_ref)
+                            }
+                        }
+                    }
+                    let _ = d.finish_trace(move ticket)
+                }
+            },
+            GcAction.CleanWeak(_) => {
+                if let Some(ticket) = d.next_weak_cleanup() {
+                    let _ = d.finish_weak_cleanup(move ticket)
+                }
+            },
+            GcAction.Sweep(tid) => {
+                if tid == table.table_id() {
+                    let _ = table.sweep_drop(mut d) catch { return Err("table.sweep_drop failed") }
+                }
+            },
+            GcAction.Complete => {
+                done = true
+            },
+        }
+    }
+    return Ok(kind)
+}
+
+// ============================================================================
+// Test 1: 50k short-lived young allocations in standalone `x.gc`
+//   -> fast Minor GCs ONLY (`minor_runs > 0`, `major_runs == 0`), flat plateau,
+//      stable `GcSlotId` identity for Old anchors, and JIT fast-alloc hits!
+// ============================================================================
+fn test_50k_short_lived_minor_gc_flat_plateau_xgc() -> Result[void, String] {
+    let cfg = GcConfig {
+        hard_limit_bytes: 67108864,
+        min_gc_bytes: 262144,
+        allocation_trigger: 4096,
+        pressure_percent: 80,
+    }
+    let mut d = GcDriver.new(cfg)
+    d.configure_nursery(NurseryConfig {
+        enabled: true,
+        max_bytes: 524288,
+        max_slots: 1024,
+        tenure_age: TENURE_AGE,
+        slot_approx_bytes: 64,
+    })
+    let binding = d.register_table() catch { return Err("register_table failed") }
+    let mut table = GcSlotTable[NodePayload].new(move binding)
+    let mut roots = RootStack[GcRef].new_unique()
+    roots.reserve(mut d, 512) catch { return Err("roots.reserve failed") }
+    let jit_empty = JitStackMapRoots.new()
+    let anchor_scope = roots.begin_scope()
+
+    // Seed 256 anchor objects and promote them to Old via TENURE_AGE Minor GCs.
+    let mut anchor_ids = Vec[GcSlotId].with_capacity(256)
+    let mut a: i64 = 0
+    while a < 256 {
+        let sid = table.alloc(mut d, NodePayload { tag: 10000 + a, child: None }) catch {
+            return Err("anchor alloc failed")
+        }
+        anchor_ids.push(sid)
+        let _ = roots.push(table.reference(sid)) catch { return Err("roots.push failed") }
+        a += 1
+    }
+    let mut promo_round: u8 = 0
+    while promo_round < TENURE_AGE {
+        let kind = drive_xgc_collection(mut d, mut table, roots, jit_empty, GcReason.AllocationCount, false, false)?
+        assert_true(kind == CollectionKind.Minor, "anchor promotion cycle must be Minor GC")?
+        promo_round += 1
+    }
+    assert_true(d.is_slot_old(table.reference(anchor_ids.iter_get(0))), "anchor 0 must be Old after TENURE_AGE")?
+    assert_true(d.is_slot_old(table.reference(anchor_ids.iter_get(255))), "anchor 255 must be Old after TENURE_AGE")?
+
+    let st_start = d.stats()
+    assert_true(st_start.major_runs == 0, "expected 0 major runs before 50k loop")?
+    let minor_before = st_start.minor_runs
+
+    // Run 50,000 short-lived young allocations using fast-alloc path + adaptive GC!
+    let mut mid_bytes: u64 = 0
+    let mut mid_live: u32 = 0
+    let mut i: i64 = 0
+    while i < 50000 {
+        if let Some(trig) = d.should_collect_kind() {
+            let kind = drive_xgc_collection(mut d, mut table, roots, jit_empty, trig.reason, true, false)?
+            assert_true(kind == CollectionKind.Minor, "50k short-lived loop must stay in Minor GC")?
+        }
+        let _ = table.alloc_fast(mut d, NodePayload { tag: i, child: None }, 64) catch {
+            return Err("alloc_fast failed during 50k loop")
+        }
+        if i == 25000 {
+            let st_mid = d.stats()
+            mid_bytes = st_mid.retained_bytes
+            mid_live = table.live_count(d)
+        }
+        i += 1
+    }
+
+    // One final Minor GC to drain remaining tail garbage.
+    let final_kind = drive_xgc_collection(mut d, mut table, roots, jit_empty, GcReason.AllocationCount, true, false)?
+    assert_true(final_kind == CollectionKind.Minor, "final adaptive cycle must be Minor GC")?
+
+    let st_end = d.stats()
+    let minor_ran = st_end.minor_runs - minor_before
+    println(
+        "XGC_50K minor_runs=" + fmt_i64(st_end.minor_runs as i64) +
+        " major_runs=" + fmt_i64(st_end.major_runs as i64) +
+        " minor_reclaimed=" + fmt_i64(st_end.minor_reclaimed as i64) +
+        " mid_bytes=" + fmt_i64(mid_bytes as i64) +
+        " end_bytes=" + fmt_i64(st_end.retained_bytes as i64) +
+        " live_after=" + fmt_i64(table.live_count(d) as i64) +
+        " col_allocs=" + fmt_i64(st_end.collection_alloc_count as i64)
+    )
+    assert_true(minor_ran >= 40, "50k allocations must trigger >= 40 Minor GCs")?
+    assert_true(st_end.major_runs == 0, "50k short-lived allocations must trigger ZERO Major GCs")?
+    assert_true(st_end.minor_reclaimed >= 49000, "50k short-lived allocations must reclaim >= 49k young slots")?
+    assert_true(st_end.retained_bytes <= mid_bytes + 4096, "retained bytes must plateau flat from 25k to 50k")?
+    assert_true(table.live_count(d) == 256, "exactly 256 Old anchors must remain alive after minor drain")?
+    assert_true(st_end.collection_alloc_count == 0, "zero internal allocations during GC")?
+    assert_true(mid_live <= 256 + 1024, "mid-loop live count bounded by anchors + nursery")?
+
+    // Verify stable non-moving GcSlotId identity for all 256 Old anchors!
+    a = 0
+    while a < 256 {
+        let sid = anchor_ids.iter_get(a)
+        let tag = table.view_at(sid, |n| n.tag) ?? -1
+        assert_true(tag == 10000 + a, "Old anchor slot identity and payload must remain intact")?
+        a += 1
+    }
+
+    // Verify standalone JIT C-ABI fast-alloc hook (`gc_nursery_try_alloc_fast` & `_raw`)!
+    let fast_binding = d.register_table() catch { return Err("register fast table failed") }
+    let mut fast_tbl = GcSlotTable[u8].new(move fast_binding)
+    fast_tbl.reserve(mut d, 16) catch { return Err("fast_tbl.reserve failed") }
+    let hit = gc_nursery_try_alloc_fast(mut d, fast_tbl.table_id(), 64)
+    assert_true(hit.ok && !hit.needs_slowpath, "gc_nursery_try_alloc_fast must hit on pre-reserved nursery")?
+    assert_true(d.is_slot_young(GcRef.new(fast_tbl.table_id(), hit.slot_id)), "fast-alloc slot must be Young")?
+    let raw_slot = gc_nursery_try_alloc_fast_raw(mut d, fast_tbl.table_id().raw, 64)
+    assert_true(raw_slot >= 0 && raw_slot != (hit.slot_id.raw as i64), "raw fast-alloc must return distinct Young slot")?
+
+    let _ = roots.end_scope(move anchor_scope)
+    println("PASS test_50k_short_lived_minor_gc_flat_plateau_xgc")
+    return Ok(void)
+}
+
+// ============================================================================
+// Test 2: 50k short-lived young allocations through `x.script.Realm`
+//   -> proves `Realm.gc_enable_generational_minor(true)` runs fast Minor GCs
+//      WITHOUT triggering Major GC and holds a flat memory plateau!
+// ============================================================================
+fn test_50k_short_lived_minor_gc_flat_plateau_realm() -> Result[void, String] {
+    let mut realm = Realm.create_with_gc_limit(
+        SandboxLimits { fuel: 1000000, max_call_depth: 64, max_objects: 65536 },
+        64 * 1024 * 1024,
+    )
+    realm.gc_enable_generational_minor(true)
+    realm.gc_configure_nursery(NurseryConfig {
+        enabled: true,
+        max_bytes: 524288,
+        max_slots: 1024,
+        tenure_age: TENURE_AGE,
+        slot_approx_bytes: 64,
+    })
+
+    let st0 = realm.gc_stats_snapshot()
+    assert_true(st0.major_runs == 0, "fresh Realm must start with 0 major runs")?
+
+    let mut mid_bytes: u64 = 0
+    let mut i: i64 = 0
+    while i < 50000 {
+        let _ = realm.alloc_ordinary() catch e { return Err("realm 50k alloc_ordinary failed: " + e.format()) }
+        if i == 25000 {
+            mid_bytes = realm.gc_stats_snapshot().retained_bytes
+        }
+        i += 1
+    }
+    let mut empty = Vec[ScriptValue].new()
+    let _ = realm.collect_minor_gc(empty)
+
+    let st_end = realm.gc_stats_snapshot()
+    println(
+        "REALM_50K minor_runs=" + fmt_i64(st_end.minor_runs as i64) +
+        " major_runs=" + fmt_i64(st_end.major_runs as i64) +
+        " minor_reclaimed=" + fmt_i64(st_end.minor_reclaimed as i64) +
+        " mid_bytes=" + fmt_i64(mid_bytes as i64) +
+        " end_bytes=" + fmt_i64(st_end.retained_bytes as i64) +
+        " live_objs=" + fmt_i64(realm.gc_live_object_slots() as i64) +
+        " col_allocs=" + fmt_i64(st_end.collection_alloc_count as i64)
+    )
+    assert_true(st_end.minor_runs >= 40, "Realm 50k allocations must trigger >= 40 Minor GCs")?
+    assert_true(st_end.major_runs == 0, "Realm 50k short-lived allocations must trigger ZERO Major GCs")?
+    assert_true(st_end.minor_reclaimed >= 49000, "Realm 50k short-lived allocations must reclaim >= 49k young objects")?
+    assert_true(st_end.retained_bytes <= mid_bytes + 4096, "Realm retained bytes must plateau flat from 25k to 50k")?
+    assert_true(realm.gc_live_object_slots() == 0, "all 50k unrooted Realm objects reclaimed")?
+    assert_true(st_end.collection_alloc_count == 0, "zero internal allocations during Realm Minor GC")?
+    println("PASS test_50k_short_lived_minor_gc_flat_plateau_realm")
+    return Ok(void)
+}
+
+// ============================================================================
+// Test 3: Old -> Young write barrier -> RememberedSet keeps Young child alive
+//         across Minor GC -> promotes to Old after TENURE_AGE & cleans RemSet!
+// ============================================================================
+fn test_write_barrier_remset_and_promotion_tenure_age() -> Result[void, String] {
+    let mut realm = Realm.create_with_gc_limit(SandboxLimits.default_limits(), 16 * 1024 * 1024)
+    realm.gc_enable_generational_minor(true)
+
+    let k_child = realm.atoms.intern("child")
+    let k_sub = realm.atoms.intern("sub")
+    let k_tag = realm.atoms.intern("tag")
+
+    // Allocate parent and promote it to Old via TENURE_AGE Minor GCs.
+    let old_parent = realm.alloc_ordinary() catch e { return Err(e.format()) }
+    realm.pinned_roots.push(ScriptValue.from_object(old_parent))
+    assert_true(realm.gc_is_object_young(old_parent), "fresh parent must start Young")?
+    assert_true(realm.gc_object_age(old_parent) == 0, "fresh parent age must be 0")?
+
+    let mut empty = Vec[ScriptValue].new()
+    let _ = realm.collect_minor_gc(empty)
+    assert_true(realm.gc_is_object_young(old_parent) && realm.gc_object_age(old_parent) == 1, "parent age=1 after Minor GC #1")?
+    let _ = realm.collect_minor_gc(empty)
+    assert_true(realm.gc_is_object_old(old_parent), "parent must promote to Old after TENURE_AGE (2) Minor GCs")?
+
+    // Allocate Young child + Young grandchild + Young heap string (NOT directly rooted!).
+    let young_child = realm.alloc_ordinary() catch e { return Err(e.format()) }
+    let young_grandchild = realm.alloc_ordinary() catch e { return Err(e.format()) }
+    let young_str = realm.alloc_heap_str("remset_kept_str") catch e { return Err(e.format()) }
+    realm.gc_set_prop_with_barrier(young_grandchild, k_tag, ScriptValue.from_i64(777), PROP_DEFAULT) catch e { return Err(e.format()) }
+    realm.gc_set_prop_with_barrier(young_child, k_sub, ScriptValue.from_object(young_grandchild), PROP_DEFAULT) catch e { return Err(e.format()) }
+
+    // Young -> Young mutation must NOT add to RememberedSet.
+    assert_true(realm.gc_driver.remembered_set_len() == 0, "Young->Young write must not dirty RememberedSet")?
+
+    // Old -> Young property + element mutations MUST fire write barrier & deduplicate!
+    realm.gc_set_prop_with_barrier(old_parent, k_child, ScriptValue.from_object(young_child), PROP_DEFAULT) catch e { return Err(e.format()) }
+    let parent_ref = GcRef.new(realm.gc_tbl_objects, GcSlotId.new(old_parent))
+    assert_true(realm.gc_driver.is_slot_remembered(parent_ref), "old_parent must be marked SLOT_REMEMBERED")?
+    assert_true(realm.gc_driver.is_card_dirty(parent_ref), "old_parent card bit must be dirty")?
+    assert_true(realm.gc_driver.remembered_set_len() == 1, "RememberedSet must contain 1 deduplicated owner")?
+
+    // Second Old -> Young write on same Old parent must deduplicate cleanly (still 1 entry!).
+    realm.gc_set_elem_with_barrier(old_parent, 0, young_str) catch e { return Err(e.format()) }
+    assert_true(realm.gc_driver.remembered_set_len() == 1, "duplicate Old->Young write must stay deduplicated")?
+
+    // Also verify packed barrier ABI returns BARRIER_NOOP on already-remembered parent.
+    let child_ref = GcRef.new(realm.gc_tbl_objects, GcSlotId.new(young_child))
+    let packed_res = gc_write_barrier_packed(mut realm.gc_driver, gc_pack_ref(parent_ref), gc_pack_ref(child_ref))
+    assert_true(packed_res == BARRIER_NOOP, "packed barrier must return BARRIER_NOOP on deduplicated owner")?
+    let unpacked = gc_unpack_ref(gc_pack_ref(child_ref))
+    assert_true(unpacked == child_ref, "gc_pack_ref / gc_unpack_ref roundtrip exact")?
+
+    // Minor GC #1: young_child, young_grandchild, young_str are ONLY reachable via RememberedSet!
+    let _ = realm.collect_minor_gc(empty)
+    assert_true(realm.is_object_alive(young_child), "young_child must survive Minor GC #1 via RememberedSet")?
+    assert_true(realm.is_object_alive(young_grandchild), "young_grandchild must survive Minor GC #1 transitively")?
+    assert_true(realm.str_val(young_str) == "remset_kept_str", "young_str must survive Minor GC #1 via RememberedSet")?
+    assert_true(realm.gc_is_object_young(young_child) && realm.gc_object_age(young_child) == 1, "young_child age=1 after Minor GC #1")?
+    assert_true(realm.gc_driver.remembered_set_len() == 1, "old_parent must stay in RememberedSet while children remain Young")?
+
+    // Minor GC #2: children reach TENURE_AGE -> promote to Old at EXACT same slot IDs -> RemSet compacts to 0!
+    let promo_before = realm.gc_stats_snapshot().promoted_objects
+    let _ = realm.collect_minor_gc(empty)
+    let st_after = realm.gc_stats_snapshot()
+    assert_true(realm.is_object_alive(young_child) && realm.gc_is_object_old(young_child), "young_child promoted to Old at stable slot ID")?
+    assert_true(realm.is_object_alive(young_grandchild) && realm.gc_is_object_old(young_grandchild), "young_grandchild promoted to Old at stable slot ID")?
+    assert_true(realm.gc_is_string_old(young_str.heap_str_id()) && realm.str_val(young_str) == "remset_kept_str", "young_str promoted to Old intact")?
+    assert_true(st_after.promoted_objects >= promo_before + 3, "promoted_objects counter must track all 3 promotions")?
+    assert_true(realm.gc_driver.remembered_set_len() == 0, "RememberedSet must compact to 0 once children promote to Old")?
+    assert_true(!realm.gc_driver.is_slot_remembered(parent_ref), "SLOT_REMEMBERED bit cleared after compaction")?
+    assert_true(st_after.major_runs == 0, "entire promotion lifecycle ran with ZERO Major GCs")?
+    assert_true(st_after.collection_alloc_count == 0, "zero internal allocations during GC")?
+
+    println("PASS test_write_barrier_remset_and_promotion_tenure_age")
+    return Ok(void)
+}
+
+// ============================================================================
+// Test 4: WeakMap / Ephemeron cross-generation soundness across Minor + Major GC
+//   Case A: Old WeakMap + Old key + Young value (+ Young transitive child)
+//   Case B: Old WeakMap + Young key (live & dead) + Old value + slot-reuse guard
+// ============================================================================
+fn test_weakmap_ephemeron_cross_generation_soundness() -> Result[void, String] {
+    let mut realm = Realm.create_with_gc_limit(SandboxLimits.default_limits(), 16 * 1024 * 1024)
+    realm.gc_enable_generational_minor(true)
+    let k_val = realm.atoms.intern("val")
+    let mut empty = Vec[ScriptValue].new()
+
+    // Create WeakMap + Old key + Old value and promote all three to Old.
+    let wm_cell = OrderedMapCell {
+        is_set: false,
+        is_weak: true,
+        entries: Vec[MapPair].new(),
+        live_len: 0,
+        active_iters: 0,
+    }
+    let wm_midx = realm.alloc_map_slot(move wm_cell)
+    let wm_oid = realm.alloc_object_with_proto(-1, EXOTIC_MAP, wm_midx) catch e { return Err(e.format()) }
+    let old_key = realm.alloc_ordinary() catch e { return Err(e.format()) }
+    let old_val = realm.alloc_ordinary() catch e { return Err(e.format()) }
+    realm.gc_set_prop_with_barrier(old_val, k_val, ScriptValue.from_i64(909), PROP_DEFAULT) catch e { return Err(e.format()) }
+
+    realm.pinned_roots.push(ScriptValue.from_object(wm_oid))
+    realm.pinned_roots.push(ScriptValue.from_object(old_key))
+    realm.pinned_roots.push(ScriptValue.from_object(old_val))
+    let _ = realm.collect_minor_gc(empty)
+    let _ = realm.collect_minor_gc(empty)
+    assert_true(realm.gc_is_object_old(wm_oid), "WeakMap must be Old")?
+    assert_true(realm.gc_is_object_old(old_key), "old_key must be Old")?
+    assert_true(realm.gc_is_object_old(old_val), "old_val must be Old")?
+
+    // --- Case A: Old WeakMap + Old key + Young value (+ Young child) ---
+    let young_val = realm.alloc_ordinary() catch e { return Err(e.format()) }
+    let young_val_leaf = realm.alloc_heap_str("ephemeron_young_leaf") catch e { return Err(e.format()) }
+    realm.gc_set_prop_with_barrier(young_val, k_val, young_val_leaf, PROP_DEFAULT) catch e { return Err(e.format()) }
+    realm.gc_weak_map_set_with_barrier(
+        wm_oid,
+        ScriptValue.from_object(old_key),
+        ScriptValue.from_object(young_val),
+    ) catch e { return Err(e.format()) }
+
+    // Drop all direct roots to young_val / young_val_leaf (only wm_oid + old_key rooted!).
+    let _ = realm.collect_minor_gc(empty)
+    assert_true(realm.is_object_alive(young_val) && realm.gc_is_object_young(young_val), "Case A: Young value survives Minor GC #1 via Old key")?
+    assert_true(realm.str_val(young_val_leaf) == "ephemeron_young_leaf", "Case A: Young value leaf survives Minor GC #1")?
+    let got_a1 = realm.gc_weak_map_get(wm_oid, ScriptValue.from_object(old_key))
+    assert_true(match got_a1 { Some(v) => v.is_object() && v.obj_id() == young_val, None => false }, "Case A: WeakMap.get returns young_val after Minor #1")?
+
+    // Minor GC #2 promotes young_val & young_val_leaf to Old!
+    let _ = realm.collect_minor_gc(empty)
+    assert_true(realm.is_object_alive(young_val) && realm.gc_is_object_old(young_val), "Case A: Young value promoted to Old after TENURE_AGE")?
+    assert_true(realm.gc_is_string_old(young_val_leaf.heap_str_id()), "Case A: Young value leaf promoted to Old")?
+
+    // --- Case B: Old WeakMap + Young key (live + dead) + Old value ---
+    // Unpin old_val from direct roots so it is kept alive only as Old (during Minor) / WeakMap value (during Major).
+    let _ = realm.pinned_roots.pop() // pops old_val
+    let young_key_live = realm.alloc_ordinary() catch e { return Err(e.format()) }
+    let young_key_dead = realm.alloc_ordinary() catch e { return Err(e.format()) }
+    realm.pinned_roots.push(ScriptValue.from_object(young_key_live))
+
+    realm.gc_weak_map_set_with_barrier(
+        wm_oid,
+        ScriptValue.from_object(young_key_live),
+        ScriptValue.from_object(old_val),
+    ) catch e { return Err(e.format()) }
+    realm.gc_weak_map_set_with_barrier(
+        wm_oid,
+        ScriptValue.from_object(young_key_dead),
+        ScriptValue.from_object(old_val),
+    ) catch e { return Err(e.format()) }
+
+    // Minor GC #3: young_key_dead MUST be cleaned from WeakMap BEFORE slot reuse; young_key_live survives!
+    let _ = realm.collect_minor_gc(empty)
+    assert_true(!realm.is_object_alive(young_key_dead), "Case B: dead Young key reclaimed in Minor GC")?
+    assert_true(realm.is_object_alive(young_key_live) && realm.gc_is_object_young(young_key_live), "Case B: live Young key survives Minor GC")?
+    assert_true(realm.is_object_alive(old_val), "Case B: Old value survives Minor GC")?
+    let got_b_live = realm.gc_weak_map_get(wm_oid, ScriptValue.from_object(young_key_live))
+    assert_true(match got_b_live { Some(v) => v.is_object() && v.obj_id() == old_val, None => false }, "Case B: live Young key maps to old_val")?
+
+    // Slot-reuse aliasing guard: allocate a brand-new object (reuses young_key_dead's freed GcSlotId!).
+    let reused_oid = realm.alloc_ordinary() catch e { return Err(e.format()) }
+    let got_b_reused = realm.gc_weak_map_get(wm_oid, ScriptValue.from_object(reused_oid))
+    assert_true(got_b_reused == None, "Case B: reused slot ID MUST NOT alias dead WeakMap key!")?
+
+    // Minor GC #4 promotes young_key_live to Old.
+    let _ = realm.collect_minor_gc(empty)
+    assert_true(realm.gc_is_object_old(young_key_live), "Case B: live Young key promoted to Old")?
+
+    // Now drop BOTH old_key AND young_key_live from roots (keep ONLY wm_oid rooted!) and run Major GC.
+    let _ = realm.pinned_roots.pop() // pops young_key_live
+    let _ = realm.pinned_roots.pop() // pops old_key
+    let _ = collect_garbage(mut realm)
+    assert_true(realm.is_object_alive(wm_oid), "WeakMap itself stays alive")?
+    assert_true(!realm.is_object_alive(old_key), "Major GC reclaims unreachable old_key")?
+    assert_true(!realm.is_object_alive(young_val), "Major GC reclaims promoted young_val when old_key dies")?
+    assert_true(!realm.is_object_alive(young_key_live), "Major GC reclaims promoted young_key_live")?
+    assert_true(!realm.is_object_alive(old_val), "Major GC reclaims old_val when its WeakMap key dies")?
+    assert_true(realm.maps.as_slice()[wm_midx as i64].live_len == 0, "WeakMap has 0 live entries after Major GC")?
+    assert_true(realm.gc_stats_snapshot().collection_alloc_count == 0, "zero internal allocations during GC")?
+
+    println("PASS test_weakmap_ephemeron_cross_generation_soundness")
+    return Ok(void)
+}
+
+// ============================================================================
+// Test 5: RememberedSet overflow gracefully falls back to Major GC
+//   -> bounded cap strictly enforced, ZERO lost objects, ZERO OOM, clean recovery!
+// ============================================================================
+fn test_remembered_set_overflow_falls_back_to_major_gc() -> Result[void, String] {
+    let mut realm = Realm.create_with_gc_limit(SandboxLimits.default_limits(), 16 * 1024 * 1024)
+    realm.gc_enable_generational_minor(true)
+    realm.gc_configure_remembered_set_limit(4) catch e { return Err(e.format()) }
+    assert_true(realm.gc_driver.remembered_set_max_entries() == 4, "RememberedSet cap must be 4")?
+
+    let k_ref = realm.atoms.intern("ref")
+    let k_id = realm.atoms.intern("id")
+    let mut empty = Vec[ScriptValue].new()
+
+    // Create 16 Old parent objects (rooted) and promote them to Old.
+    let mut parents = Vec[u32].with_capacity(16)
+    let mut i: i64 = 0
+    while i < 16 {
+        let p = realm.alloc_ordinary() catch e { return Err(e.format()) }
+        parents.push(p)
+        realm.pinned_roots.push(ScriptValue.from_object(p))
+        i += 1
+    }
+    let _ = realm.collect_minor_gc(empty)
+    let _ = realm.collect_minor_gc(empty)
+    assert_true(realm.gc_is_object_old(parents.iter_get(0)), "parent 0 must be Old")?
+    assert_true(realm.gc_is_object_old(parents.iter_get(15)), "parent 15 must be Old")?
+
+    // Allocate all 16 Young children FIRST (before overflowing RemSet, since overflow
+    // arms automatic Major GC escalation on the very next allocation safepoint!).
+    let mut children = Vec[u32].with_capacity(16)
+    i = 0
+    while i < 16 {
+        let c = realm.alloc_ordinary() catch e { return Err(e.format()) }
+        realm.gc_set_prop_with_barrier(c, k_id, ScriptValue.from_i64(500 + i), PROP_DEFAULT) catch e { return Err(e.format()) }
+        children.push(c)
+        i += 1
+    }
+    // Now link each Old parent -> Young child (UNROOTED!) without intervening allocations.
+    i = 0
+    while i < 16 {
+        let p = parents.iter_get(i)
+        let c = children.iter_get(i)
+        realm.gc_set_prop_with_barrier(p, k_ref, ScriptValue.from_object(c), PROP_DEFAULT) catch e { return Err(e.format()) }
+        i += 1
+    }
+
+    // Verify RememberedSet stayed strictly bounded at cap=4 and latched overflow!
+    assert_true(realm.gc_driver.remembered_set_len() == 4, "RememberedSet must NEVER exceed max_entries (4)")?
+    assert_true(realm.gc_driver.remembered_set_is_overflowed(), "RememberedSet must latch overflowed=true")?
+    let st_ov = realm.gc_stats_snapshot()
+    assert_true(st_ov.remembered_set_overflows >= 12, "at least 12 overflow events recorded")?
+
+    // Verify `should_collect_kind()` immediately selects Major GC on overflow!
+    let trig = realm.gc_driver.should_collect_kind()
+    assert_true(match trig { Some(t) => t.kind == CollectionKind.Major, None => false }, "overflow must trigger Major GC")?
+
+    // Request a Minor GC -> MUST gracefully escalate to Major GC so ZERO objects are lost!
+    let major_before = st_ov.major_runs
+    let _ = realm.collect_minor_gc(empty)
+    let st_after = realm.gc_stats_snapshot()
+    assert_true(st_after.major_runs == major_before + 1, "RememberedSet overflow must escalate to Major GC")?
+    assert_true(!realm.gc_driver.remembered_set_is_overflowed(), "overflow latch must reset after fallback Major GC")?
+    assert_true(realm.gc_driver.remembered_set_len() == 0, "RememberedSet cleared after fallback Major GC")?
+    assert_true(st_after.out_of_budget_count == 0, "zero OOM errors on RememberedSet overflow fallback")?
+
+    // Verify ALL 16 children survived (including children 4..15 whose owners overflowed RemSet!).
+    i = 0
+    while i < 16 {
+        let c = children.iter_get(i)
+        assert_true(realm.is_object_alive(c), "child " + fmt_i64(i) + " must survive overflow fallback Major GC")?
+        assert_true(realm.gc_is_object_old(c), "child " + fmt_i64(i) + " promoted to Old by fallback Major GC")?
+        i += 1
+    }
+
+    // Verify fast Minor GC works normally again after recovery!
+    let minor_before = st_after.minor_runs
+    let _ = realm.alloc_ordinary() catch e { return Err(e.format()) }
+    let _ = realm.collect_minor_gc(empty)
+    let st_recovered = realm.gc_stats_snapshot()
+    assert_true(st_recovered.minor_runs == minor_before + 1, "normal Minor GC must resume cleanly after overflow recovery")?
+    assert_true(st_recovered.major_runs == st_after.major_runs, "no spurious extra Major GC after recovery")?
+
+    println("PASS test_remembered_set_overflow_falls_back_to_major_gc")
+    return Ok(void)
+}
+
+// ============================================================================
+// Test 6: Unified RootVisitor supporting Interpreter RootStack + JIT StackMap
+// ============================================================================
+fn test_unified_root_visitor_interpreter_and_jit_stackmap() -> Result[void, String] {
+    let mut realm = Realm.create_with_gc_limit(SandboxLimits.default_limits(), 16 * 1024 * 1024)
+    realm.gc_enable_generational_minor(true)
+
+    let interp_obj = realm.alloc_ordinary() catch e { return Err(e.format()) }
+    let jit_live_obj = realm.alloc_ordinary() catch e { return Err(e.format()) }
+    let jit_reg_str = realm.alloc_heap_str("jit_stackmap_str") catch e { return Err(e.format()) }
+    let dead_obj = realm.alloc_ordinary() catch e { return Err(e.format()) }
+
+    // Put interp_obj in Realm's interpreter RootStack (`gc_roots`), and put
+    // jit_live_obj + jit_reg_str ONLY in `JitStackMapRoots`!
+    realm.gc_roots.reserve(mut realm.gc_driver, 4) catch { return Err("gc_roots.reserve failed") }
+    let rscope = realm.gc_roots.begin_scope()
+    let _ = realm.gc_roots.push(ScriptValue.from_object(interp_obj)) catch { return Err("gc_roots.push failed") }
+
+    let mut jit_map = JitStackMapRoots.with_capacity(4, 8)
+    let _ = jit_map.push_frame(1, 0x40)
+    jit_map.push_root(0, StackMapSlotKind.LiveRef, GcRef.new(realm.gc_tbl_objects, GcSlotId.new(jit_live_obj))) catch {
+        return Err("jit_map.push_root obj failed")
+    }
+    jit_map.push_root(1, StackMapSlotKind.RegisterRef, GcRef.new(realm.heap_strings.table_id(), GcSlotId.new(jit_reg_str.heap_str_id()))) catch {
+        return Err("jit_map.push_root str failed")
+    }
+
+    let mut empty = Vec[ScriptValue].new()
+    let _ = realm.collect_gc_with_jit_roots(empty, jit_map, GcReason.AllocationCount, true)
+    assert_true(realm.is_object_alive(interp_obj), "interpreter RootStack object survives Minor GC")?
+    assert_true(realm.is_object_alive(jit_live_obj), "JIT StackMap LiveRef object survives Minor GC")?
+    assert_true(realm.str_val(jit_reg_str) == "jit_stackmap_str", "JIT StackMap RegisterRef string survives Minor GC")?
+    assert_true(!realm.is_object_alive(dead_obj), "unrooted dead object reclaimed in Minor GC")?
+
+    // Pop JIT frame -> next Minor GC reclaims JIT-only young objects cleanly while interpreter root survives!
+    jit_map.pop_frame()
+    assert_true(jit_map.frame_count() == 0 && jit_map.root_count() == 0, "pop_frame clears JIT frame roots")?
+    let _ = realm.collect_gc_with_jit_roots(empty, jit_map, GcReason.AllocationCount, true)
+    assert_true(realm.is_object_alive(interp_obj) && realm.gc_is_object_old(interp_obj), "interpreter root promoted to Old")?
+    assert_true(!realm.is_object_alive(jit_live_obj), "popped JIT StackMap object reclaimed by Minor GC")?
+    assert_true(!realm.heap_strings.is_alive(realm.gc_driver, x.gc.StringId.new(jit_reg_str.heap_str_id())), "popped JIT StackMap string reclaimed by Minor GC")?
+    assert_true(realm.gc_stats_snapshot().collection_alloc_count == 0, "zero internal allocations during JIT-root GC")?
+
+    let _ = realm.gc_roots.end_scope(move rscope)
+    println("PASS test_unified_root_visitor_interpreter_and_jit_stackmap")
+    return Ok(void)
+}
+
+fn run_all() -> Result[void, String] {
+    let b0 = unsafe { keel_rt_audit_live_bytes() }
+    let h0 = unsafe { keel_rt_audit_live_handles() }
+
+    test_50k_short_lived_minor_gc_flat_plateau_xgc()?
+    test_50k_short_lived_minor_gc_flat_plateau_realm()?
+    test_write_barrier_remset_and_promotion_tenure_age()?
+    test_weakmap_ephemeron_cross_generation_soundness()?
+    test_remembered_set_overflow_falls_back_to_major_gc()?
+    test_unified_root_visitor_interpreter_and_jit_stackmap()?
+
+    let db = unsafe { keel_rt_audit_live_bytes() } - b0
+    let dh = unsafe { keel_rt_audit_live_handles() } - h0
+    println("AUDIT delta_bytes=" + fmt_i64(db) + " delta_handles=" + fmt_i64(dh))
+    assert_true(db == 0 && dh == 0, "expected delta_bytes=0 and delta_handles=0")?
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    match run_all() {
+        Ok(_) => {
+            println("GRAAL P3B GENERATIONAL NURSERY GC SUITE PASS")
+            return 0
+        },
+        Err(msg) => {
+            eprintln(msg)
+            return 1
+        },
+    }
+}

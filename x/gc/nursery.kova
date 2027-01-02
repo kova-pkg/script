@@ -1,0 +1,624 @@
+//! Non-moving generational nursery for `x.gc` (P3b).
+//!
+//! Preserves stable `GcSlotId` object identity (zero relocation, zero handle
+//! invalidation) while tracking young generation slots per table, minor-GC
+//! survival age `0..TENURE_AGE`, bounded nursery slot/byte budgets inside
+//! `GcConfig.hard_limit_bytes`, and O(live_young) minor sweep compaction.
+
+package x.gc
+
+import identity
+import stats
+import std.collections.{Vec}
+
+// ---------------------------------------------------------------------------
+// Per-slot 8-bit state layout (zero extra per-slot byte overhead!)
+//   bit 0 (0x01): SLOT_ALIVE
+//   bit 1 (0x02): SLOT_MARKED
+//   bit 2 (0x04): SLOT_IN_FLIGHT
+//   bit 3 (0x08): SLOT_YOUNG       (1 = nursery / young gen, 0 = tenured / old gen)
+//   bits 4..6 (0x70): SLOT_AGE     (minor survival count 0..7)
+//   bit 7 (0x80): SLOT_REMEMBERED  (1 = present in Old->Young RememberedSet)
+// ---------------------------------------------------------------------------
+
+pub const SLOT_ALIVE: u8 = 1
+pub const SLOT_MARKED: u8 = 2
+pub const SLOT_IN_FLIGHT: u8 = 4
+pub const SLOT_YOUNG: u8 = 8
+pub const SLOT_AGE_SHIFT: u8 = 4
+pub const SLOT_AGE_MASK: u8 = 0x70
+pub const SLOT_REMEMBERED: u8 = 0x80
+
+pub const TENURE_AGE: u8 = 2
+pub const MAX_TENURE_AGE: u8 = 7
+
+pub const DEFAULT_NURSERY_CAPACITY_BYTES: u64 = 524288     // 512 KiB
+pub const MAX_NURSERY_CAPACITY_BYTES: u64 = 2097152        // 2 MiB
+pub const DEFAULT_NURSERY_SLOT_BUDGET: u32 = 1024
+pub const DEFAULT_SLOT_APPROX_BYTES: u64 = 64
+
+@pure
+@no_alloc
+@no_suspend
+pub fn slot_is_alive(st: u8) -> bool {
+    return (st & SLOT_ALIVE) != 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn slot_is_marked(st: u8) -> bool {
+    return (st & SLOT_MARKED) != 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn slot_is_young(st: u8) -> bool {
+    return (st & SLOT_ALIVE) != 0 && (st & SLOT_YOUNG) != 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn slot_is_old(st: u8) -> bool {
+    return (st & SLOT_ALIVE) != 0 && (st & SLOT_YOUNG) == 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn slot_age(st: u8) -> u8 {
+    return (st & SLOT_AGE_MASK) >> SLOT_AGE_SHIFT
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn slot_with_age(st: u8, age: u8) -> u8 {
+    let clamped = if age > MAX_TENURE_AGE { MAX_TENURE_AGE } else { age }
+    return (st & ~SLOT_AGE_MASK) | ((clamped << SLOT_AGE_SHIFT) & SLOT_AGE_MASK)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn slot_is_remembered(st: u8) -> bool {
+    return (st & SLOT_REMEMBERED) != 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn slot_promote_to_old(st: u8) -> u8 {
+    return st & ~(SLOT_YOUNG | SLOT_AGE_MASK)
+}
+
+@derive(BitwiseCopy)
+pub struct FastAllocResult {
+    pub ok: bool,
+    pub slot_id: GcSlotId,
+    pub reused: bool,
+    pub needs_slowpath: bool,
+    pub needs_minor_gc: bool,
+}
+
+impl FastAllocResult {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn hit(slot_id: GcSlotId, reused: bool) -> FastAllocResult {
+        return FastAllocResult {
+            ok: true,
+            slot_id: slot_id,
+            reused: reused,
+            needs_slowpath: false,
+            needs_minor_gc: false,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn slowpath(needs_minor_gc: bool) -> FastAllocResult {
+        return FastAllocResult {
+            ok: false,
+            slot_id: GcSlotId.new(INVALID_U32),
+            reused: false,
+            needs_slowpath: true,
+            needs_minor_gc: needs_minor_gc,
+        }
+    }
+}
+
+@derive(BitwiseCopy)
+pub struct NurseryConfig {
+    pub enabled: bool,
+    pub max_bytes: u64,
+    pub max_slots: u32,
+    pub tenure_age: u8,
+    pub slot_approx_bytes: u64,
+}
+
+impl NurseryConfig {
+    /// Builds a bounded nursery configuration strictly inside `hard_limit_bytes`.
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn default_for_limit(hard_limit_bytes: u64) -> NurseryConfig {
+        let quarter = hard_limit_bytes / 4
+        let raw_bytes = if quarter < DEFAULT_NURSERY_CAPACITY_BYTES {
+            if quarter > 0 { quarter } else { hard_limit_bytes }
+        } else {
+            DEFAULT_NURSERY_CAPACITY_BYTES
+        }
+        let max_bytes = if raw_bytes > MAX_NURSERY_CAPACITY_BYTES {
+            MAX_NURSERY_CAPACITY_BYTES
+        } else {
+            raw_bytes
+        }
+        let slot_cap_from_bytes = max_bytes / DEFAULT_SLOT_APPROX_BYTES
+        let max_slots = if slot_cap_from_bytes < 16 {
+            16
+        } else if slot_cap_from_bytes < (DEFAULT_NURSERY_SLOT_BUDGET as u64) {
+            slot_cap_from_bytes as u32
+        } else {
+            DEFAULT_NURSERY_SLOT_BUDGET
+        }
+        return NurseryConfig {
+            enabled: true,
+            max_bytes: max_bytes,
+            max_slots: max_slots,
+            tenure_age: TENURE_AGE,
+            slot_approx_bytes: DEFAULT_SLOT_APPROX_BYTES,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn normalized_tenure_age(self) -> u8 {
+        if self.tenure_age == 0 {
+            return 1
+        }
+        if self.tenure_age > MAX_TENURE_AGE {
+            return MAX_TENURE_AGE
+        }
+        return self.tenure_age
+    }
+}
+
+pub struct NurserySegmentGrowthResult {
+    pub actual_bytes: u64,
+    pub err: Option[GcError],
+}
+
+/// Per-table non-moving nursery segment storing the exact list of currently
+/// young `GcSlotId`s for O(young_slots) minor mark-reset and sweep.
+pub struct NurseryTableSegment {
+    young_slots: Vec[u32],
+    meta_bytes: u64,
+}
+
+impl NurseryTableSegment {
+    pub fn new() -> NurseryTableSegment {
+        return NurseryTableSegment {
+            young_slots: Vec[u32].new(),
+            meta_bytes: 0,
+        }
+    }
+
+    pub fn entry_bytes() -> u64 {
+        let s = builtin.size_of[u32]()
+        return if s > 0 { s as u64 } else { 4 }
+    }
+
+    pub fn len(self) -> u32 {
+        return self.young_slots.len() as u32
+    }
+
+    pub fn capacity(self) -> u32 {
+        return self.young_slots.capacity() as u32
+    }
+
+    pub fn meta_bytes(self) -> u64 {
+        return self.meta_bytes
+    }
+
+    pub fn planned_meta_bytes(self, target_cap: u32) -> Result[u64, GcError] {
+        let cap = planned_vec_growth(self.young_slots.capacity(), target_cap as i64)?
+        return checked_mul_u64(cap, NurseryTableSegment.entry_bytes())
+    }
+
+    pub fn actual_meta_bytes(self) -> Result[u64, GcError] {
+        return checked_mul_u64(self.young_slots.capacity() as u64, NurseryTableSegment.entry_bytes())
+    }
+
+    pub fn try_reserve_total_tracked(mut self, target_cap: u32) -> NurserySegmentGrowthResult {
+        let t = target_cap as i64
+        let mut failure: Option[GcError] = None
+        if t > self.young_slots.capacity() {
+            self.young_slots.try_reserve_total(t) catch {
+                failure = Some(GcError.AllocationFailed)
+            }
+        }
+        match self.actual_meta_bytes() {
+            Ok(bytes) => {
+                self.meta_bytes = bytes
+                return NurserySegmentGrowthResult { actual_bytes: bytes, err: failure }
+            },
+            Err(e) => {
+                return NurserySegmentGrowthResult { actual_bytes: self.meta_bytes, err: Some(e) }
+            },
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn push_young_reserved(mut self, slot_raw: u32) -> Result[void, GcError] {
+        self.young_slots.push_reserved(slot_raw) catch {
+            return Err(GcError.CapacityExceeded)
+        }
+        return Ok(void)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn rollback_last_young(mut self, slot_raw: u32) -> bool {
+        let len = self.young_slots.len()
+        if len > 0 && self.young_slots.as_slice()[len - 1] == slot_raw {
+            let _ = self.young_slots.pop()
+            return true
+        }
+        return false
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn get(self, index: u32) -> Option[u32] {
+        let idx = index as i64
+        if idx < 0 || idx >= self.young_slots.len() {
+            return None
+        }
+        return Some(self.young_slots.as_slice()[idx])
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn set_at(mut self, index: u32, slot_raw: u32) -> void {
+        let idx = index as i64
+        if idx >= 0 && idx < self.young_slots.len() {
+            let _ = self.young_slots.set(idx, slot_raw)
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn truncate(mut self, new_len: u32) -> void {
+        self.young_slots.truncate(new_len as i64)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn clear(mut self) -> void {
+        self.young_slots.clear()
+    }
+}
+
+/// Non-moving generational nursery state owned by `GcDriver`.
+pub struct Nursery {
+    config: NurseryConfig,
+    segments: Vec[NurseryTableSegment],
+    segment_vec_bytes: u64,
+    total_young_slots: u32,
+    total_young_bytes: u64,
+    young_allocs_since_minor: u64,
+    young_bytes_since_minor: u64,
+}
+
+impl Nursery {
+    pub fn new(config: NurseryConfig) -> Nursery {
+        return Nursery {
+            config: config,
+            segments: Vec[NurseryTableSegment].new(),
+            segment_vec_bytes: 0,
+            total_young_slots: 0,
+            total_young_bytes: 0,
+            young_allocs_since_minor: 0,
+            young_bytes_since_minor: 0,
+        }
+    }
+
+    pub fn segment_entry_bytes() -> u64 {
+        let s = builtin.size_of[NurseryTableSegment]()
+        return if s > 0 { s as u64 } else { 32 }
+    }
+
+    pub fn config(self) -> NurseryConfig {
+        return self.config
+    }
+
+    pub fn set_config(mut self, cfg: NurseryConfig) -> void {
+        self.config = cfg
+    }
+
+    pub fn is_enabled(self) -> bool {
+        return self.config.enabled
+    }
+
+    pub fn set_enabled(mut self, enabled: bool) -> void {
+        self.config.enabled = enabled
+    }
+
+    pub fn tenure_age(self) -> u8 {
+        return self.config.normalized_tenure_age()
+    }
+
+    pub fn slot_approx_bytes(self) -> u64 {
+        return self.config.slot_approx_bytes
+    }
+
+    pub fn total_young_slots(self) -> u32 {
+        return self.total_young_slots
+    }
+
+    pub fn total_young_bytes(self) -> u64 {
+        return self.total_young_bytes
+    }
+
+    pub fn segment_count(self) -> u32 {
+        return self.segments.len() as u32
+    }
+
+    pub fn segment_vec_bytes(self) -> u64 {
+        return self.segment_vec_bytes
+    }
+
+    pub fn planned_register_bytes(self) -> Result[u64, GcError] {
+        let raw_i64 = self.segments.len()
+        if raw_i64 < self.segments.capacity() {
+            return Ok(0)
+        }
+        let next_cap = planned_vec_growth(self.segments.capacity(), raw_i64 + 1)?
+        let new_bytes = checked_mul_u64(next_cap, Nursery.segment_entry_bytes())?
+        return Ok(if new_bytes > self.segment_vec_bytes { new_bytes - self.segment_vec_bytes } else { 0 })
+    }
+
+    pub fn try_register_segment(mut self) -> Result[u64, GcError] {
+        let raw_i64 = self.segments.len()
+        if raw_i64 >= self.segments.capacity() {
+            self.segments.try_reserve_total(raw_i64 + 1) catch {
+                return Err(GcError.AllocationFailed)
+            }
+        }
+        let actual_bytes = checked_mul_u64(
+            self.segments.capacity() as u64,
+            Nursery.segment_entry_bytes(),
+        )?
+        self.segment_vec_bytes = actual_bytes
+        self.segments.push_reserved(NurseryTableSegment.new()) catch {
+            return Err(GcError.CapacityExceeded)
+        }
+        return Ok(actual_bytes)
+    }
+
+    pub fn rollback_last_segment(mut self) -> void {
+        let _ = self.segments.pop()
+    }
+
+    pub fn segment_meta_bytes(self, tidx: i64) -> u64 {
+        if tidx < 0 || tidx >= self.segments.len() {
+            return 0
+        }
+        return self.segments.as_slice()[tidx].meta_bytes()
+    }
+
+    pub fn planned_segment_growth_bytes(self, tidx: i64, target_cap: u32) -> Result[u64, GcError] {
+        if tidx < 0 || tidx >= self.segments.len() {
+            return Err(GcError.InvalidTable)
+        }
+        let old_b = self.segments.as_slice()[tidx].meta_bytes()
+        let planned = self.segments.as_slice()[tidx].planned_meta_bytes(target_cap)?
+        return Ok(if planned > old_b { planned - old_b } else { 0 })
+    }
+
+    pub fn try_reserve_segment_tracked(mut self, tidx: i64, target_cap: u32) -> NurserySegmentGrowthResult {
+        if tidx < 0 || tidx >= self.segments.len() {
+            return NurserySegmentGrowthResult { actual_bytes: 0, err: Some(GcError.InvalidTable) }
+        }
+        return self.segments.as_mut_slice()[tidx].try_reserve_total_tracked(target_cap)
+    }
+
+    pub fn table_young_count(self, tidx: i64) -> u32 {
+        if tidx < 0 || tidx >= self.segments.len() {
+            return 0
+        }
+        return self.segments.as_slice()[tidx].len()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn table_young_slot_at(self, tidx: i64, index: u32) -> Option[u32] {
+        if tidx < 0 || tidx >= self.segments.len() {
+            return None
+        }
+        return self.segments.as_slice()[tidx].get(index)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn set_table_young_slot_at(mut self, tidx: i64, index: u32, slot_raw: u32) -> void {
+        if tidx >= 0 && tidx < self.segments.len() {
+            self.segments.as_mut_slice()[tidx].set_at(index, slot_raw)
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn truncate_table_young(mut self, tidx: i64, new_len: u32) -> void {
+        if tidx >= 0 && tidx < self.segments.len() {
+            self.segments.as_mut_slice()[tidx].truncate(new_len)
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn clear_table_young(mut self, tidx: i64) -> void {
+        if tidx >= 0 && tidx < self.segments.len() {
+            self.segments.as_mut_slice()[tidx].clear()
+        }
+    }
+
+    /// Checks whether nursery has headroom for a zero-alloc JIT fastpath allocation.
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn has_budget_for_fast_alloc(self, approx_bytes: u64) -> bool {
+        if !self.config.enabled {
+            return false
+        }
+        if self.config.max_slots > 0 && self.total_young_slots >= self.config.max_slots {
+            return false
+        }
+        if self.config.max_slots > 0 && self.young_allocs_since_minor >= (self.config.max_slots as u64) {
+            return false
+        }
+        let need = if approx_bytes > 0 { approx_bytes } else { self.config.slot_approx_bytes }
+        if self.config.max_bytes > 0 {
+            if saturating_add_u64(self.total_young_bytes, need) > self.config.max_bytes {
+                return false
+            }
+            if saturating_add_u64(self.young_bytes_since_minor, need) > self.config.max_bytes {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Returns `true` when the nursery slot or byte budget has been reached.
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn should_minor_collect(self) -> bool {
+        if !self.config.enabled || self.total_young_slots == 0 {
+            return false
+        }
+        if self.config.max_slots > 0 && self.total_young_slots >= self.config.max_slots {
+            return true
+        }
+        if self.config.max_slots > 0 && self.young_allocs_since_minor >= (self.config.max_slots as u64) {
+            return true
+        }
+        if self.config.max_bytes > 0 && self.total_young_bytes >= self.config.max_bytes {
+            return true
+        }
+        if self.config.max_bytes > 0 && self.young_bytes_since_minor >= self.config.max_bytes {
+            return true
+        }
+        return false
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn record_young_alloc(mut self, tidx: i64, slot_raw: u32, approx_bytes: u64) -> Result[void, GcError] {
+        if tidx < 0 || tidx >= self.segments.len() {
+            return Err(GcError.InvalidTable)
+        }
+        self.segments.as_mut_slice()[tidx].push_young_reserved(slot_raw)?;
+        let bytes = if approx_bytes > 0 { approx_bytes } else { self.config.slot_approx_bytes }
+        self.total_young_slots = match checked_add_u32(self.total_young_slots, 1) {
+            Ok(v) => v,
+            Err(_) => MAX_U32,
+        }
+        self.total_young_bytes = saturating_add_u64(self.total_young_bytes, bytes)
+        self.young_allocs_since_minor = saturating_add_u64(self.young_allocs_since_minor, 1)
+        self.young_bytes_since_minor = saturating_add_u64(self.young_bytes_since_minor, bytes)
+        return Ok(void)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn rollback_young_alloc(mut self, tidx: i64, slot_raw: u32, approx_bytes: u64) -> void {
+        if tidx < 0 || tidx >= self.segments.len() {
+            return
+        }
+        if self.segments.as_mut_slice()[tidx].rollback_last_young(slot_raw) {
+            let bytes = if approx_bytes > 0 { approx_bytes } else { self.config.slot_approx_bytes }
+            if self.total_young_slots > 0 {
+                self.total_young_slots -= 1
+            }
+            self.total_young_bytes = if bytes > self.total_young_bytes {
+                0
+            } else {
+                self.total_young_bytes - bytes
+            }
+            if self.young_allocs_since_minor > 0 {
+                self.young_allocs_since_minor -= 1
+            }
+            self.young_bytes_since_minor = if bytes > self.young_bytes_since_minor {
+                0
+            } else {
+                self.young_bytes_since_minor - bytes
+            }
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn add_young_payload_bytes(mut self, bytes: u64) -> void {
+        self.total_young_bytes = saturating_add_u64(self.total_young_bytes, bytes)
+        self.young_bytes_since_minor = saturating_add_u64(self.young_bytes_since_minor, bytes)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn sub_young_payload_bytes(mut self, bytes: u64) -> void {
+        self.total_young_bytes = if bytes > self.total_young_bytes {
+            0
+        } else {
+            self.total_young_bytes - bytes
+        }
+    }
+
+    /// Recomputes surviving young counters after a Minor GC completes.
+    @no_alloc
+    @no_suspend
+    pub fn finish_minor(mut self) -> void {
+        let mut live_young: u32 = 0
+        let count = self.segments.len()
+        let mut i = 0
+        while i < count {
+            live_young = match checked_add_u32(live_young, self.segments.as_slice()[i].len()) {
+                Ok(v) => v,
+                Err(_) => MAX_U32,
+            }
+            i += 1
+        }
+        self.total_young_slots = live_young
+        let min_bytes = (live_young as u64) * self.config.slot_approx_bytes
+        if live_young == 0 {
+            self.total_young_bytes = 0
+        } else if self.total_young_bytes > min_bytes {
+            // Re-baseline young byte counter to surviving young objects so dead bytes don't accumulate.
+            self.total_young_bytes = min_bytes
+        }
+        self.young_allocs_since_minor = 0
+        self.young_bytes_since_minor = 0
+    }
+
+    /// Clears all nursery segments after a Major GC promotes surviving young objects.
+    @no_alloc
+    @no_suspend
+    pub fn reset_after_major(mut self) -> void {
+        let count = self.segments.len()
+        let mut i = 0
+        while i < count {
+            self.segments.as_mut_slice()[i].clear()
+            i += 1
+        }
+        self.total_young_slots = 0
+        self.total_young_bytes = 0
+        self.young_allocs_since_minor = 0
+        self.young_bytes_since_minor = 0
+    }
+}

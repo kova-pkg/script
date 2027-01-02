@@ -1,12 +1,14 @@
 //! Generic typed payload table bound uniquely to one collector domain table via `TableBinding`.
 //! Stable u32 IDs, O(1) reuse, transactional growth, phase-gated barrier-aware mutation,
-//! ticket-authorized weak cleanup views, pre-validated exact-once sweep reclamation, and
-//! abort-on-corrupt sweep semantics (G1, G5, G6, G7, G8, G9, G11).
+//! ticket-authorized weak cleanup views, pre-validated exact-once sweep reclamation
+//! (O(young_slots) during Minor GC and O(high_water) during Major GC), JIT fast-alloc
+//! fastpath, and abort-on-corrupt sweep semantics (G1, G5, G6, G7, G8, G9, G11, P3b).
 
 package x.gc
 
 import identity
 import stats
+import nursery
 import controller
 import driver
 import std.collections.{Vec}
@@ -150,6 +152,66 @@ impl[T] GcSlotTable[T] {
 
         d.grow_table_metadata_for_capacity(self.table_id, target_cap, is_retry)?;
         return Ok(void)
+    }
+
+    /// Nursery / JIT fastpath allocation: avoids backing growth when pre-reserved
+    /// capacity and nursery budget have headroom, falling back cleanly to `alloc`.
+    pub fn alloc_fast(
+        mut self,
+        mut d: GcDriver,
+        move value: T,
+        approx_bytes: u64,
+    ) -> Result[GcSlotId, AllocError[T]] {
+        if d.driver_id() != self.driver_id {
+            return Err(AllocError[T] { kind: GcError.ForeignCollector, value: move value })
+        }
+        let fast = d.try_alloc_slot_fast(self.table_id, approx_bytes, true)
+        if !fast.ok {
+            return self.alloc_with_retry(mut d, move value, false)
+        }
+        let slot_id = fast.slot_id
+        let was_reused = fast.reused
+        let idx = slot_id.raw as i64
+        if idx == self.slots.len() {
+            self.slots.push_reserved(Some(move value)) catch rejected {
+                let _ = d.rollback_alloc_slot_id(self.table_id, slot_id, was_reused)
+                match rejected.value {
+                    Some(move v) => {
+                        return Err(AllocError[T] { kind: GcError.CapacityExceeded, value: move v })
+                    },
+                    None => {
+                        assert_msg(false, "unreachable empty slot rejection")
+                    },
+                }
+            }
+        } else {
+            match self.slots.replace(idx, Some(move value)) {
+                Ok(prev) => {
+                    if let Some(move unexpected) = prev {
+                        let swapped = self.slots.replace(idx, Some(move unexpected))
+                        let _ = d.rollback_alloc_slot_id(self.table_id, slot_id, was_reused)
+                        if let Ok(Some(move back)) = swapped {
+                            return Err(AllocError[T] { kind: GcError.CorruptTable, value: move back })
+                        }
+                        assert_msg(false, "free slot unexpectedly occupied")
+                    }
+                },
+                Err(rejected) => {
+                    let _ = d.rollback_alloc_slot_id(self.table_id, slot_id, was_reused)
+                    match rejected.value {
+                        Some(move v) => {
+                            return Err(AllocError[T] { kind: GcError.CorruptTable, value: move v })
+                        },
+                        None => {
+                            assert_msg(false, "unreachable empty replace rejection")
+                        },
+                    }
+                },
+            }
+        }
+        d.commit_alloc_slot_id(self.table_id, slot_id)
+        d.record_logical_alloc()
+        return Ok(slot_id)
     }
 
     /// Allocates a slot for `value` (Idle only). On any failure, preserves ownership of `value`
@@ -453,7 +515,31 @@ impl[T] GcSlotTable[T] {
 
     /// Verifies EVERY unmarked alive reclamation candidate has a present payload
     /// BEFORE any destructive sweep mutation occurs (R2 P0-3).
+    /// During Minor GC, validates ONLY the table's young slots in O(young_count)!
     fn validate_sweep_candidates(self, d: GcDriver, hw: u32) -> bool {
+        if d.is_minor_cycle() {
+            let ycount = d.table_young_count(self.table_id)
+            let mut yi: u32 = 0
+            while yi < ycount {
+                if let Some(sid) = d.table_young_slot_at(self.table_id, yi) {
+                    if d.should_reclaim_in_sweep(self.table_id, sid) {
+                        let idx = sid.raw as i64
+                        if idx >= self.slots.len() {
+                            return false
+                        }
+                        let present = match self.slots.as_slice()[idx] {
+                            Some(_) => true,
+                            None => false,
+                        }
+                        if !present {
+                            return false
+                        }
+                    }
+                }
+                yi += 1
+            }
+            return true
+        }
         let mut i: u32 = 0
         while i < hw {
             let sid = GcSlotId.new(i)
@@ -476,6 +562,7 @@ impl[T] GcSlotTable[T] {
     }
 
     /// Reclaims every unmarked alive slot exactly once during `Sweeping` (G1, G2, G5, G6).
+    /// Runs in O(young_slots) during Minor GC and O(high_water) during Major GC.
     /// On corruption, aborts the sweep WITHOUT marking the table swept (R2 P0-3).
     pub fn sweep(
         mut self,
@@ -490,31 +577,62 @@ impl[T] GcSlotTable[T] {
             return Err(GcError.CorruptTable)
         }
         let mut reclaimed: u32 = 0
-        let mut i: u32 = 0
-        while i < hw {
-            let sid = GcSlotId.new(i)
-            if d.should_reclaim_in_sweep(self.table_id, sid) {
-                let idx = i as i64
-                let old_opt = self.slots.replace(idx, None) catch {
-                    let _ = d.abort_table_sweep(move ticket)
-                    return Err(GcError.CorruptTable)
+        if d.is_minor_cycle() {
+            let ycount = d.table_young_count(self.table_id)
+            let mut yi: u32 = 0
+            while yi < ycount {
+                if let Some(sid) = d.table_young_slot_at(self.table_id, yi) {
+                    if d.should_reclaim_in_sweep(self.table_id, sid) {
+                        let idx = sid.raw as i64
+                        let old_opt = self.slots.replace(idx, None) catch {
+                            let _ = d.abort_table_sweep(move ticket)
+                            return Err(GcError.CorruptTable)
+                        }
+                        match old_opt {
+                            Some(move payload) => {
+                                release(sid, move payload)
+                            },
+                            None => {
+                                let _ = d.abort_table_sweep(move ticket)
+                                return Err(GcError.CorruptTable)
+                            },
+                        }
+                        d.reclaim_slot_in_sweep(ticket, sid) catch err {
+                            let _ = d.abort_table_sweep(move ticket)
+                            return Err(err)
+                        }
+                        reclaimed += 1
+                    }
                 }
-                match old_opt {
-                    Some(move payload) => {
-                        release(sid, move payload)
-                    },
-                    None => {
+                yi += 1
+            }
+        } else {
+            let mut i: u32 = 0
+            while i < hw {
+                let sid = GcSlotId.new(i)
+                if d.should_reclaim_in_sweep(self.table_id, sid) {
+                    let idx = i as i64
+                    let old_opt = self.slots.replace(idx, None) catch {
                         let _ = d.abort_table_sweep(move ticket)
                         return Err(GcError.CorruptTable)
-                    },
+                    }
+                    match old_opt {
+                        Some(move payload) => {
+                            release(sid, move payload)
+                        },
+                        None => {
+                            let _ = d.abort_table_sweep(move ticket)
+                            return Err(GcError.CorruptTable)
+                        },
+                    }
+                    d.reclaim_slot_in_sweep(ticket, sid) catch err {
+                        let _ = d.abort_table_sweep(move ticket)
+                        return Err(err)
+                    }
+                    reclaimed += 1
                 }
-                d.reclaim_slot_in_sweep(ticket, sid) catch err {
-                    let _ = d.abort_table_sweep(move ticket)
-                    return Err(err)
-                }
-                reclaimed += 1
+                i += 1
             }
-            i += 1
         }
         match d.finish_table_sweep(move ticket) {
             Ok(_) => {},
@@ -528,6 +646,7 @@ impl[T] GcSlotTable[T] {
     }
 
     /// Context-passing sweep variant for callers that avoid mutable closure captures.
+    /// Runs in O(young_slots) during Minor GC and O(high_water) during Major GC.
     @no_suspend
     pub fn sweep_with_ctx[C](
         mut self,
@@ -543,31 +662,62 @@ impl[T] GcSlotTable[T] {
             return Err(GcError.CorruptTable)
         }
         let mut reclaimed: u32 = 0
-        let mut i: u32 = 0
-        while i < hw {
-            let sid = GcSlotId.new(i)
-            if d.should_reclaim_in_sweep(self.table_id, sid) {
-                let idx = i as i64
-                let old_opt = self.slots.replace(idx, None) catch {
-                    let _ = d.abort_table_sweep(move ticket)
-                    return Err(GcError.CorruptTable)
+        if d.is_minor_cycle() {
+            let ycount = d.table_young_count(self.table_id)
+            let mut yi: u32 = 0
+            while yi < ycount {
+                if let Some(sid) = d.table_young_slot_at(self.table_id, yi) {
+                    if d.should_reclaim_in_sweep(self.table_id, sid) {
+                        let idx = sid.raw as i64
+                        let old_opt = self.slots.replace(idx, None) catch {
+                            let _ = d.abort_table_sweep(move ticket)
+                            return Err(GcError.CorruptTable)
+                        }
+                        match old_opt {
+                            Some(move payload) => {
+                                release(mut ctx, sid, move payload)
+                            },
+                            None => {
+                                let _ = d.abort_table_sweep(move ticket)
+                                return Err(GcError.CorruptTable)
+                            },
+                        }
+                        d.reclaim_slot_in_sweep(ticket, sid) catch err {
+                            let _ = d.abort_table_sweep(move ticket)
+                            return Err(err)
+                        }
+                        reclaimed += 1
+                    }
                 }
-                match old_opt {
-                    Some(move payload) => {
-                        release(mut ctx, sid, move payload)
-                    },
-                    None => {
+                yi += 1
+            }
+        } else {
+            let mut i: u32 = 0
+            while i < hw {
+                let sid = GcSlotId.new(i)
+                if d.should_reclaim_in_sweep(self.table_id, sid) {
+                    let idx = i as i64
+                    let old_opt = self.slots.replace(idx, None) catch {
                         let _ = d.abort_table_sweep(move ticket)
                         return Err(GcError.CorruptTable)
-                    },
+                    }
+                    match old_opt {
+                        Some(move payload) => {
+                            release(mut ctx, sid, move payload)
+                        },
+                        None => {
+                            let _ = d.abort_table_sweep(move ticket)
+                            return Err(GcError.CorruptTable)
+                        },
+                    }
+                    d.reclaim_slot_in_sweep(ticket, sid) catch err {
+                        let _ = d.abort_table_sweep(move ticket)
+                        return Err(err)
+                    }
+                    reclaimed += 1
                 }
-                d.reclaim_slot_in_sweep(ticket, sid) catch err {
-                    let _ = d.abort_table_sweep(move ticket)
-                    return Err(err)
-                }
-                reclaimed += 1
+                i += 1
             }
-            i += 1
         }
         match d.finish_table_sweep(move ticket) {
             Ok(_) => {},
@@ -581,6 +731,7 @@ impl[T] GcSlotTable[T] {
     }
 
     /// Default sweep that drops each unmarked payload in place.
+    /// Runs in O(young_slots) during Minor GC and O(high_water) during Major GC.
     pub fn sweep_drop(mut self, mut d: GcDriver) -> Result[SweepStats, GcError] {
         d.check_table_binding(self.driver_id, self.table_id)?
         let ticket = d.begin_table_sweep(self.table_id)?
@@ -590,29 +741,58 @@ impl[T] GcSlotTable[T] {
             return Err(GcError.CorruptTable)
         }
         let mut reclaimed: u32 = 0
-        let mut i: u32 = 0
-        while i < hw {
-            let sid = GcSlotId.new(i)
-            if d.should_reclaim_in_sweep(self.table_id, sid) {
-                let idx = i as i64
-                let old_opt = self.slots.replace(idx, None) catch {
-                    let _ = d.abort_table_sweep(move ticket)
-                    return Err(GcError.CorruptTable)
+        if d.is_minor_cycle() {
+            let ycount = d.table_young_count(self.table_id)
+            let mut yi: u32 = 0
+            while yi < ycount {
+                if let Some(sid) = d.table_young_slot_at(self.table_id, yi) {
+                    if d.should_reclaim_in_sweep(self.table_id, sid) {
+                        let idx = sid.raw as i64
+                        let old_opt = self.slots.replace(idx, None) catch {
+                            let _ = d.abort_table_sweep(move ticket)
+                            return Err(GcError.CorruptTable)
+                        }
+                        match old_opt {
+                            Some(_) => {},
+                            None => {
+                                let _ = d.abort_table_sweep(move ticket)
+                                return Err(GcError.CorruptTable)
+                            },
+                        }
+                        d.reclaim_slot_in_sweep(ticket, sid) catch err {
+                            let _ = d.abort_table_sweep(move ticket)
+                            return Err(err)
+                        }
+                        reclaimed += 1
+                    }
                 }
-                match old_opt {
-                    Some(_) => {},
-                    None => {
+                yi += 1
+            }
+        } else {
+            let mut i: u32 = 0
+            while i < hw {
+                let sid = GcSlotId.new(i)
+                if d.should_reclaim_in_sweep(self.table_id, sid) {
+                    let idx = i as i64
+                    let old_opt = self.slots.replace(idx, None) catch {
                         let _ = d.abort_table_sweep(move ticket)
                         return Err(GcError.CorruptTable)
-                    },
+                    }
+                    match old_opt {
+                        Some(_) => {},
+                        None => {
+                            let _ = d.abort_table_sweep(move ticket)
+                            return Err(GcError.CorruptTable)
+                        },
+                    }
+                    d.reclaim_slot_in_sweep(ticket, sid) catch err {
+                        let _ = d.abort_table_sweep(move ticket)
+                        return Err(err)
+                    }
+                    reclaimed += 1
                 }
-                d.reclaim_slot_in_sweep(ticket, sid) catch err {
-                    let _ = d.abort_table_sweep(move ticket)
-                    return Err(err)
-                }
-                reclaimed += 1
+                i += 1
             }
-            i += 1
         }
         match d.finish_table_sweep(move ticket) {
             Ok(_) => {},
