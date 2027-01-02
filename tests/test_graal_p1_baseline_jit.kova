@@ -1,0 +1,1398 @@
+//! Live Native Execution, Differential Parity, OSR, Deopt, Shared CodeCache,
+//! and Measured Speedup Verification Suite for GraalVM-Inspired `x.script` P1
+//! (Tiering Controller + Tier-1 Baseline Template JIT over `kova_isa` W^X).
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.task.{monotonic_now_ns}
+
+import x.isa.{IsaError, Target}
+import x.script.{
+    AtomTable, BIN_ADD, BIN_DIV, BIN_EQ_STRICT, BIN_GE, BIN_GT, BIN_LE, BIN_LT,
+    BIN_MOD, BIN_MUL, BIN_NE_STRICT, BIN_SUB,
+    CODE_CACHE_ABI_VER_V1, CODE_CACHE_KBC_VER_V1, CallContinuation, CodeCacheKey,
+    CompiledFunc, Completion, DeoptCategory, DeoptReason, ExecFrame, ExecTier,
+    Instr, LineMap, NativeExitKind, OP_BINARY, OP_JUMP, OP_JUMP_IF_FALSE,
+    OP_JUMP_IF_TRUE, OP_LOAD_BOOL, OP_LOAD_CONST, OP_LOAD_INT, OP_LOOP_BACKEDGE,
+    OP_MOVE, OP_NEW_OBJ, OP_NOP, OP_RETURN,
+    Realm, RegisterVm, RemainingWorkEstimate, SandboxLimits, ScriptModule,
+    ScriptValue, SharedCodeCache, TierCostParams, TierDecision, TierDenyReason,
+    TierPolicy, TieringController,
+    build_osr_entry_plan, compute_admit_n, compute_breakeven_n,
+    compute_func_unit_hash, compute_net_saving_ns, compute_t1_to_t2_saving_ns,
+    discover_natural_loops, m1_verify_and_install_module, validate_osr_entry,
+}
+import x.script.jit.{
+    JitWxSlab, jit_host_target, target_to_cache_id, verify_runtime_abi_layout,
+}
+import x.script.jit.baseline.{
+    BaselineCompileError,
+    compile_baseline_image, compile_publish_and_cache,
+    execute_and_recover_if_deopt, execute_bound_jit, execute_bound_jit_in_place,
+}
+import x.script.ts.{TsRuntime}
+
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+const SEMANTICS_TS_V1: u64 = 0x5453323032360001
+
+// ============================================================================
+// KBC Function Builders (Verified Register Bytecode)
+// ============================================================================
+
+/// Build a 100,000-iteration nested `arith_loop`:
+///   total = 0
+///   for (round = 0; round < rounds; round++) {
+///     sum = 0
+///     for (i = 1; i <= inner_limit; i++) { sum += i }
+///     total += sum
+///   }
+///   return total
+/// With rounds=10, inner_limit=10000: 100,000 inner loop iterations, result = 500,050,000 (fits in i32).
+fn build_arith_loop_func(rounds: i64, inner_limit: i64) -> CompiledFunc {
+    // Registers:
+    //   r0 = total, r1 = round, r2 = rounds, r3 = sum, r4 = i, r5 = inner_limit,
+    //   r6 = 1, r7 = cond
+    let mut fixed = Vec[Instr].new()
+    fixed.push(Instr.make(OP_LOAD_INT, 0, 0, 0, 0, 0))                    // 0: total = 0
+    fixed.push(Instr.make(OP_LOAD_INT, 1, 0, 0, 0, 0))                    // 1: round = 0
+    fixed.push(Instr.make(OP_LOAD_INT, 2, 0, 0, rounds, 0))               // 2: rounds
+    fixed.push(Instr.make(OP_LOAD_INT, 5, 0, 0, inner_limit, 0))          // 3: inner_limit
+    fixed.push(Instr.make(OP_LOAD_INT, 6, 0, 0, 1, 0))                    // 4: one = 1
+    fixed.push(Instr.make(OP_BINARY, 7, 1, 2, BIN_LT as i64, 0))          // 5: r7 = round < rounds
+    fixed.push(Instr.make(OP_JUMP_IF_FALSE, 7, 0, 0, 17, 0))              // 6: if !r7 -> 17 (RETURN)
+    fixed.push(Instr.make(OP_LOAD_INT, 3, 0, 0, 0, 0))                    // 7: sum = 0
+    fixed.push(Instr.make(OP_LOAD_INT, 4, 0, 0, 1, 0))                    // 8: i = 1
+    fixed.push(Instr.make(OP_BINARY, 7, 4, 5, BIN_LE as i64, 0))          // 9: r7 = i <= inner_limit
+    fixed.push(Instr.make(OP_JUMP_IF_FALSE, 7, 0, 0, 14, 0))              // 10: if !r7 -> 14 (outer body)
+    fixed.push(Instr.make(OP_BINARY, 3, 3, 4, BIN_ADD as i64, 0))         // 11: sum += i
+    fixed.push(Instr.make(OP_BINARY, 4, 4, 6, BIN_ADD as i64, 0))         // 12: i += 1
+    fixed.push(Instr.make(OP_LOOP_BACKEDGE, 0, 0, 0, 9, 0))               // 13: backedge -> 9
+    fixed.push(Instr.make(OP_BINARY, 0, 0, 3, BIN_ADD as i64, 0))         // 14: total += sum
+    fixed.push(Instr.make(OP_BINARY, 1, 1, 6, BIN_ADD as i64, 0))         // 15: round += 1
+    fixed.push(Instr.make(OP_LOOP_BACKEDGE, 0, 0, 0, 5, 0))               // 16: backedge -> 5
+    fixed.push(Instr.make(OP_RETURN, 0, 0, 0, 0, 0))                      // 17: return total
+    return CompiledFunc {
+        name_atom: 0,
+        param_count: 0,
+        reg_count: 8,
+        is_arrow: false,
+        is_async: false,
+        is_generator: false,
+        is_constructor: false,
+        is_derived_ctor: false,
+        uses_arguments: false,
+        ic_count: 0,
+        code: move fixed,
+        upvals: Vec.new(),
+    }
+}
+
+/// Build single-loop sum(1..limit) for clean OSR & fuel-exhaustion tests.
+/// Loop header is pc 4, backedge is pc 8.
+fn build_single_loop_func(limit: i64) -> CompiledFunc {
+    let mut code = Vec[Instr].new()
+    code.push(Instr.make(OP_LOAD_INT, 0, 0, 0, 0, 0))                     // 0: sum = 0
+    code.push(Instr.make(OP_LOAD_INT, 1, 0, 0, 1, 0))                     // 1: i = 1
+    code.push(Instr.make(OP_LOAD_INT, 2, 0, 0, limit, 0))                 // 2: limit
+    code.push(Instr.make(OP_LOAD_INT, 3, 0, 0, 1, 0))                     // 3: one = 1
+    code.push(Instr.make(OP_BINARY, 4, 1, 2, BIN_LE as i64, 0))           // 4: r4 = i <= limit (OSR header!)
+    code.push(Instr.make(OP_JUMP_IF_FALSE, 4, 0, 0, 9, 0))                // 5: if !r4 -> 9
+    code.push(Instr.make(OP_BINARY, 0, 0, 1, BIN_ADD as i64, 0))          // 6: sum += i
+    code.push(Instr.make(OP_BINARY, 1, 1, 3, BIN_ADD as i64, 0))          // 7: i += 1
+    code.push(Instr.make(OP_LOOP_BACKEDGE, 0, 0, 0, 4, 0))                // 8: backedge -> 4
+    code.push(Instr.make(OP_RETURN, 0, 0, 0, 0, 0))                       // 9: return sum
+    return CompiledFunc {
+        name_atom: 0,
+        param_count: 0,
+        reg_count: 5,
+        is_arrow: false,
+        is_async: false,
+        is_generator: false,
+        is_constructor: false,
+        is_derived_ctor: false,
+        uses_arguments: false,
+        ic_count: 0,
+        code: move code,
+        upvals: Vec.new(),
+    }
+}
+
+/// Build an arithmetic showcase testing MOVE, ADD, SUB, MUL, DIV, MOD, LT, LE, GT, GE, EQ, NE, JUMP_IF_TRUE.
+fn build_arith_ops_func() -> CompiledFunc {
+    let mut code = Vec[Instr].new()
+    code.push(Instr.make(OP_LOAD_INT, 0, 0, 0, 100, 0))                   // 0: r0 = 100
+    code.push(Instr.make(OP_LOAD_INT, 1, 0, 0, 7, 0))                     // 1: r1 = 7
+    code.push(Instr.make(OP_BINARY, 2, 0, 1, BIN_SUB as i64, 0))          // 2: r2 = 93
+    code.push(Instr.make(OP_BINARY, 3, 2, 1, BIN_MUL as i64, 0))          // 3: r3 = 651
+    code.push(Instr.make(OP_BINARY, 4, 3, 1, BIN_DIV as i64, 0))          // 4: r4 = 93 (exact!)
+    code.push(Instr.make(OP_BINARY, 5, 0, 1, BIN_MOD as i64, 0))          // 5: r5 = 2 (100 % 7)
+    code.push(Instr.make(OP_BINARY, 6, 4, 5, BIN_ADD as i64, 0))          // 6: r6 = 95
+    code.push(Instr.make(OP_MOVE, 7, 6, 0, 0, 0))                         // 7: r7 = 95
+    code.push(Instr.make(OP_BINARY, 8, 7, 6, BIN_EQ_STRICT as i64, 0))    // 8: r8 = (95 === 95) -> true
+    code.push(Instr.make(OP_JUMP_IF_TRUE, 8, 0, 0, 11, 0))                // 9: if true -> 11
+    code.push(Instr.make(OP_LOAD_INT, 7, 0, 0, -999, 0))                  // 10: skipped
+    code.push(Instr.make(OP_BINARY, 8, 7, 0, BIN_NE_STRICT as i64, 0))    // 11: r8 = (95 !== 100) -> true
+    code.push(Instr.make(OP_JUMP_IF_FALSE, 8, 0, 0, 14, 0))               // 12: not taken
+    code.push(Instr.make(OP_BINARY, 7, 7, 1, BIN_ADD as i64, 0))          // 13: r7 = 102
+    code.push(Instr.make(OP_RETURN, 7, 0, 0, 0, 0))                       // 14: return 102
+    return CompiledFunc {
+        name_atom: 0,
+        param_count: 0,
+        reg_count: 9,
+        is_arrow: false,
+        is_async: false,
+        is_generator: false,
+        is_constructor: false,
+        is_derived_ctor: false,
+        uses_arguments: false,
+        ic_count: 0,
+        code: move code,
+        upvals: Vec.new(),
+    }
+}
+
+/// Build an int32-overflow function: r0 = 2147483640, r1 = 100, r2 = r0 + r1 (overflows i32 at pc 2!).
+fn build_overflow_func() -> CompiledFunc {
+    let mut code = Vec[Instr].new()
+    code.push(Instr.make(OP_LOAD_INT, 0, 0, 0, 2147483640, 0))            // 0: r0 = 2147483640
+    code.push(Instr.make(OP_LOAD_INT, 1, 0, 0, 100, 0))                   // 1: r1 = 100
+    code.push(Instr.make(OP_BINARY, 2, 0, 1, BIN_ADD as i64, 0))          // 2: r2 = r0 + r1 -> DEOPT Int32Overflow!
+    code.push(Instr.make(OP_RETURN, 2, 0, 0, 0, 0))                       // 3: return r2
+    return CompiledFunc {
+        name_atom: 0,
+        param_count: 0,
+        reg_count: 3,
+        is_arrow: false,
+        is_async: false,
+        is_generator: false,
+        is_constructor: false,
+        is_derived_ctor: false,
+        uses_arguments: false,
+        ic_count: 0,
+        code: move code,
+        upvals: Vec.new(),
+    }
+}
+
+/// Build a shared-cache function loading consts[0] and adding 5 (Realm-independent!).
+fn build_load_const_add5_func() -> CompiledFunc {
+    let mut code = Vec[Instr].new()
+    code.push(Instr.make(OP_LOAD_CONST, 0, 0, 0, 0, 0))                   // 0: r0 = consts[0]
+    code.push(Instr.make(OP_LOAD_INT, 1, 0, 0, 5, 0))                     // 1: r1 = 5
+    code.push(Instr.make(OP_BINARY, 2, 0, 1, BIN_ADD as i64, 0))          // 2: r2 = r0 + 5
+    code.push(Instr.make(OP_RETURN, 2, 0, 0, 0, 0))                       // 3: return r2
+    return CompiledFunc {
+        name_atom: 0,
+        param_count: 0,
+        reg_count: 3,
+        is_arrow: false,
+        is_async: false,
+        is_generator: false,
+        is_constructor: false,
+        is_derived_ctor: false,
+        uses_arguments: false,
+        ic_count: 0,
+        code: move code,
+        upvals: Vec.new(),
+    }
+}
+
+/// Wrap a single `CompiledFunc` + constants into a verified `ScriptModule` for `RegisterVm`.
+fn wrap_as_module(name: String, move func: CompiledFunc, move consts: Vec[ScriptValue]) -> ScriptModule {
+    let mut funcs = Vec[CompiledFunc].with_capacity(1)
+    funcs.push(move func)
+    return ScriptModule {
+        name: name,
+        atoms: AtomTable.create(),
+        constants: move consts,
+        funcs: move funcs,
+        imports: Vec.new(),
+        exports: Vec.new(),
+        is_module: false,
+        line_map: LineMap { line_starts: Vec.new() },
+        instantiate_func: None,
+        entry_func: 0,
+        total_ic_slots: 0,
+    }
+}
+
+fn eval_via_interpreter(mut rt: TsRuntime, move module: ScriptModule, fuel: i64) -> ScriptValue {
+    rt.vm.realm.set_fuel(fuel)
+    let midx = m1_verify_and_install_module(mut rt.vm.realm, move module) catch |err| {
+        assert_msg(false, "verify/install module failed: " + err.format())
+        return ScriptValue.undefined()
+    }
+    let res = rt.vm.eval_module(midx) catch |err| {
+        assert_msg(false, "interpreter eval_module failed: " + err.format())
+        return ScriptValue.undefined()
+    }
+    return res
+}
+
+fn make_zero_regs(count: i64) -> Vec[ScriptValue] {
+    let mut regs = Vec[ScriptValue].with_capacity(count)
+    let mut i: i64 = 0
+    while i < count {
+        regs.push(ScriptValue.undefined())
+        i += 1
+    }
+    return move regs
+}
+
+// ============================================================================
+// Test 1: Runtime ABI Layout + Tiering Controller Cost Model & Deopt Storm
+// ============================================================================
+
+fn test_abi_and_tiering_controller() -> void {
+    assert_msg(verify_runtime_abi_layout(), "Runtime ABI struct offsets must match exact C layout")
+
+    // Exact §2.5.2 cost model math verification:
+    // T1: C=250us (250,000ns), f=60%, S=1.5x -> delta = 0.2 * T.
+    let delta_cold = compute_net_saving_ns(133000, 60, 3, 2, 0)
+    assert_eq(delta_cold, 26600)
+    assert_eq(compute_breakeven_n(250000, delta_cold) ?? -1, 10)
+    assert_eq(compute_admit_n(250000, delta_cold, 2) ?? -1, 19)
+
+    let delta_ts = compute_net_saving_ns(69000, 60, 3, 2, 0)
+    assert_eq(delta_ts, 13800)
+    assert_eq(compute_admit_n(250000, delta_ts, 2) ?? -1, 37)
+
+    let delta_arith = compute_net_saving_ns(4444000, 60, 3, 2, 0)
+    assert_eq(delta_arith, 888800)
+    assert_eq(compute_admit_n(250000, delta_arith, 2) ?? -1, 1)
+
+    // Non-positive savings MUST prohibit tiering.
+    assert_msg(compute_breakeven_n(250000, 0) == None, "delta=0 must prohibit tiering")
+    assert_msg(compute_admit_n(250000, -100, 2) == None, "delta<0 must prohibit tiering")
+
+    // Policy checks: InterpreterOnly vs CacheOnly vs Adaptive.
+    let work_hot = RemainingWorkEstimate {
+        unit_time_ns: 4444000,
+        optimizable_pct: 60,
+        guard_overhead_ns: 0,
+        known_remaining_units: 100,
+        historical_remaining_units: 0,
+        remaining_fuel: 1000000,
+        units_during_compile: 2,
+        exploratory_long_loop: false,
+    }
+
+    let mut ctrl_interp = TieringController.new(TierPolicy.InterpreterOnly, true)
+    let r_interp = ctrl_interp.register_region(20, true)
+    assert_msg(
+        ctrl_interp.evaluate_region(r_interp, work_hot, true) == TierDecision.Denied(TierDenyReason.PolicyDisallowsJit),
+        "InterpreterOnly must deny both JIT and cache",
+    )
+
+    let mut ctrl_cache = TieringController.new(TierPolicy.CacheOnly, true)
+    let r_cache = ctrl_cache.register_region(20, true)
+    assert_msg(
+        ctrl_cache.evaluate_region(r_cache, work_hot, true) == TierDecision.BindCached,
+        "CacheOnly must allow binding verified shared cache",
+    )
+    assert_msg(
+        ctrl_cache.evaluate_region(r_cache, work_hot, false) == TierDecision.Denied(TierDenyReason.PolicyDisallowsJit),
+        "CacheOnly must forbid dynamic compilation on cache miss",
+    )
+
+    // Adaptive: entry=32 / backedge=512 for T1, entry=512 / backedge=8192 for T2.
+    let mut ctrl = TieringController.new(TierPolicy.Adaptive, true)
+    let rid = ctrl.register_region(18, true)
+    ctrl.record_backedges(rid, 511)
+    assert_msg(ctrl.evaluate_region(rid, work_hot, false) == TierDecision.Stay, "511 backedges must stay in T0")
+    ctrl.record_backedge(rid)
+    assert_msg(ctrl.evaluate_region(rid, work_hot, false) == TierDecision.CompileT1(1), "512 backedges must admit T1")
+    ctrl.mark_t1_ready(rid)
+
+    // T2 requires backedge=8192 + 128 type samples + >=95% coverage.
+    ctrl.record_backedges(rid, 8192)
+    assert_msg(
+        ctrl.evaluate_region(rid, work_hot, false) == TierDecision.Denied(TierDenyReason.InsufficientProfileSamples),
+        "T2 requires >=128 type samples",
+    )
+    let mut s: i64 = 0
+    while s < 130 {
+        ctrl.record_type_sample(rid, true)
+        s += 1
+    }
+    assert_msg(ctrl.evaluate_region(rid, work_hot, false) == TierDecision.CompileT2(6), "T2 admission N_admit must be 6")
+    ctrl.mark_t2_ready(rid)
+
+    // Deopt storm separation: IC misses & budget bailouts must NOT trigger semantic cooldown.
+    let mut m: i64 = 0
+    while m < 10 {
+        ctrl.record_deopt(rid, DeoptCategory.IcMiss, 1)
+        ctrl.record_deopt(rid, DeoptCategory.CompileBudget, 1)
+        m += 1
+    }
+    let st_after_ic = ctrl.get_region(rid) ?? { assert_msg(false, "region missing"); return }
+    assert_eq(st_after_ic.ic_miss_count, 10)
+    assert_eq(st_after_ic.cooldown_trips, 0)
+
+    // Semantic guard storm: 3 failures in window -> cooldown 8192 -> 16384 -> 32768 + realm T2 ban!
+    let mut trip: i64 = 0
+    let expected_cds: [i64; 3] = [8192, 16384, 32768]
+    while trip < 3 {
+        ctrl.record_deopt(rid, DeoptCategory.SemanticGuard, DeoptReason.Int32Overflow.reason_bit())
+        ctrl.record_deopt(rid, DeoptCategory.SemanticGuard, DeoptReason.Int32Overflow.reason_bit())
+        ctrl.record_deopt(rid, DeoptCategory.SemanticGuard, DeoptReason.Int32Overflow.reason_bit())
+        let st = ctrl.get_region(rid) ?? { assert_msg(false, "region missing"); return }
+        assert_eq(st.cooldown_remaining, expected_cds[trip])
+        assert_msg(st.tier == ExecTier.Cooldown, "must enter Cooldown")
+        // Advance through cooldown.
+        ctrl.record_backedges(rid, expected_cds[trip])
+        trip += 1
+    }
+    let st_banned = ctrl.get_region(rid) ?? { assert_msg(false, "region missing"); return }
+    assert_msg(st_banned.realm_t2_banned, "3 cooldown trips must ban realm T2 for this region")
+    assert_msg(
+        ctrl.evaluate_region(rid, work_hot, false) == TierDecision.Denied(TierDenyReason.RealmT2Banned),
+        "banned region must deny T2",
+    )
+
+    println("PASS test_abi_and_tiering_controller")
+}
+
+// ============================================================================
+// Test 2: Live ARM64 Baseline JIT Execution vs Interpreter (`RegisterVm`)
+// ============================================================================
+
+fn test_live_arith_ops_and_differential_parity() -> void {
+    let mut slab = JitWxSlab.new(262144) catch {
+        assert_msg(false, "JitWxSlab.new failed")
+        return
+    }
+    defer slab.destroy()
+
+    let mut cache = SharedCodeCache.new(1024 * 1024)
+
+    let func = build_arith_ops_func()
+    let empty_consts = Vec[ScriptValue].new()
+    let idx = compile_publish_and_cache(
+        mut cache, mut slab, func, 0, empty_consts.as_slice(), SEMANTICS_TS_V1, 0, false,
+    ) catch {
+        assert_msg(false, "compile_publish_and_cache failed for arith_ops")
+        return
+    }
+
+    let binding = cache.bind_for_realm(idx, 1001, 0, 0, 0, 0, 0, 0, 1001) ?? {
+        assert_msg(false, "bind_for_realm failed")
+        return
+    }
+    let mut regs = make_zero_regs(9)
+    let exit = execute_bound_jit(binding, mut regs, 10000, 0)
+    let _ = cache.unbind_for_realm(binding)
+
+    assert_msg(exit.kind == NativeExitKind.Return, "arith_ops must return normally")
+    assert_msg(exit.return_val.is_int(), "arith_ops return must be TAG_INT")
+    assert_eq(exit.return_val.payload, 102)
+
+    // Compare bit-identically with RegisterVm interpreter!
+    let mut rt = TsRuntime.create() catch {
+        assert_msg(false, "TsRuntime.create failed")
+        return
+    }
+    defer rt.destroy()
+    let interp_val = eval_via_interpreter(mut rt, wrap_as_module("arith_ops", build_arith_ops_func(), Vec.new()), 10000)
+    assert_eq(interp_val.tag, exit.return_val.tag)
+    assert_eq(interp_val.payload, exit.return_val.payload)
+
+    // Clean retirement and slab page reclamation.
+    let retired = cache.retire_all()
+    let mut ri: i64 = 0
+    while ri < retired.len() {
+        let rs = retired.iter_get(ri)
+        assert_msg(slab.reclaim_slot(rs.slot_index, rs.generation), "reclaim_slot must succeed")
+        ri += 1
+    }
+    assert_eq(slab.used_bytes, 0)
+    println("PASS test_live_arith_ops_and_differential_parity (result=102)")
+}
+
+// ============================================================================
+// Test 3: Loop OSR Mid-Loop Entry + Exact Fuel & Interrupt Parity
+// ============================================================================
+
+fn test_live_osr_and_fuel_and_interrupt() -> void {
+    let mut slab = JitWxSlab.new(262144) catch {
+        assert_msg(false, "JitWxSlab.new failed")
+        return
+    }
+    defer slab.destroy()
+
+    let mut cache = SharedCodeCache.new(1024 * 1024)
+    let func = build_single_loop_func(10000)
+
+    // 1) Natural loop discovery & OSR entry planning.
+    let loops = discover_natural_loops(func)
+    assert_eq(loops.len(), 1)
+    assert_eq(loops.as_slice()[0].header_pc, 4)
+    assert_eq(loops.as_slice()[0].backedge_pc, 8)
+    assert_msg(loops.as_slice()[0].osr_eligible, "single_loop must be OSR-eligible")
+
+    let plan = build_osr_entry_plan(func, 0, 4) ?? {
+        assert_msg(false, "build_osr_entry_plan failed")
+        return
+    }
+    assert_eq(plan.loop_header_pc, 4)
+    assert_msg(plan.live_in_regs.len() >= 4, "live-in regs must include r0, r1, r2, r3")
+
+    // 2) Compile OSR entry directly at loop header pc=4!
+    let empty_consts = Vec[ScriptValue].new()
+    let osr_idx = compile_publish_and_cache(
+        mut cache, mut slab, func, 0, empty_consts.as_slice(), SEMANTICS_TS_V1, 4, true,
+    ) catch {
+        assert_msg(false, "OSR compile_publish_and_cache failed")
+        return
+    }
+
+    // Verify PcMap records OSR entry at header pc=4.
+    assert_msg(cache.entries.as_slice()[osr_idx].pc_map.lookup_osr_offset(4) != None, "PcMap must record OSR header offset")
+
+    // Simulate interpreter having run iterations i=1..5000 (sum = 5000*5001/2 = 12,502,500)
+    // and now standing at loop header pc=4 with i=5001!
+    let mut osr_regs = make_zero_regs(5)
+    let _ = osr_regs.set(0, ScriptValue.from_i64(12502500))
+    let _ = osr_regs.set(1, ScriptValue.from_i64(5001))
+    let _ = osr_regs.set(2, ScriptValue.from_i64(10000))
+    let _ = osr_regs.set(3, ScriptValue.from_i64(1))
+
+    let osr_frame = ExecFrame {
+        mod_idx: 0,
+        func_idx: 0,
+        base_reg: 0,
+        reg_count: 5,
+        pc: 4,
+        handler_base: 0,
+        dispose_base: 0,
+        susp_obj: -1,
+        continuation: CallContinuation.none(),
+        pending: Completion.normal(),
+    }
+    assert_msg(
+        validate_osr_entry(plan, osr_frame, osr_regs.as_slice(), 10000, 0),
+        "validate_osr_entry must pass for valid mid-loop ExecFrame",
+    )
+    assert_msg(
+        !validate_osr_entry(plan, osr_frame, osr_regs.as_slice(), 10000, 1),
+        "validate_osr_entry must reject active exception handler",
+    )
+
+    let osr_binding = cache.bind_for_realm(osr_idx, 2001, 0, 0, 0, 0, 0, 0, 2001) ?? {
+        assert_msg(false, "OSR bind failed")
+        return
+    }
+    let osr_exit = execute_bound_jit(osr_binding, mut osr_regs, 10000, 0)
+    assert_msg(osr_exit.kind == NativeExitKind.Return, "OSR loop must complete normally")
+    assert_eq(osr_exit.return_val.payload, 50005000)
+    // Exactly 5000 remaining iterations -> 5000 backedge fuel charges -> 10000 - 5000 = 5000 remaining!
+    assert_eq(osr_exit.remaining_fuel, 5000)
+
+    // 3) Fuel exhaustion test: only 50 fuel units -> stops after 50 backedges with remaining_fuel == 0!
+    let mut fuel_regs = make_zero_regs(5)
+    let _ = fuel_regs.set(0, ScriptValue.from_i64(0))
+    let _ = fuel_regs.set(1, ScriptValue.from_i64(1))
+    let _ = fuel_regs.set(2, ScriptValue.from_i64(10000))
+    let _ = fuel_regs.set(3, ScriptValue.from_i64(1))
+    let fuel_exit = execute_bound_jit(osr_binding, mut fuel_regs, 50, 0)
+    assert_msg(fuel_exit.kind == NativeExitKind.FuelExhausted, "must exit with FuelExhausted")
+    assert_msg(fuel_exit.deopt_reason == DeoptReason.FuelDepleted, "reason must be FuelDepleted")
+    assert_eq(fuel_exit.remaining_fuel, 0)
+    assert_eq(fuel_exit.kbc_pc, 8)
+    // 50 backedges completed + 51st body ran before 51st backedge failed fuel check -> i == 52, sum == 51*52/2 = 1326!
+    assert_eq(fuel_regs.iter_get(1).payload, 52)
+    assert_eq(fuel_regs.iter_get(0).payload, 1326)
+
+    // 4) Interrupt poll test: interrupt_flag = 1 -> exits cleanly on first backedge!
+    let mut intr_flag: i64 = 1
+    let intr_ptr = builtin.lossy_to[u64](unsafe { builtin.addr(&intr_flag) })
+    let mut intr_regs = make_zero_regs(5)
+    let _ = intr_regs.set(0, ScriptValue.from_i64(0))
+    let _ = intr_regs.set(1, ScriptValue.from_i64(1))
+    let _ = intr_regs.set(2, ScriptValue.from_i64(10000))
+    let _ = intr_regs.set(3, ScriptValue.from_i64(1))
+    let intr_exit = execute_bound_jit(osr_binding, mut intr_regs, 1000, intr_ptr)
+    assert_msg(intr_exit.kind == NativeExitKind.Interrupt, "must exit with Interrupt")
+    assert_msg(intr_exit.deopt_reason == DeoptReason.InterruptRequested, "reason must be InterruptRequested")
+    assert_eq(intr_exit.kbc_pc, 8)
+
+    let _ = cache.unbind_for_realm(osr_binding)
+    let retired = cache.retire_all()
+    let mut ri: i64 = 0
+    while ri < retired.len() {
+        let rs = retired.iter_get(ri)
+        let _ = slab.reclaim_slot(rs.slot_index, rs.generation)
+        ri += 1
+    }
+    assert_eq(slab.used_bytes, 0)
+    println("PASS test_live_osr_and_fuel_and_interrupt")
+}
+
+// ============================================================================
+// Test 4: Int32 Overflow Bailout, Canonical ExecFrame Deopt Recovery & StackMap
+// ============================================================================
+
+fn test_live_overflow_deopt_and_stackmap() -> void {
+    let mut slab = JitWxSlab.new(262144) catch {
+        assert_msg(false, "JitWxSlab.new failed")
+        return
+    }
+    defer slab.destroy()
+
+    let mut cache = SharedCodeCache.new(1024 * 1024)
+    let func = build_overflow_func()
+    let empty_consts = Vec[ScriptValue].new()
+    let idx = compile_publish_and_cache(
+        mut cache, mut slab, func, 0, empty_consts.as_slice(), SEMANTICS_TS_V1, 0, false,
+    ) catch {
+        assert_msg(false, "compile overflow func failed")
+        return
+    }
+
+    let binding = cache.bind_for_realm(idx, 3001, 0, 0, 0, 0, 0, 0, 3001) ?? {
+        assert_msg(false, "bind failed")
+        return
+    }
+    let mut regs = make_zero_regs(3)
+    let mut fuel: i64 = 500
+    let regs_ptr = builtin.lossy_to[u64](unsafe { builtin.addr(regs.as_mut_slice().as_ptr()) })
+    let fuel_ptr = builtin.lossy_to[u64](unsafe { builtin.addr(&fuel) })
+
+    let base_frame = ExecFrame {
+        mod_idx: 0,
+        func_idx: 0,
+        base_reg: 0,
+        reg_count: 3,
+        pc: 0,
+        handler_base: 0,
+        dispose_base: 0,
+        susp_obj: -1,
+        continuation: CallContinuation.none(),
+        pending: Completion.normal(),
+    }
+    let recovered = execute_and_recover_if_deopt(
+        cache, idx, binding, base_frame, regs_ptr, regs.len(), regs.as_slice(), fuel_ptr, 0,
+    )
+    assert_msg(recovered.exit_kind == NativeExitKind.Deopt, "overflow must exit via Deopt")
+    assert_msg(recovered.deopt_reason == DeoptReason.Int32Overflow, "deopt reason must be Int32Overflow")
+    assert_msg(recovered.needs_interpreter_resume, "overflow deopt must request interpreter resume")
+    assert_eq(recovered.frame.pc, 2)
+    assert_eq(recovered.remaining_fuel, 500)
+    // Verify dirty LocalRegCache registers r0=2147483640 and r1=100 were spilled canonically before exit!
+    assert_msg(recovered.regs.iter_get(0).is_int(), "r0 must be materialized TAG_INT")
+    assert_eq(recovered.regs.iter_get(0).payload, 2147483640)
+    assert_msg(recovered.regs.iter_get(1).is_int(), "r1 must be materialized TAG_INT")
+    assert_eq(recovered.regs.iter_get(1).payload, 100)
+
+    // Verify StackMap precise GC root scanning at the deopt safepoint!
+    let mut gc_test_regs = make_zero_regs(3)
+    let _ = gc_test_regs.set(0, ScriptValue.from_object(42))
+    let _ = gc_test_regs.set(1, ScriptValue.from_i64(99))
+    let _ = gc_test_regs.set(2, ScriptValue.from_heap_str(7))
+    let sm_idx = cache.entries.as_slice()[idx].stack_maps.find_by_kbc_pc(2) ?? {
+        assert_msg(false, "StackMap must exist for deopt safepoint at pc=2")
+        return
+    }
+    let mut roots = Vec[ScriptValue].new()
+    let found_roots = cache.entries.as_slice()[idx].stack_maps.collect_live_gc_roots(
+        sm_idx, gc_test_regs.as_slice(), mut roots,
+    )
+    assert_eq(found_roots, 2)
+    assert_msg(roots.iter_get(0).is_object() && roots.iter_get(0).obj_id() == 42, "must trace live object root")
+    assert_msg(roots.iter_get(1).is_heap_string() && roots.iter_get(1).heap_str_id() == 7, "must trace live heap string root")
+
+    let _ = cache.unbind_for_realm(binding)
+    let retired = cache.retire_all()
+    let mut ri: i64 = 0
+    while ri < retired.len() {
+        let rs = retired.iter_get(ri)
+        let _ = slab.reclaim_slot(rs.slot_index, rs.generation)
+        ri += 1
+    }
+    assert_eq(slab.used_bytes, 0)
+    println("PASS test_live_overflow_deopt_and_stackmap")
+}
+
+// ============================================================================
+// Test 5: Shared CodeCache Across Two Separate Realms (Zero Cross-Realm Ptrs)
+//         + LRU Eviction + Cross-Target x86_64 Emission + Denied W^X Fallback
+// ============================================================================
+
+fn test_shared_code_cache_two_realms_and_x64_and_wx_denied() -> void {
+    let mut slab = JitWxSlab.new(262144) catch {
+        assert_msg(false, "JitWxSlab.new failed")
+        return
+    }
+    defer slab.destroy()
+
+    let mut cache = SharedCodeCache.new(1024 * 1024)
+
+    // Both Realm A and Realm B have the SAME verified KBC bytecode (`r0 = consts[0]; return r0 + 5`)
+    // and the same constant-shape signature, but completely distinct Realm-private constant tables!
+    let func_a = build_load_const_add5_func()
+    let func_b = build_load_const_add5_func()
+    let mut schema_consts = Vec[ScriptValue].new()
+    schema_consts.push(ScriptValue.from_i64(0))
+
+    // Compile ONCE for Realm A -> cache miss -> published into W^X slab.
+    let idx_a = compile_publish_and_cache(
+        mut cache, mut slab, func_a, 0, schema_consts.as_slice(), SEMANTICS_TS_V1, 0, false,
+    ) catch {
+        assert_msg(false, "compile Realm A failed")
+        return
+    }
+    assert_eq(cache.misses, 1)
+    assert_eq(cache.hits, 0)
+
+    // Lookup/compile for Realm B -> MUST be a CACHE HIT sharing the exact same CodeImage & RX address!
+    let idx_b = compile_publish_and_cache(
+        mut cache, mut slab, func_b, 0, schema_consts.as_slice(), SEMANTICS_TS_V1, 0, false,
+    ) catch {
+        assert_msg(false, "cache lookup Realm B failed")
+        return
+    }
+    assert_eq(idx_a, idx_b)
+    assert_eq(cache.hits, 1)
+    assert_msg(!cache.entries.as_slice()[idx_a].contains_realm_pointers, "G6: zero realm pointers in CodeImage")
+
+    // Realm A private constants: [100]
+    let mut consts_a = Vec[ScriptValue].new()
+    consts_a.push(ScriptValue.from_i64(100))
+    let consts_a_ptr = builtin.lossy_to[u64](unsafe { builtin.addr(consts_a.as_slice().as_ptr()) })
+
+    // Realm B private constants: [777]
+    let mut consts_b = Vec[ScriptValue].new()
+    consts_b.push(ScriptValue.from_i64(777))
+    let consts_b_ptr = builtin.lossy_to[u64](unsafe { builtin.addr(consts_b.as_slice().as_ptr()) })
+
+    let bind_a = cache.bind_for_realm(idx_a, 101, consts_a_ptr, 1, 0, 0, 0, 0, 101) ?? {
+        assert_msg(false, "bind Realm A failed")
+        return
+    }
+    let bind_b = cache.bind_for_realm(idx_b, 202, consts_b_ptr, 1, 0, 0, 0, 0, 202) ?? {
+        assert_msg(false, "bind Realm B failed")
+        return
+    }
+    assert_eq(bind_a.exec_addr, bind_b.exec_addr)
+    assert_eq(bind_a.image_id, bind_b.image_id)
+    assert_eq(cache.entries.as_slice()[idx_a].active_pins, 2)
+
+    let mut regs_a = make_zero_regs(3)
+    let exit_a = execute_bound_jit(bind_a, mut regs_a, 1000, 0)
+    assert_msg(exit_a.kind == NativeExitKind.Return, "Realm A return")
+    assert_eq(exit_a.return_val.payload, 105)
+
+    let mut regs_b = make_zero_regs(3)
+    let exit_b = execute_bound_jit(bind_b, mut regs_b, 1000, 0)
+    assert_msg(exit_b.kind == NativeExitKind.Return, "Realm B return")
+    assert_eq(exit_b.return_val.payload, 782)
+
+    let _ = cache.unbind_for_realm(bind_a)
+    let _ = cache.unbind_for_realm(bind_b)
+    assert_eq(cache.entries.as_slice()[idx_a].active_pins, 0)
+
+    // Verify LRU eviction under tight hard byte cap!
+    let mut tiny_cache = SharedCodeCache.new(40000)
+    let empty_c = Vec[ScriptValue].new()
+    let f1 = build_single_loop_func(10)
+    let f2 = build_single_loop_func(20)
+    let f3 = build_single_loop_func(30)
+    let _ = compile_publish_and_cache(mut tiny_cache, mut slab, f1, 0, empty_c.as_slice(), SEMANTICS_TS_V1, 0, false) catch {
+        assert_msg(false, "tiny_cache insert 1 failed")
+        return
+    }
+    let _ = compile_publish_and_cache(mut tiny_cache, mut slab, f2, 0, empty_c.as_slice(), SEMANTICS_TS_V1, 0, false) catch {
+        assert_msg(false, "tiny_cache insert 2 failed")
+        return
+    }
+    let _ = compile_publish_and_cache(mut tiny_cache, mut slab, f3, 0, empty_c.as_slice(), SEMANTICS_TS_V1, 0, false) catch {
+        assert_msg(false, "tiny_cache insert 3 failed")
+        return
+    }
+    assert_msg(tiny_cache.used_bytes <= tiny_cache.max_bytes, "hard byte cap must never be exceeded")
+    assert_msg(tiny_cache.evictions >= 1, "LRU eviction must reclaim older unpinned CodeImage")
+
+    // Verify cross-target x86_64 machine code generation via `x.isa` L1 encoders!
+    let x64_linux = compile_baseline_image(
+        build_arith_loop_func(10, 10000), 0, empty_c.as_slice(), SEMANTICS_TS_V1, Target.X86_64Linux, 0, false,
+    ) catch {
+        assert_msg(false, "x86_64 Linux baseline compilation failed")
+        return
+    }
+    assert_msg(x64_linux.image.code_bytes.len() > 64, "x86_64 Linux code must be non-trivial")
+    assert_eq(x64_linux.image.code_bytes.iter_get(x64_linux.image.code_bytes.len() - 1), 0xc3)
+
+    let x64_win = compile_baseline_image(
+        build_arith_loop_func(10, 10000), 0, empty_c.as_slice(), SEMANTICS_TS_V1, Target.X86_64Windows, 0, false,
+    ) catch {
+        assert_msg(false, "x86_64 Windows baseline compilation failed")
+        return
+    }
+    assert_eq(x64_win.image.code_bytes.iter_get(x64_win.image.code_bytes.len() - 1), 0xc3)
+
+    // Verify W^X denied fallback fails closed cleanly with zero crash / zero leaked bytes.
+    let mut denied_slab = JitWxSlab.new_denied_fallback()
+    let mut denied_cache = SharedCodeCache.new(1024 * 1024)
+    let denied_res = compile_publish_and_cache(
+        mut denied_cache, mut denied_slab, build_single_loop_func(5), 0, empty_c.as_slice(), SEMANTICS_TS_V1, 0, false,
+    )
+    match denied_res {
+        Err(BaselineCompileError.WxPublishDenied(IsaError.PermissionDenied)) => {},
+        _ => { assert_msg(false, "denied W^X slab must fail closed with PermissionDenied") },
+    }
+    assert_eq(denied_slab.used_bytes, 0)
+
+    // Retire & reclaim everything.
+    let r1 = cache.retire_all()
+    let mut i: i64 = 0
+    while i < r1.len() {
+        let _ = slab.reclaim_slot(r1.iter_get(i).slot_index, r1.iter_get(i).generation)
+        i += 1
+    }
+    let r2 = tiny_cache.retire_all()
+    i = 0
+    while i < r2.len() {
+        let _ = slab.reclaim_slot(r2.iter_get(i).slot_index, r2.iter_get(i).generation)
+        i += 1
+    }
+    assert_eq(slab.used_bytes, 0)
+    println("PASS test_shared_code_cache_two_realms_and_x64_and_wx_denied")
+}
+
+// ============================================================================
+// Test 6: LIVE 100,000-Iteration `arith_loop` Speedup Benchmark
+//         (RegisterVm Interpreter vs Real Emitted ARM64 W^X Baseline JIT)
+// ============================================================================
+
+fn test_live_arith_loop_100k_speedup() -> void {
+    let rounds: i64 = 10
+    let inner: i64 = 10000
+    let expected_result: i64 = 500050000
+    let runs: i64 = 5
+
+    // 1) Measure RegisterVm Interpreter on 100k-iteration arith_loop.
+    let limits = SandboxLimits {
+        fuel: 50000000,
+        max_call_depth: 64,
+        max_objects: 100000,
+    }
+    let mut rt = TsRuntime.with_limits(limits, 16 * 1024 * 1024) catch {
+        assert_msg(false, "TsRuntime.with_limits failed")
+        return
+    }
+    defer rt.destroy()
+
+    let mod_interp = wrap_as_module("arith_loop_100k", build_arith_loop_func(rounds, inner), Vec.new())
+    let midx = m1_verify_and_install_module(mut rt.vm.realm, move mod_interp) catch {
+        assert_msg(false, "install arith_loop_100k failed")
+        return
+    }
+
+    // Warmup 1 run
+    rt.vm.realm.set_fuel(50000000)
+    let warm_interp = rt.vm.eval_module(midx) catch {
+        assert_msg(false, "interp warmup failed")
+        return
+    }
+    assert_eq(warm_interp.payload, expected_result)
+
+    let mut interp_best_ns: i64 = 9223372036854775807
+    let mut r: i64 = 0
+    while r < runs {
+        rt.vm.realm.set_fuel(50000000)
+        rt.vm.realm.modules.as_mut_slice()[midx as i64].evaluated = false
+        let t0 = monotonic_now_ns()
+        let v = rt.vm.eval_module(midx) catch {
+            assert_msg(false, "interp run failed")
+            return
+        }
+        let dt = monotonic_now_ns() - t0
+        assert_eq(v.payload, expected_result)
+        if dt < interp_best_ns {
+            interp_best_ns = dt
+        }
+        r += 1
+    }
+
+    // 2) Compile & publish Baseline JIT native ARM64 code + measure compile time.
+    let mut slab = JitWxSlab.new(262144) catch {
+        assert_msg(false, "JitWxSlab.new failed")
+        return
+    }
+    defer slab.destroy()
+
+    let mut cache = SharedCodeCache.new(1024 * 1024)
+    let empty_consts = Vec[ScriptValue].new()
+    let t_comp_0 = monotonic_now_ns()
+    let jit_idx = compile_publish_and_cache(
+        mut cache, mut slab, build_arith_loop_func(rounds, inner), 0, empty_consts.as_slice(), SEMANTICS_TS_V1, 0, false,
+    ) catch {
+        assert_msg(false, "compile_publish_and_cache arith_loop failed")
+        return
+    }
+    let compile_ns = monotonic_now_ns() - t_comp_0
+    let code_bytes_len = cache.entries.as_slice()[jit_idx].exec_len
+
+    let binding = cache.bind_for_realm(jit_idx, 9001, 0, 0, 0, 0, 0, 0, 9001) ?? {
+        assert_msg(false, "bind arith_loop failed")
+        return
+    }
+
+    // Warmup 1 run
+    let mut regs = make_zero_regs(8)
+    let warm_jit = execute_bound_jit(binding, mut regs, 50000000, 0)
+    assert_msg(warm_jit.kind == NativeExitKind.Return, "JIT warmup must return")
+    assert_eq(warm_jit.return_val.payload, expected_result)
+    assert_eq(warm_jit.remaining_fuel, 50000000 - (rounds * inner + rounds))
+
+    let mut jit_best_ns: i64 = 9223372036854775807
+    r = 0
+    while r < runs {
+        let mut run_regs = make_zero_regs(8)
+        let t0 = monotonic_now_ns()
+        let ex = execute_bound_jit(binding, mut run_regs, 50000000, 0)
+        let dt = monotonic_now_ns() - t0
+        assert_msg(ex.kind == NativeExitKind.Return, "JIT run must return")
+        assert_eq(ex.return_val.tag, warm_interp.tag)
+        assert_eq(ex.return_val.payload, expected_result)
+        if dt < jit_best_ns {
+            jit_best_ns = dt
+        }
+        r += 1
+    }
+
+    let _ = cache.unbind_for_realm(binding)
+    let retired = cache.retire_all()
+    let mut ri: i64 = 0
+    while ri < retired.len() {
+        let _ = slab.reclaim_slot(retired.iter_get(ri).slot_index, retired.iter_get(ri).generation)
+        ri += 1
+    }
+    assert_eq(slab.used_bytes, 0)
+
+    let interp_us = (interp_best_ns + 500) / 1000
+    let jit_us = (jit_best_ns + 500) / 1000
+    let compile_us = (compile_ns + 500) / 1000
+    let speedup_x100 = if jit_best_ns > 0 { (interp_best_ns * 100) / jit_best_ns } else { 0 }
+    let sp_whole = speedup_x100 / 100
+    let sp_frac = speedup_x100 % 100
+
+    println("BENCH arith_loop_100k: result=" + fmt_i64(expected_result) +
+        " code_bytes=" + fmt_i64(code_bytes_len) +
+        " compile_us=" + fmt_i64(compile_us) +
+        " interp_us=" + fmt_i64(interp_us) +
+        " jit_us=" + fmt_i64(jit_us) +
+        " speedup=" + fmt_i64(sp_whole) + "." + (if sp_frac < 10 { "0" } else { "" }) + fmt_i64(sp_frac) + "x")
+    assert_msg(jit_best_ns < interp_best_ns, "Baseline JIT must be measurably faster than interpreter on 100k arith_loop")
+    println("PASS test_live_arith_loop_100k_speedup")
+}
+
+// ============================================================================
+// Adversarial R1 Regression Tests (All 6 P0 + P1 Fixes)
+// ============================================================================
+
+fn bytes_contains_seq3(hay: []u8, b0: u8, b1: u8, b2: u8) -> bool {
+    let mut i: i64 = 0
+    while i + 2 < hay.len() {
+        if hay[i] == b0 && hay[i + 1] == b1 && hay[i + 2] == b2 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn bytes_contains_seq4(hay: []u8, b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
+    let mut i: i64 = 0
+    while i + 3 < hay.len() {
+        if hay[i] == b0 && hay[i + 1] == b1 && hay[i + 2] == b2 && hay[i + 3] == b3 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+/// Regression 1 [P0-1]: Full 4-slot dirty LocalRegCache + OP_BINARY type-guard
+/// deopt on 5th (LHS) and 6th (RHS) non-int operand MUST leave all 4 dirty
+/// registers completely intact with zero silent corruption.
+fn test_reg_p0_1_dirty_cache_type_guard_deopt() -> void {
+    let mut code = Vec[Instr].new()
+    code.push(Instr.make(OP_LOAD_INT, 0, 0, 0, 11, 0))                // 0: dirty slot 0 -> r0 = 11
+    code.push(Instr.make(OP_LOAD_INT, 1, 0, 0, 22, 0))                // 1: dirty slot 1 -> r1 = 22
+    code.push(Instr.make(OP_LOAD_INT, 2, 0, 0, 33, 0))                // 2: dirty slot 2 -> r2 = 33
+    code.push(Instr.make(OP_LOAD_INT, 3, 0, 0, 44, 0))                // 3: dirty slot 3 -> r3 = 44
+    code.push(Instr.make(OP_BINARY, 6, 4, 5, BIN_ADD as i64, 0))      // 4: r6 = r4 + r5 (5th & 6th regs!)
+    code.push(Instr.make(OP_RETURN, 6, 0, 0, 0, 0))                   // 5: return r6
+    let func = CompiledFunc {
+        name_atom: 0,
+        param_count: 0,
+        reg_count: 7,
+        is_arrow: false,
+        is_async: false,
+        is_generator: false,
+        is_constructor: false,
+        is_derived_ctor: false,
+        uses_arguments: false,
+        ic_count: 0,
+        code: move code,
+        upvals: Vec.new(),
+    }
+
+    let mut slab = JitWxSlab.new(262144) catch {
+        assert_msg(false, "JitWxSlab.new failed")
+        return
+    }
+    let mut cache = SharedCodeCache.new(1024 * 1024)
+    let empty_consts = Vec[ScriptValue].new()
+    let idx = compile_publish_and_cache(
+        mut cache, mut slab, func, 0, empty_consts.as_slice(), SEMANTICS_TS_V1, 0, false,
+    ) catch {
+        assert_msg(false, "compile P0-1 test func failed")
+        return
+    }
+    let binding = cache.bind_for_realm(idx, 5001, 0, 0, 0, 0, 0, 0, 5001) ?? {
+        assert_msg(false, "bind failed")
+        return
+    }
+
+    // Case 1a: LHS (r4) is non-int (undefined) -> must deopt BEFORE touching any dirty slot!
+    let mut regs_a = make_zero_regs(7)
+    let _ = regs_a.set(4, ScriptValue.undefined())
+    let _ = regs_a.set(5, ScriptValue.from_i64(99))
+    let ex_a = execute_bound_jit(binding, mut regs_a, 1000, 0)
+    assert_msg(ex_a.kind == NativeExitKind.Deopt, "P0-1a must deopt on non-int LHS")
+    assert_msg(ex_a.deopt_reason == DeoptReason.TypeGuardFailed, "P0-1a reason must be TypeGuardFailed")
+    assert_eq(ex_a.kbc_pc, 4)
+    assert_msg(regs_a.iter_get(0).is_int() && regs_a.iter_get(0).payload == 11, "P0-1a r0 must remain 11")
+    assert_msg(regs_a.iter_get(1).is_int() && regs_a.iter_get(1).payload == 22, "P0-1a r1 must remain 22")
+    assert_msg(regs_a.iter_get(2).is_int() && regs_a.iter_get(2).payload == 33, "P0-1a r2 must remain 33")
+    assert_msg(regs_a.iter_get(3).is_int() && regs_a.iter_get(3).payload == 44, "P0-1a r3 must remain 44")
+    assert_msg(regs_a.iter_get(4).is_undefined(), "P0-1a r4 must remain undefined")
+
+    // Case 1b: LHS (r4) IS int (55, evicts dirty r0=11 into memory cleanly!) and RHS (r5) is non-int (bool)!
+    // Previously, type_deopt_rhs wrongly re-spilled slot 0 (now holding r4=55) into r0, silently corrupting r0=55!
+    let mut regs_b = make_zero_regs(7)
+    let _ = regs_b.set(4, ScriptValue.from_i64(55))
+    let _ = regs_b.set(5, ScriptValue.from_bool(true))
+    let ex_b = execute_bound_jit(binding, mut regs_b, 1000, 0)
+    assert_msg(ex_b.kind == NativeExitKind.Deopt, "P0-1b must deopt on non-int RHS")
+    assert_msg(ex_b.deopt_reason == DeoptReason.TypeGuardFailed, "P0-1b reason must be TypeGuardFailed")
+    assert_eq(ex_b.kbc_pc, 4)
+    assert_msg(regs_b.iter_get(0).is_int() && regs_b.iter_get(0).payload == 11, "P0-1b r0 must stay 11 (NOT corrupted to 55!)")
+    assert_msg(regs_b.iter_get(1).is_int() && regs_b.iter_get(1).payload == 22, "P0-1b r1 must stay 22")
+    assert_msg(regs_b.iter_get(2).is_int() && regs_b.iter_get(2).payload == 33, "P0-1b r2 must stay 33")
+    assert_msg(regs_b.iter_get(3).is_int() && regs_b.iter_get(3).payload == 44, "P0-1b r3 must stay 44")
+    assert_msg(regs_b.iter_get(4).is_int() && regs_b.iter_get(4).payload == 55, "P0-1b r4 must stay 55")
+    assert_msg(regs_b.iter_get(5).is_bool() && regs_b.iter_get(5).payload == 1, "P0-1b r5 must stay true")
+
+    assert_msg(cache.unbind_for_realm(binding), "unbind P0-1")
+    let retired = cache.retire_all()
+    let mut ri: i64 = 0
+    while ri < retired.len() {
+        let rs = retired.iter_get(ri)
+        assert_msg(slab.reclaim_slot_checked(rs.slab_id, rs.slot_index, rs.generation), "reclaim P0-1")
+        ri += 1
+    }
+    assert_eq(slab.used_bytes, 0)
+    println("PASS test_reg_p0_1_dirty_cache_type_guard_deopt")
+}
+
+/// Regression 2 [P0-2]: Self-loops (`OP_JUMP pc` and `OP_JUMP_IF_TRUE r0, pc`)
+/// must charge fuel and poll interrupt on every backedge, exiting cleanly with FuelExhausted.
+fn test_reg_p0_2_self_loop_fuel_exhaustion() -> void {
+    let mut slab = JitWxSlab.new(262144) catch {
+        assert_msg(false, "JitWxSlab.new failed")
+        return
+    }
+    let mut cache = SharedCodeCache.new(1024 * 1024)
+    let empty_consts = Vec[ScriptValue].new()
+
+    // 2a: Unconditional self-loop `pc 0: OP_JUMP 0`
+    let mut c1 = Vec[Instr].new()
+    c1.push(Instr.make(OP_JUMP, 0, 0, 0, 0, 0))
+    let f1 = CompiledFunc {
+        name_atom: 0, param_count: 0, reg_count: 1,
+        is_arrow: false, is_async: false, is_generator: false,
+        is_constructor: false, is_derived_ctor: false, uses_arguments: false,
+        ic_count: 0, code: move c1, upvals: Vec.new(),
+    }
+    let idx1 = compile_publish_and_cache(mut cache, mut slab, f1, 0, empty_consts.as_slice(), SEMANTICS_TS_V1, 0, false) catch {
+        assert_msg(false, "compile self-loop f1 failed")
+        return
+    }
+    let b1 = cache.bind_for_realm(idx1, 5002, 0, 0, 0, 0, 0, 0, 5002) ?? { assert_msg(false, "bind f1"); return }
+    let mut r1 = make_zero_regs(1)
+    let ex1 = execute_bound_jit(b1, mut r1, 10, 0)
+    assert_msg(ex1.kind == NativeExitKind.FuelExhausted, "OP_JUMP self-loop must exhaust fuel")
+    assert_msg(ex1.deopt_reason == DeoptReason.FuelDepleted, "reason must be FuelDepleted")
+    assert_eq(ex1.remaining_fuel, 0)
+    assert_eq(ex1.kbc_pc, 0)
+    let _ = cache.unbind_for_realm(b1)
+
+    // 2b: Conditional self-loop `pc 0: LOAD_BOOL r0, 1; pc 1: JUMP_IF_TRUE r0, 1`
+    let mut c2 = Vec[Instr].new()
+    c2.push(Instr.make(OP_LOAD_BOOL, 0, 1, 0, 0, 0))
+    c2.push(Instr.make(OP_JUMP_IF_TRUE, 0, 0, 0, 1, 0))
+    let f2 = CompiledFunc {
+        name_atom: 0, param_count: 0, reg_count: 1,
+        is_arrow: false, is_async: false, is_generator: false,
+        is_constructor: false, is_derived_ctor: false, uses_arguments: false,
+        ic_count: 0, code: move c2, upvals: Vec.new(),
+    }
+    let idx2 = compile_publish_and_cache(mut cache, mut slab, f2, 0, empty_consts.as_slice(), SEMANTICS_TS_V1, 0, false) catch {
+        assert_msg(false, "compile self-loop f2 failed")
+        return
+    }
+    let b2 = cache.bind_for_realm(idx2, 5003, 0, 0, 0, 0, 0, 0, 5003) ?? { assert_msg(false, "bind f2"); return }
+    let mut r2 = make_zero_regs(1)
+    let ex2 = execute_bound_jit(b2, mut r2, 7, 0)
+    assert_msg(ex2.kind == NativeExitKind.FuelExhausted, "OP_JUMP_IF_TRUE self-loop must exhaust fuel")
+    assert_eq(ex2.remaining_fuel, 0)
+    assert_eq(ex2.kbc_pc, 1)
+    let _ = cache.unbind_for_realm(b2)
+
+    let retired = cache.retire_all()
+    let mut ri: i64 = 0
+    while ri < retired.len() {
+        let rs = retired.iter_get(ri)
+        let _ = slab.reclaim_slot_checked(rs.slab_id, rs.slot_index, rs.generation)
+        ri += 1
+    }
+    assert_eq(slab.used_bytes, 0)
+    println("PASS test_reg_p0_2_self_loop_fuel_exhaustion")
+}
+
+fn run_binary_corner_case(
+    mut cache: SharedCodeCache,
+    mut slab: JitWxSlab,
+    lhs: i64,
+    rhs: i64,
+    bop: u16,
+    expected_reason: DeoptReason,
+    label: String,
+) -> void {
+    let mut code = Vec[Instr].new()
+    code.push(Instr.make(OP_LOAD_INT, 0, 0, 0, lhs, 0))
+    code.push(Instr.make(OP_LOAD_INT, 1, 0, 0, rhs, 0))
+    code.push(Instr.make(OP_BINARY, 2, 0, 1, bop as i64, 0))
+    code.push(Instr.make(OP_RETURN, 2, 0, 0, 0, 0))
+    let func = CompiledFunc {
+        name_atom: 0, param_count: 0, reg_count: 3,
+        is_arrow: false, is_async: false, is_generator: false,
+        is_constructor: false, is_derived_ctor: false, uses_arguments: false,
+        ic_count: 0, code: move code, upvals: Vec.new(),
+    }
+    let empty_consts = Vec[ScriptValue].new()
+    let idx = compile_publish_and_cache(mut cache, mut slab, func, 0, empty_consts.as_slice(), SEMANTICS_TS_V1, 0, false) catch {
+        assert_msg(false, "compile corner case failed: " + label)
+        return
+    }
+    let b = cache.bind_for_realm(idx, 5010, 0, 0, 0, 0, 0, 0, 5010) ?? {
+        assert_msg(false, "bind corner case failed: " + label)
+        return
+    }
+    let mut regs = make_zero_regs(3)
+    let ex = execute_bound_jit(b, mut regs, 1000, 0)
+    let _ = cache.unbind_for_realm(b)
+    assert_msg(ex.kind == NativeExitKind.Deopt, label + " must exit via Deopt")
+    assert_msg(ex.deopt_reason == expected_reason, label + " deopt reason mismatch")
+    assert_eq(ex.kbc_pc, 2)
+}
+
+/// Regression 3 [P0-3 & P1-2]: Arithmetic corner cases (INT32_MIN/-1, div/mod 0,
+/// INT32_MIN%-1, 0*-1, -1*0, 0/-1, -4%2) live on AArch64 + x86_64 emitted code
+/// verification of the JS -0 guard and 16B stack alignment.
+fn test_reg_p0_3_arith_corner_cases_a64_and_x64() -> void {
+    let mut slab = JitWxSlab.new(262144) catch {
+        assert_msg(false, "JitWxSlab.new failed")
+        return
+    }
+    let mut cache = SharedCodeCache.new(1024 * 1024)
+
+    run_binary_corner_case(mut cache, mut slab, -2147483648, -1, BIN_DIV, DeoptReason.DivByZeroOrNonExact, "INT32_MIN / -1")
+    run_binary_corner_case(mut cache, mut slab, 42, 0, BIN_DIV, DeoptReason.DivByZeroOrNonExact, "42 / 0")
+    run_binary_corner_case(mut cache, mut slab, 42, 0, BIN_MOD, DeoptReason.DivByZeroOrNonExact, "42 % 0")
+    run_binary_corner_case(mut cache, mut slab, -2147483648, -1, BIN_MOD, DeoptReason.DivByZeroOrNonExact, "INT32_MIN % -1")
+    run_binary_corner_case(mut cache, mut slab, 0, -1, BIN_MUL, DeoptReason.Int32Overflow, "0 * -1")
+    run_binary_corner_case(mut cache, mut slab, -1, 0, BIN_MUL, DeoptReason.Int32Overflow, "-1 * 0")
+    run_binary_corner_case(mut cache, mut slab, 0, -1, BIN_DIV, DeoptReason.DivByZeroOrNonExact, "0 / -1")
+    run_binary_corner_case(mut cache, mut slab, -4, 2, BIN_MOD, DeoptReason.DivByZeroOrNonExact, "-4 % 2")
+
+    // Verify x86_64 emitted bytes for BIN_MUL include JS -0 guard + 16B RSP alignment (P0-3 & P1-2)!
+    let mut mul_code = Vec[Instr].new()
+    mul_code.push(Instr.make(OP_LOAD_INT, 0, 0, 0, 0, 0))
+    mul_code.push(Instr.make(OP_LOAD_INT, 1, 0, 0, -1, 0))
+    mul_code.push(Instr.make(OP_BINARY, 2, 0, 1, BIN_MUL as i64, 0))
+    mul_code.push(Instr.make(OP_RETURN, 2, 0, 0, 0, 0))
+    let mul_func = CompiledFunc {
+        name_atom: 0, param_count: 0, reg_count: 3,
+        is_arrow: false, is_async: false, is_generator: false,
+        is_constructor: false, is_derived_ctor: false, uses_arguments: false,
+        ic_count: 0, code: move mul_code, upvals: Vec.new(),
+    }
+    let empty_c = Vec[ScriptValue].new()
+    let x64_out = compile_baseline_image(
+        mul_func, 0, empty_c.as_slice(), SEMANTICS_TS_V1, Target.X86_64Linux, 0, false,
+    ) catch {
+        assert_msg(false, "compile x86_64 BIN_MUL failed")
+        return
+    }
+    let xb = x64_out.image.code_bytes.as_slice()
+    // 4d 31 cb = xor r11, r9 ; 4d 85 db = test r11, r11 ; 0f 88 = js rel32
+    assert_msg(bytes_contains_seq3(xb, 0x4d, 0x31, 0xcb), "x86_64 BIN_MUL must emit `xor r11, r9` for -0 sign check")
+    assert_msg(bytes_contains_seq3(xb, 0x4d, 0x85, 0xdb), "x86_64 BIN_MUL must emit `test r11, r11` for -0 sign check")
+    // 48 83 ec 08 = sub rsp, 8 ; 48 83 c4 08 = add rsp, 8 (16-byte stack alignment!)
+    assert_msg(bytes_contains_seq4(xb, 0x48, 0x83, 0xec, 0x08), "x86_64 SysV prologue must emit `sub rsp, 8`")
+    assert_msg(bytes_contains_seq4(xb, 0x48, 0x83, 0xc4, 0x08), "x86_64 SysV epilogue must emit `add rsp, 8`")
+
+    let retired = cache.retire_all()
+    let mut ri: i64 = 0
+    while ri < retired.len() {
+        let rs = retired.iter_get(ri)
+        let _ = slab.reclaim_slot_checked(rs.slab_id, rs.slot_index, rs.generation)
+        ri += 1
+    }
+    assert_eq(slab.used_bytes, 0)
+    println("PASS test_reg_p0_3_arith_corner_cases_a64_and_x64")
+}
+
+/// Regression 4 [P0-4]: Function with NO trailing OP_RETURN (implicit EOF fallthrough)
+/// executes cleanly on AArch64 (spilling dirty cache, returning undefined at pc=n)
+/// and emits the matching EOF safety guard on x86_64 instead of falling into stubs.
+fn test_reg_p0_4_implicit_eof_fallthrough() -> void {
+    let mut code = Vec[Instr].new()
+    code.push(Instr.make(OP_LOAD_INT, 0, 0, 0, 77, 0))
+    let func_a64 = CompiledFunc {
+        name_atom: 0, param_count: 0, reg_count: 1,
+        is_arrow: false, is_async: false, is_generator: false,
+        is_constructor: false, is_derived_ctor: false, uses_arguments: false,
+        ic_count: 0, code: code.clone(), upvals: Vec.new(),
+    }
+    let func_x64 = CompiledFunc {
+        name_atom: 0, param_count: 0, reg_count: 1,
+        is_arrow: false, is_async: false, is_generator: false,
+        is_constructor: false, is_derived_ctor: false, uses_arguments: false,
+        ic_count: 0, code: move code, upvals: Vec.new(),
+    }
+
+    let mut slab = JitWxSlab.new(262144) catch {
+        assert_msg(false, "JitWxSlab.new failed")
+        return
+    }
+    let mut cache = SharedCodeCache.new(1024 * 1024)
+    let empty_c = Vec[ScriptValue].new()
+    let idx = compile_publish_and_cache(mut cache, mut slab, func_a64, 0, empty_c.as_slice(), SEMANTICS_TS_V1, 0, false) catch {
+        assert_msg(false, "compile EOF func failed")
+        return
+    }
+    let b = cache.bind_for_realm(idx, 5020, 0, 0, 0, 0, 0, 0, 5020) ?? { assert_msg(false, "bind EOF"); return }
+    let mut regs = make_zero_regs(1)
+    let ex = execute_bound_jit(b, mut regs, 100, 0)
+    let _ = cache.unbind_for_realm(b)
+    assert_msg(ex.kind == NativeExitKind.Return, "EOF fallthrough must return cleanly")
+    assert_eq(ex.kbc_pc, 1)
+    assert_msg(ex.return_val.is_undefined(), "EOF fallthrough returns undefined")
+    assert_msg(regs.iter_get(0).is_int() && regs.iter_get(0).payload == 77, "dirty r0=77 must be flushed before EOF")
+
+    // Verify x86_64 EOF fallthrough emits `jmp epilogue` (0xe9) and `ret` (0xc3).
+    let x64_eof = compile_baseline_image(
+        func_x64, 0, empty_c.as_slice(), SEMANTICS_TS_V1, Target.X86_64Linux, 0, false,
+    ) catch {
+        assert_msg(false, "compile x86_64 EOF func failed")
+        return
+    }
+    let xb = x64_eof.image.code_bytes.as_slice()
+    let mut has_jmp = false
+    let mut i: i64 = 0
+    while i < xb.len() {
+        if xb[i] == 0xe9 { has_jmp = true }
+        i += 1
+    }
+    assert_msg(has_jmp, "x86_64 EOF fallthrough must emit jmp rel32 to epilogue")
+    assert_eq(xb[xb.len() - 1], 0xc3)
+
+    let retired = cache.retire_all()
+    let mut ri: i64 = 0
+    while ri < retired.len() {
+        let rs = retired.iter_get(ri)
+        let _ = slab.reclaim_slot_checked(rs.slab_id, rs.slot_index, rs.generation)
+        ri += 1
+    }
+    assert_eq(slab.used_bytes, 0)
+    println("PASS test_reg_p0_4_implicit_eof_fallthrough")
+}
+
+/// Regression 5 [P0-6]: Irreducible multi-entry loop must be rejected by
+/// `discover_natural_loops` / `build_osr_entry_plan`, and backward fixed-point
+/// CFG liveness must preserve registers live along conditional bypass branches.
+fn test_reg_p0_6_osr_irreducible_and_cfg_liveness() -> void {
+    // 5a: Irreducible multi-entry loop (pc 1 jumps into pc 4 bypassing header pc 2!).
+    let mut irr_code = Vec[Instr].new()
+    irr_code.push(Instr.make(OP_LOAD_BOOL, 0, 1, 0, 0, 0))            // 0: r0 = true
+    irr_code.push(Instr.make(OP_JUMP_IF_TRUE, 0, 0, 0, 4, 0))         // 1: if r0 -> 4 (bypasses header 2!)
+    irr_code.push(Instr.make(OP_LOAD_INT, 1, 0, 0, 1, 0))             // 2: header
+    irr_code.push(Instr.make(OP_NOP, 0, 0, 0, 0, 0))                  // 3: nop
+    irr_code.push(Instr.make(OP_BINARY, 1, 1, 1, BIN_ADD as i64, 0))  // 4: second entry inside loop!
+    irr_code.push(Instr.make(OP_LOOP_BACKEDGE, 0, 0, 0, 2, 0))        // 5: backedge -> 2
+    irr_code.push(Instr.make(OP_RETURN, 1, 0, 0, 0, 0))               // 6: return r1
+    let irr_func = CompiledFunc {
+        name_atom: 0, param_count: 0, reg_count: 2,
+        is_arrow: false, is_async: false, is_generator: false,
+        is_constructor: false, is_derived_ctor: false, uses_arguments: false,
+        ic_count: 0, code: move irr_code, upvals: Vec.new(),
+    }
+    let irr_loops = discover_natural_loops(irr_func)
+    assert_eq(irr_loops.len(), 1)
+    assert_msg(irr_loops.as_slice()[0].is_irreducible, "multi-entry loop must be flagged irreducible")
+    assert_msg(!irr_loops.as_slice()[0].osr_eligible, "irreducible loop must NOT be OSR-eligible")
+    assert_msg(build_osr_entry_plan(irr_func, 0, 2) == None, "build_osr_entry_plan must reject irreducible loop")
+
+    // 5b: Conditional-branch bypass overwriting r1 ONLY on one branch:
+    // linear-scan read-before-write would drop r1, but backward CFG liveness MUST keep r1 live-in at header pc=2!
+    let mut cfg_code = Vec[Instr].new()
+    cfg_code.push(Instr.make(OP_LOAD_INT, 0, 0, 0, 10, 0))            // 0: r0 = 10
+    cfg_code.push(Instr.make(OP_LOAD_INT, 1, 0, 0, 99, 0))            // 1: r1 = 99
+    cfg_code.push(Instr.make(OP_LOAD_BOOL, 2, 0, 0, 0, 0))            // 2: header (r2 = false)
+    cfg_code.push(Instr.make(OP_JUMP_IF_FALSE, 2, 0, 0, 6, 0))        // 3: skips pc 4..5!
+    cfg_code.push(Instr.make(OP_LOAD_INT, 1, 0, 0, 0, 0))             // 4: overwrites r1 ONLY on true branch
+    cfg_code.push(Instr.make(OP_JUMP, 0, 0, 0, 6, 0))                 // 5: -> 6
+    cfg_code.push(Instr.make(OP_BINARY, 3, 1, 0, BIN_ADD as i64, 0))  // 6: reads r1 and r0!
+    cfg_code.push(Instr.make(OP_LOOP_BACKEDGE, 0, 0, 0, 2, 0))        // 7: backedge -> 2
+    cfg_code.push(Instr.make(OP_RETURN, 3, 0, 0, 0, 0))               // 8: return r3
+    let cfg_func = CompiledFunc {
+        name_atom: 0, param_count: 0, reg_count: 4,
+        is_arrow: false, is_async: false, is_generator: false,
+        is_constructor: false, is_derived_ctor: false, uses_arguments: false,
+        ic_count: 0, code: move cfg_code, upvals: Vec.new(),
+    }
+    let plan = build_osr_entry_plan(cfg_func, 0, 2) ?? {
+        assert_msg(false, "valid single-entry loop must build OsrEntryPlan")
+        return
+    }
+    let mut has_r0 = false
+    let mut has_r1 = false
+    let live = plan.live_in_regs.as_slice()
+    let mut i: i64 = 0
+    while i < live.len() {
+        if live[i].vreg == 0 { has_r0 = true }
+        if live[i].vreg == 1 { has_r1 = true }
+        i += 1
+    }
+    assert_msg(has_r0, "r0 must be live-in at header pc=2")
+    assert_msg(has_r1, "r1 (bypassed by conditional jump) MUST be live-in at header pc=2")
+    println("PASS test_reg_p0_6_osr_irreducible_and_cfg_liveness")
+}
+
+/// Regression 6 [P1-1, P1-3, P1-4]: Huge-C overflow safety in tiering.kova,
+/// double-unbind protection in SharedCodeCache, and bytecode bounds validation in templates.kova.
+fn test_reg_p1_1_p1_3_p1_4_overflow_pins_and_validation() -> void {
+    let max_i64: i64 = 9223372036854775807
+
+    // P1-1: Huge-C overflow-free math & sign checks.
+    assert_eq(compute_breakeven_n(max_i64, 1) ?? -1, max_i64)
+    assert_eq(compute_breakeven_n(max_i64, 2) ?? -1, ((max_i64 - 1) / 2) + 1)
+    assert_eq(compute_admit_n(max_i64, 2, 2) ?? -1, ((max_i64 - 1) / 2) + 1)
+    assert_eq(compute_admit_n(max_i64 / 2 + 100, 10, 2) ?? -1, ((max_i64 - 1) / 10) + 1)
+    assert_msg(compute_t1_to_t2_saving_ns(1000000, 60, 3, 0, 3, 1, 0) <= 0, "s1_den==0 must yield non-positive saving")
+    assert_msg(compute_t1_to_t2_saving_ns(1000000, 60, 3, 2, 3, -1, 0) <= 0, "s2_den<0 must yield non-positive saving")
+    assert_eq(compute_net_saving_ns(1000, 60, 3, 2, -500), 200)
+    assert_eq(compute_net_saving_ns(max_i64, 60, 3, 2, 0) > 0, true)
+
+    let ctrl = TieringController.new(TierPolicy.Adaptive, true)
+    assert_msg(
+        ctrl.has_compile_budget(max_i64, 0, 0) == Some(TierDenyReason.CompileBudgetExhausted),
+        "MAX_I64 compile cost must cleanly exhaust budget without overflow",
+    )
+    assert_msg(
+        ctrl.has_compile_budget(0, max_i64, 0) == Some(TierDenyReason.CodeCacheBudgetExhausted),
+        "MAX_I64 code bytes must cleanly exhaust budget without overflow",
+    )
+    assert_msg(
+        ctrl.has_compile_budget(0, 0, max_i64) == Some(TierDenyReason.MetadataBudgetExhausted),
+        "MAX_I64 metadata bytes must cleanly exhaust budget without overflow",
+    )
+
+    // P1-3: Copyable RealmBinding double-unbind protection + unique slab_id check.
+    let mut slab_a = JitWxSlab.new(65536) catch { assert_msg(false, "slab_a"); return }
+    let mut slab_b = JitWxSlab.new(65536) catch { assert_msg(false, "slab_b"); return }
+    assert_msg(slab_a.slab_id != slab_b.slab_id, "distinct JitWxSlabs must have distinct slab_ids")
+    let mut cache = SharedCodeCache.new(1024 * 1024)
+    let empty_c = Vec[ScriptValue].new()
+    let idx = compile_publish_and_cache(
+        mut cache, mut slab_a, build_single_loop_func(10), 0, empty_c.as_slice(), SEMANTICS_TS_V1, 0, false,
+    ) catch { assert_msg(false, "compile P1-3"); return }
+    let bind_1 = cache.bind_for_realm(idx, 6001, 0, 0, 0, 0, 0, 0, 6001) ?? { assert_msg(false, "bind_1"); return }
+    let bind_2 = cache.bind_for_realm(idx, 6002, 0, 0, 0, 0, 0, 0, 6002) ?? { assert_msg(false, "bind_2"); return }
+    assert_msg(bind_1.pin_token != bind_2.pin_token, "pin tokens must be unique")
+    assert_eq(cache.entries.as_slice()[idx].active_pins, 2)
+    assert_msg(cache.unbind_for_realm(bind_1), "first unbind of bind_1 must succeed")
+    assert_msg(!cache.unbind_for_realm(bind_1), "duplicate unbind of copied bind_1 must be rejected")
+    assert_eq(cache.entries.as_slice()[idx].active_pins, 1)
+    assert_msg(cache.unbind_for_realm(bind_2), "unbind of bind_2 must succeed")
+    assert_eq(cache.entries.as_slice()[idx].active_pins, 0)
+    let retired = cache.retire_all()
+    assert_eq(retired.len(), 1)
+    let rs = retired.iter_get(0)
+    assert_msg(!slab_b.reclaim_slot_checked(rs.slab_id, rs.slot_index, rs.generation), "foreign slab_b must reject slab_a slot")
+    assert_msg(slab_a.reclaim_slot_checked(rs.slab_id, rs.slot_index, rs.generation), "owning slab_a must reclaim slot")
+    assert_eq(slab_a.used_bytes, 0)
+
+    // P1-4: Out-of-bounds jump target and constant index rejected with InvalidOperand.
+    let mut bad_jmp = Vec[Instr].new()
+    bad_jmp.push(Instr.make(OP_JUMP, 0, 0, 0, 999, 0))
+    let bad_jmp_fn = CompiledFunc {
+        name_atom: 0, param_count: 0, reg_count: 1,
+        is_arrow: false, is_async: false, is_generator: false,
+        is_constructor: false, is_derived_ctor: false, uses_arguments: false,
+        ic_count: 0, code: move bad_jmp, upvals: Vec.new(),
+    }
+    match compile_baseline_image(bad_jmp_fn, 0, empty_c.as_slice(), SEMANTICS_TS_V1, jit_host_target(), 0, false) {
+        Err(BaselineCompileError.IsaEncodeFailed(IsaError.InvalidOperand)) => {},
+        _ => { assert_msg(false, "out-of-bounds jump target must be rejected") },
+    }
+
+    let mut bad_const = Vec[Instr].new()
+    bad_const.push(Instr.make(OP_LOAD_CONST, 0, 0, 0, 5, 0))
+    let bad_const_fn = CompiledFunc {
+        name_atom: 0, param_count: 0, reg_count: 1,
+        is_arrow: false, is_async: false, is_generator: false,
+        is_constructor: false, is_derived_ctor: false, uses_arguments: false,
+        ic_count: 0, code: move bad_const, upvals: Vec.new(),
+    }
+    match compile_baseline_image(bad_const_fn, 0, empty_c.as_slice(), SEMANTICS_TS_V1, jit_host_target(), 0, false) {
+        Err(BaselineCompileError.IsaEncodeFailed(IsaError.InvalidOperand)) => {},
+        _ => { assert_msg(false, "out-of-bounds constant index must be rejected") },
+    }
+
+    println("PASS test_reg_p1_1_p1_3_p1_4_overflow_pins_and_validation")
+}
+
+fn run_all_tests() -> void {
+    test_abi_and_tiering_controller()
+    test_live_arith_ops_and_differential_parity()
+    test_live_osr_and_fuel_and_interrupt()
+    test_live_overflow_deopt_and_stackmap()
+    test_shared_code_cache_two_realms_and_x64_and_wx_denied()
+    test_live_arith_loop_100k_speedup()
+    test_reg_p0_1_dirty_cache_type_guard_deopt()
+    test_reg_p0_2_self_loop_fuel_exhaustion()
+    test_reg_p0_3_arith_corner_cases_a64_and_x64()
+    test_reg_p0_4_implicit_eof_fallthrough()
+    test_reg_p0_6_osr_irreducible_and_cfg_liveness()
+    test_reg_p1_1_p1_3_p1_4_overflow_pins_and_validation()
+}
+
+pub fn main() -> void {
+    let b0 = unsafe { keel_rt_audit_live_bytes() }
+    let h0 = unsafe { keel_rt_audit_live_handles() }
+    run_all_tests()
+    let b1 = unsafe { keel_rt_audit_live_bytes() }
+    let h1 = unsafe { keel_rt_audit_live_handles() }
+    assert_eq(b1 - b0, 0)
+    assert_eq(h1 - h0, 0)
+    println("AUDIT delta_bytes=0 delta_handles=0")
+    println("ALL GRAAL P1 BASELINE JIT + OSR + SHARED CODE CACHE TESTS PASSED")
+}

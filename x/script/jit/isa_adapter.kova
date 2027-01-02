@@ -1,0 +1,710 @@
+//! Adapter over `kova_isa` (`x.isa` L1 encoders, fixups, targets) plus bounded
+//! W^X executable memory publication (`MAP_JIT` + `pthread_jit_write_protect_np`
+//! + `sys_icache_invalidate` on macOS ARM64; `mmap` + `mprotect` on Linux;
+//! `VirtualAlloc` + `VirtualProtect` on Windows).
+//!
+//! ZERO hand-rolled instruction encoders: 100% of AArch64 and x86_64 bit-level
+//! encodings and branch fixups delegate directly to `x.isa`.
+
+package x.script.jit
+
+import std.collections.{Vec}
+import x.script.{
+    TARGET_ID_AARCH64_DARWIN, TARGET_ID_AARCH64_LINUX,
+    TARGET_ID_X86_64_LINUX, TARGET_ID_X86_64_WINDOWS,
+}
+
+import x.isa.{
+    EncBytes, EncError, IsaError, RelocationKind, Target,
+    fixup_apply_bytes,
+}
+
+pub const JIT_DEFAULT_SLAB_BYTES: i64 = 262144
+pub const JIT_MAX_SLAB_BYTES: i64 = 4 * 1024 * 1024
+
+extern "C" fn memcpy(dst: *mut u8, src: *const u8, count: usize) -> *mut u8
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_resource_next_incarnation() -> u64
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+extern "C" fn mmap(addr: usize, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> i64
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+extern "C" fn munmap(addr: usize, len: usize) -> i32
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+extern "C" fn getpagesize() -> i32
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+extern "C" fn pthread_jit_write_protect_supported_np() -> i32
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+extern "C" fn pthread_jit_write_protect_np(enabled: i32) -> void
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+extern "C" fn sys_icache_invalidate(start: *mut void, len: usize) -> void
+
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+extern "C" fn mmap(addr: usize, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> i64
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+extern "C" fn munmap(addr: usize, len: usize) -> i32
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+extern "C" fn mprotect(addr: usize, len: usize, prot: i32) -> i32
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+extern "C" fn getpagesize() -> i32
+@cfg(target_os: "linux", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+extern "C" fn __clear_cache(begin: *mut void, end: *mut void) -> void
+
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+extern "C" fn VirtualAlloc(addr: usize, size: usize, allocation_type: u32, protect: u32) -> usize
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+extern "C" fn VirtualFree(addr: usize, size: usize, free_type: u32) -> i32
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+extern "C" fn VirtualProtect(addr: usize, size: usize, protect: u32, old: usize) -> i32
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+extern "C" fn GetCurrentProcess() -> usize
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+extern "C" fn FlushInstructionCache(process: usize, base: usize, size: usize) -> i32
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+pub fn jit_host_target() -> Target {
+    return Target.AArch64Darwin
+}
+
+@cfg(target_os: "linux", target_arch: "aarch64")
+pub fn jit_host_target() -> Target {
+    return Target.AArch64Linux
+}
+
+@cfg(target_os: "linux", target_arch: "x86_64")
+pub fn jit_host_target() -> Target {
+    return Target.X86_64Linux
+}
+
+@cfg(target_os: "windows", target_arch: "x86_64")
+pub fn jit_host_target() -> Target {
+    return Target.X86_64Windows
+}
+
+pub fn target_to_cache_id(target: Target) -> u32 {
+    return match target {
+        Target.AArch64Darwin => TARGET_ID_AARCH64_DARWIN,
+        Target.AArch64Linux => TARGET_ID_AARCH64_LINUX,
+        Target.X86_64Linux => TARGET_ID_X86_64_LINUX,
+        Target.X86_64Windows => TARGET_ID_X86_64_WINDOWS,
+    }
+}
+
+// ============================================================================
+// Bounded non-executable code assembly buffer over `x.isa` L1 encoders & fixups
+// ============================================================================
+
+@derive(BitwiseCopy)
+pub struct IsaLabel {
+    pub id: u32,
+}
+
+@derive(BitwiseCopy)
+struct LabelSlot {
+    bound: bool,
+    offset: i64,
+}
+
+@derive(BitwiseCopy)
+struct PendingFixup {
+    offset: i64,
+    kind: RelocationKind,
+    label_id: u32,
+}
+
+/// Bounded non-executable assembly buffer that consumes `x.isa` L1 instruction
+/// encodings (`u32` for AArch64, `EncBytes` for x86_64) and resolves all branch
+/// labels using `x.isa.fixup_apply_bytes`.
+pub struct IsaCodeBuf {
+    pub target: Target,
+    pub max_bytes: i64,
+    pub bytes: Vec[u8],
+    labels: Vec[LabelSlot],
+    fixups: Vec[PendingFixup],
+}
+
+impl IsaCodeBuf {
+    pub fn with_capacity(target: Target, max_bytes: i64) -> Result[IsaCodeBuf, IsaError] {
+        if max_bytes <= 0 {
+            return Err(IsaError.InvalidOperand)
+        }
+        let init_cap = if max_bytes < 512 { max_bytes } else { 512 }
+        return Ok(IsaCodeBuf {
+            target: target,
+            max_bytes: max_bytes,
+            bytes: Vec[u8].with_capacity(init_cap),
+            labels: Vec[LabelSlot].with_capacity(32),
+            fixups: Vec[PendingFixup].with_capacity(32),
+        })
+    }
+
+    pub fn len(self) -> i64 {
+        return self.bytes.len()
+    }
+
+    pub fn position_u32(self) -> u32 {
+        return self.bytes.len() as u32
+    }
+
+    pub fn new_label(mut self) -> IsaLabel {
+        let id = self.labels.len() as u32
+        self.labels.push(LabelSlot { bound: false, offset: -1 })
+        return IsaLabel { id: id }
+    }
+
+    pub fn bind_label(mut self, label: IsaLabel) -> Result[void, IsaError] {
+        let idx = label.id as i64
+        if idx < 0 || idx >= self.labels.len() {
+            return Err(IsaError.InvalidLabel)
+        }
+        if self.labels.iter_get(idx).bound {
+            return Err(IsaError.InvalidLabel)
+        }
+        let _ = self.labels.set(idx, LabelSlot { bound: true, offset: self.bytes.len() })
+        return Ok(void)
+    }
+
+    pub fn label_offset(self, label: IsaLabel) -> Result[i64, IsaError] {
+        let idx = label.id as i64
+        if idx < 0 || idx >= self.labels.len() {
+            return Err(IsaError.InvalidLabel)
+        }
+        let st = self.labels.iter_get(idx)
+        if !st.bound {
+            return Err(IsaError.UnresolvedLabel)
+        }
+        return Ok(st.offset)
+    }
+
+    pub fn emit_u32_le(mut self, word: u32) -> Result[void, IsaError] {
+        if self.bytes.len() + 4 > self.max_bytes {
+            return Err(IsaError.BufferLimit)
+        }
+        self.bytes.push((word & 0xff) as u8)
+        self.bytes.push(((word >> 8) & 0xff) as u8)
+        self.bytes.push(((word >> 16) & 0xff) as u8)
+        self.bytes.push(((word >> 24) & 0xff) as u8)
+        return Ok(void)
+    }
+
+    pub fn emit_a64(mut self, res: Result[u32, EncError]) -> Result[void, IsaError] {
+        let word = match res {
+            Ok(w) => w,
+            Err(e) => { return Err(e.to_isa_error()) },
+        }
+        return self.emit_u32_le(word)
+    }
+
+    pub fn emit_a64_branch_placeholder(
+        mut self,
+        placeholder: u32,
+        kind: RelocationKind,
+        label: IsaLabel,
+    ) -> Result[void, IsaError] {
+        let off = self.bytes.len()
+        self.emit_u32_le(placeholder)?
+        self.fixups.push(PendingFixup {
+            offset: off,
+            kind: kind,
+            label_id: label.id,
+        })
+        return Ok(void)
+    }
+
+    pub fn emit_x64_bytes(mut self, enc: EncBytes) -> Result[void, IsaError] {
+        let n = enc.len_i64()
+        if self.bytes.len() + n > self.max_bytes {
+            return Err(IsaError.BufferLimit)
+        }
+        let mut i: u8 = 0
+        while i < enc.len {
+            self.bytes.push(enc.byte_at(i))
+            i += 1
+        }
+        return Ok(void)
+    }
+
+    pub fn emit_x64(mut self, res: Result[EncBytes, EncError]) -> Result[void, IsaError] {
+        let enc = match res {
+            Ok(b) => b,
+            Err(e) => { return Err(e.to_isa_error()) },
+        }
+        return self.emit_x64_bytes(enc)
+    }
+
+    pub fn emit_x64_rel32_branch(
+        mut self,
+        res: Result[EncBytes, EncError],
+        label: IsaLabel,
+    ) -> Result[void, IsaError] {
+        let enc = match res {
+            Ok(b) => b,
+            Err(e) => { return Err(e.to_isa_error()) },
+        }
+        let n = enc.len_i64()
+        if n < 4 {
+            return Err(IsaError.InvalidOperand)
+        }
+        let start = self.bytes.len()
+        self.emit_x64_bytes(enc)?
+        self.fixups.push(PendingFixup {
+            offset: start + n - 4,
+            kind: RelocationKind.Rel32,
+            label_id: label.id,
+        })
+        return Ok(void)
+    }
+
+    /// Resolve all internal label fixups via `x.isa.fixup_apply_bytes` and return
+    /// the finalized position-independent machine code bytes.
+    pub fn finalize_bytes(move mut self) -> Result[Vec[u8], IsaError] {
+        let n_fixups = self.fixups.len()
+        let mut i: i64 = 0
+        while i < n_fixups {
+            let f = self.fixups.iter_get(i)
+            let lid = f.label_id as i64
+            if lid < 0 || lid >= self.labels.len() {
+                return Err(IsaError.InvalidLabel)
+            }
+            let st = self.labels.iter_get(lid)
+            if !st.bound {
+                return Err(IsaError.UnresolvedLabel)
+            }
+            let pc = f.offset as u64
+            let target = st.offset as u64
+            let slice = self.bytes.as_mut_slice()
+            match fixup_apply_bytes(slice, f.offset, f.kind, pc, target) {
+                Ok(_) => {},
+                Err(e) => { return Err(e.to_isa_error()) },
+            }
+            i += 1
+        }
+        return Ok(move self.bytes)
+    }
+}
+
+// ============================================================================
+// Bounded W^X Executable Slab (mirrors `kova_isa` L3 W^X publication invariants)
+// ============================================================================
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+fn wx_platform_page_size() -> Result[i64, IsaError] {
+    let sz = unsafe { getpagesize() } as i64
+    if sz < 4096 || sz > 65536 {
+        return Err(IsaError.UnsupportedPlatform)
+    }
+    return Ok(sz)
+}
+
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+fn wx_platform_page_size() -> Result[i64, IsaError] {
+    let sz = unsafe { getpagesize() } as i64
+    if sz < 4096 || sz > 65536 {
+        return Err(IsaError.UnsupportedPlatform)
+    }
+    return Ok(sz)
+}
+
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+fn wx_platform_page_size() -> Result[i64, IsaError] {
+    return Ok(4096)
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+fn wx_platform_alloc(bytes: i64) -> Result[u64, IsaError] {
+    if unsafe { pthread_jit_write_protect_supported_np() } == 0 {
+        return Err(IsaError.UnsupportedPlatform)
+    }
+    // PROT_READ|PROT_WRITE|PROT_EXEC = 7; MAP_PRIVATE|MAP_ANON|MAP_JIT = 0x1802 = 6146.
+    let raw = unsafe { mmap(0, builtin.lossy_to[usize](bytes), 7, 6146, -1, 0) }
+    if raw == -1 || raw == 0 {
+        return Err(IsaError.PermissionDenied)
+    }
+    // Immediately arm per-thread execute-only W^X protection.
+    unsafe { pthread_jit_write_protect_np(1) }
+    return Ok(builtin.lossy_to[u64](raw))
+}
+
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+fn wx_platform_alloc(bytes: i64) -> Result[u64, IsaError] {
+    // PROT_READ|PROT_WRITE = 3; MAP_PRIVATE|MAP_ANON = 34.
+    let raw = unsafe { mmap(0, builtin.lossy_to[usize](bytes), 3, 34, -1, 0) }
+    if raw == -1 || raw == 0 {
+        return Err(IsaError.PermissionDenied)
+    }
+    return Ok(builtin.lossy_to[u64](raw))
+}
+
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+fn wx_platform_alloc(bytes: i64) -> Result[u64, IsaError] {
+    let raw = unsafe { VirtualAlloc(0, builtin.lossy_to[usize](bytes), 12288, 4) }
+    if raw == 0 {
+        return Err(IsaError.PermissionDenied)
+    }
+    return Ok(builtin.lossy_to[u64](raw))
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+fn wx_platform_publish_copy(dest: u64, src_bytes: []u8, _page_bytes: i64) -> Result[void, IsaError] {
+    let count = src_bytes.len()
+    let dst = unsafe { ptr.from_addr[*mut u8](builtin.lossy_to[usize](dest)) }
+    let src = unsafe { ptr.from_addr[*const u8](builtin.addr(src_bytes.as_ptr())) }
+    // Bounded, allocation-free write window: RW -> copy -> RX -> icache invalidate.
+    unsafe { pthread_jit_write_protect_np(0) }
+    let _ = unsafe { memcpy(dst, src, builtin.lossy_to[usize](count)) }
+    unsafe { pthread_jit_write_protect_np(1) }
+    let start_void = unsafe { ptr.from_addr[*mut void](builtin.lossy_to[usize](dest)) }
+    unsafe { sys_icache_invalidate(start_void, builtin.lossy_to[usize](count)) }
+    return Ok(void)
+}
+
+@cfg(target_os: "linux", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+fn wx_platform_sync_icache(dest: u64, count: i64) -> void {
+    let begin = unsafe { ptr.from_addr[*mut void](builtin.lossy_to[usize](dest)) }
+    let end = unsafe { ptr.from_addr[*mut void](builtin.lossy_to[usize](dest + builtin.lossy_to[u64](count))) }
+    unsafe { __clear_cache(begin, end) }
+}
+
+@cfg(target_os: "linux", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+fn wx_platform_sync_icache(_dest: u64, _count: i64) -> void {}
+
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+fn wx_platform_publish_copy(dest: u64, src_bytes: []u8, page_bytes: i64) -> Result[void, IsaError] {
+    let count = src_bytes.len()
+    // Ensure RW prior to copy, copy, then strictly transition to RX (PROT_READ|PROT_EXEC = 5).
+    if unsafe { mprotect(builtin.lossy_to[usize](dest), builtin.lossy_to[usize](page_bytes), 3) } != 0 {
+        return Err(IsaError.PermissionDenied)
+    }
+    let dst = unsafe { ptr.from_addr[*mut u8](builtin.lossy_to[usize](dest)) }
+    let src = unsafe { ptr.from_addr[*const u8](builtin.addr(src_bytes.as_ptr())) }
+    let _ = unsafe { memcpy(dst, src, builtin.lossy_to[usize](count)) }
+    if unsafe { mprotect(builtin.lossy_to[usize](dest), builtin.lossy_to[usize](page_bytes), 5) } != 0 {
+        return Err(IsaError.PermissionDenied)
+    }
+    wx_platform_sync_icache(dest, count)
+    return Ok(void)
+}
+
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+fn wx_platform_publish_copy(dest: u64, src_bytes: []u8, page_bytes: i64) -> Result[void, IsaError] {
+    let count = src_bytes.len()
+    let mut old: u32 = 0
+    if unsafe { VirtualProtect(builtin.lossy_to[usize](dest), builtin.lossy_to[usize](page_bytes), 4, builtin.addr(&old)) } == 0 {
+        return Err(IsaError.PermissionDenied)
+    }
+    let dst = unsafe { ptr.from_addr[*mut u8](builtin.lossy_to[usize](dest)) }
+    let src = unsafe { ptr.from_addr[*const u8](builtin.addr(src_bytes.as_ptr())) }
+    let _ = unsafe { memcpy(dst, src, builtin.lossy_to[usize](count)) }
+    if unsafe { VirtualProtect(builtin.lossy_to[usize](dest), builtin.lossy_to[usize](page_bytes), 32, builtin.addr(&old)) } == 0 {
+        return Err(IsaError.PermissionDenied)
+    }
+    let _ = unsafe { FlushInstructionCache(GetCurrentProcess(), builtin.lossy_to[usize](dest), builtin.lossy_to[usize](count)) }
+    return Ok(void)
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+fn wx_platform_free(base: u64, bytes: i64) -> void {
+    if base != 0 && bytes > 0 {
+        let _ = unsafe { munmap(builtin.lossy_to[usize](base), builtin.lossy_to[usize](bytes)) }
+    }
+}
+
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+fn wx_platform_free(base: u64, bytes: i64) -> void {
+    if base != 0 && bytes > 0 {
+        let _ = unsafe { munmap(builtin.lossy_to[usize](base), builtin.lossy_to[usize](bytes)) }
+    }
+}
+
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+fn wx_platform_free(base: u64, _bytes: i64) -> void {
+    if base != 0 {
+        let _ = unsafe { VirtualFree(builtin.lossy_to[usize](base), 0, 32768) }
+    }
+}
+
+@derive(BitwiseCopy)
+pub struct JitPublishedSlot {
+    pub slab_id: u64,
+    pub slot_index: i64,
+    pub start_page: i64,
+    pub page_count: i64,
+    pub generation: u64,
+    pub address: u64,
+    pub code_len: i64,
+    pub run_bytes: i64,
+}
+
+@derive(BitwiseCopy)
+struct WxSlotMeta {
+    occupied: bool,
+    start_page: i64,
+    page_count: i64,
+    generation: u64,
+    code_len: i64,
+}
+
+/// Bounded page-granular W^X executable code slab with explicit publication,
+/// slot retirement/reclamation, and fail-closed denial testing support.
+pub struct JitWxSlab {
+    pub slab_id: u64,
+    pub base_addr: u64,
+    pub mapped_bytes: i64,
+    pub page_size: i64,
+    pub page_count: i64,
+    pub used_bytes: i64,
+    pub next_generation: u64,
+    pub simulate_denied: bool,
+    page_used: Vec[u8],
+    slots: Vec[WxSlotMeta],
+}
+
+impl JitWxSlab {
+    pub fn new(capacity_bytes: i64) -> Result[JitWxSlab, IsaError] {
+        if capacity_bytes <= 0 || capacity_bytes > JIT_MAX_SLAB_BYTES {
+            return Err(IsaError.InvalidOperand)
+        }
+        let page_size = wx_platform_page_size()?
+        let page_count = (capacity_bytes + page_size - 1) / page_size
+        let mapped_bytes = page_count * page_size
+        let base_addr = wx_platform_alloc(mapped_bytes)?
+
+        let mut page_used = Vec[u8].with_capacity(page_count)
+        let mut i: i64 = 0
+        while i < page_count {
+            page_used.push(0)
+            i += 1
+        }
+        let raw_slab_id = unsafe { keel_resource_next_incarnation() }
+        let slab_id: u64 = if raw_slab_id == 0 { 1 } else { raw_slab_id }
+        return Ok(JitWxSlab {
+            slab_id: slab_id,
+            base_addr: base_addr,
+            mapped_bytes: mapped_bytes,
+            page_size: page_size,
+            page_count: page_count,
+            used_bytes: 0,
+            next_generation: 1,
+            simulate_denied: false,
+            page_used: move page_used,
+            slots: Vec[WxSlotMeta].new(),
+        })
+    }
+
+    pub fn new_denied_fallback() -> JitWxSlab {
+        return JitWxSlab {
+            slab_id: 0,
+            base_addr: 0,
+            mapped_bytes: 0,
+            page_size: 4096,
+            page_count: 0,
+            used_bytes: 0,
+            next_generation: 1,
+            simulate_denied: true,
+            page_used: Vec[u8].new(),
+            slots: Vec[WxSlotMeta].new(),
+        }
+    }
+
+    fn find_free_pages(self, needed: i64) -> Option[i64] {
+        let mut start: i64 = 0
+        while start + needed <= self.page_count {
+            let mut ok = true
+            let mut off: i64 = 0
+            while off < needed {
+                if self.page_used.iter_get(start + off) != 0 {
+                    ok = false
+                    break
+                }
+                off += 1
+            }
+            if ok {
+                return Some(start)
+            }
+            start += 1
+        }
+        return None
+    }
+
+    /// Publish immutable finalized machine code into W^X RX pages.
+    pub fn publish(mut self, code_bytes: []u8) -> Result[JitPublishedSlot, IsaError] {
+        if self.simulate_denied || self.base_addr == 0 {
+            return Err(IsaError.PermissionDenied)
+        }
+        let len = code_bytes.len()
+        if len <= 0 {
+            return Err(IsaError.InvalidOperand)
+        }
+        let needed_pages = (len + self.page_size - 1) / self.page_size
+        let run_bytes = needed_pages * self.page_size
+        let Some(start_page) = self.find_free_pages(needed_pages) else {
+            return Err(IsaError.BufferLimit)
+        }
+        let dest = self.base_addr + ((start_page * self.page_size) as u64)
+        wx_platform_publish_copy(dest, code_bytes, run_bytes)?
+
+        let mut i: i64 = 0
+        while i < needed_pages {
+            let _ = self.page_used.set(start_page + i, 1)
+            i += 1
+        }
+        let gen = self.next_generation
+        self.next_generation += 1
+        let meta = WxSlotMeta {
+            occupied: true,
+            start_page: start_page,
+            page_count: needed_pages,
+            generation: gen,
+            code_len: len,
+        }
+        // Reuse an unoccupied slot metadata entry when available to prevent unbounded churn growth.
+        let mut slot_idx: i64 = -1
+        let mut si: i64 = 0
+        while si < self.slots.len() {
+            if !self.slots.iter_get(si).occupied {
+                let _ = self.slots.set(si, meta)
+                slot_idx = si
+                break
+            }
+            si += 1
+        }
+        if slot_idx < 0 {
+            slot_idx = self.slots.len()
+            self.slots.push(meta)
+        }
+        self.used_bytes += run_bytes
+        return Ok(JitPublishedSlot {
+            slab_id: self.slab_id,
+            slot_index: slot_idx,
+            start_page: start_page,
+            page_count: needed_pages,
+            generation: gen,
+            address: dest,
+            code_len: len,
+            run_bytes: run_bytes,
+        })
+    }
+
+    /// Reclaim pages of a retired slot verifying owning `slab_id`, `slot_index`, and `generation`.
+    pub fn reclaim_slot_checked(mut self, slab_id: u64, slot_index: i64, generation: u64) -> bool {
+        if slab_id == 0 || slab_id != self.slab_id {
+            return false
+        }
+        return self.reclaim_slot(slot_index, generation)
+    }
+
+    /// Reclaim pages of a retired slot once all active Realm pins have drained.
+    pub fn reclaim_slot(mut self, slot_index: i64, generation: u64) -> bool {
+        if slot_index < 0 || slot_index >= self.slots.len() {
+            return false
+        }
+        let st = self.slots.iter_get(slot_index)
+        if !st.occupied || st.generation != generation {
+            return false
+        }
+        let mut i: i64 = 0
+        while i < st.page_count {
+            let _ = self.page_used.set(st.start_page + i, 0)
+            i += 1
+        }
+        let run_bytes = st.page_count * self.page_size
+        self.used_bytes -= run_bytes
+        if self.used_bytes < 0 {
+            self.used_bytes = 0
+        }
+        let _ = self.slots.set(slot_index, WxSlotMeta {
+            occupied: false,
+            start_page: 0,
+            page_count: 0,
+            generation: st.generation,
+            code_len: 0,
+        })
+        return true
+    }
+
+    /// Release the underlying OS executable mapping (idempotent; also invoked by `Drop`).
+    pub fn destroy(mut self) -> void {
+        if self.base_addr != 0 {
+            wx_platform_free(self.base_addr, self.mapped_bytes)
+            self.base_addr = 0
+            self.mapped_bytes = 0
+            self.used_bytes = 0
+        }
+    }
+}
+
+impl Drop for JitWxSlab {
+    fn drop(move mut self) -> void {
+        self.destroy()
+    }
+}
+
+/// Invoke a published W^X native Baseline JIT entry `extern "C" fn(ctx_ptr: i64) -> i64`.
+@no_suspend
+pub fn call_jit_native_entry(exec_addr: u64, ctx_ptr: i64) -> i64 {
+    let raw = unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](exec_addr)) }
+    let entry = unsafe { builtin.bitcast[extern "C" fn(i64) -> i64](raw) }
+    return unsafe { entry(ctx_ptr) }
+}

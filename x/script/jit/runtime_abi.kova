@@ -1,0 +1,227 @@
+//! Narrow, versioned Runtime ABI shared between `x.script` host code and
+//! JIT-compiled native machine code (§2.3, §2.13, §2.18).
+//!
+//! All structs crossing the native boundary are `@repr(.c)` with fixed,
+//! architecture-independent 8-byte-aligned field offsets verified at runtime
+//! by `verify_runtime_abi_layout()`.
+
+package x.script.jit
+
+import x.script.{
+    DeoptReason, NativeExitKind, NativeExitState, ScriptValue,
+    TAG_BOOL, TAG_INT, TAG_NULL, TAG_UNDEFINED,
+}
+
+pub const JIT_RUNTIME_ABI_VERSION: u32 = 1
+
+// Canonical 16-byte `ScriptValue` field offsets (Kova alignment-sorted layout,
+// verified at runtime by `verify_runtime_abi_layout()`):
+//   offset 0..8:   payload: i64
+//   offset 8..12:  aux: u32
+//   offset 12..14: extra: u16
+//   offset 14:     tag: u8
+//   offset 15:     flags: u8
+pub const SV_SIZE: i64 = 16
+pub const SV_OFF_PAYLOAD: i64 = 0
+pub const SV_OFF_META: i64 = 8
+pub const SV_OFF_AUX: i64 = 8
+pub const SV_OFF_EXTRA: i64 = 12
+pub const SV_OFF_TAG: i64 = 14
+pub const SV_OFF_FLAGS: i64 = 15
+
+/// Construct the canonical 64-bit metadata word (offset +8) for a scalar `ScriptValue`
+/// with `aux = 0, extra = 0, flags = 0` and the given `tag`.
+pub fn sv_scalar_meta_word(tag: u8) -> i64 {
+    return builtin.bitcast[i64]((tag as u64) << 48)
+}
+
+// `JitExitOut` field offsets (48 bytes total, all 8-byte aligned).
+pub const EXIT_OUT_OFF_KIND: i64 = 0
+pub const EXIT_OUT_OFF_PC: i64 = 8
+pub const EXIT_OUT_OFF_DEOPT_REASON: i64 = 16
+pub const EXIT_OUT_OFF_EXIT_ID: i64 = 24
+pub const EXIT_OUT_OFF_RET_HEADER: i64 = 32
+pub const EXIT_OUT_OFF_RET_PAYLOAD: i64 = 40
+pub const EXIT_OUT_SIZE: i64 = 48
+
+// `JitFrameCtx` field offsets (80 bytes total, all 8-byte aligned).
+pub const CTX_OFF_ABI_VERSION: i64 = 0
+pub const CTX_OFF_REGS_PTR: i64 = 8
+pub const CTX_OFF_REGS_LEN: i64 = 16
+pub const CTX_OFF_CONSTS_PTR: i64 = 24
+pub const CTX_OFF_CONSTS_LEN: i64 = 32
+pub const CTX_OFF_FUEL_PTR: i64 = 40
+pub const CTX_OFF_INTERRUPT_PTR: i64 = 48
+pub const CTX_OFF_IC_PTR: i64 = 56
+pub const CTX_OFF_REALM_PTR: i64 = 64
+pub const CTX_OFF_EXIT_OUT_PTR: i64 = 72
+pub const CTX_SIZE: i64 = 80
+
+// Numeric exit kind codes written by native code into `JitExitOut.exit_kind` and returned in X0/RAX.
+pub const ABI_EXIT_RETURN: i64 = 0
+pub const ABI_EXIT_THROW: i64 = 1
+pub const ABI_EXIT_DEOPT: i64 = 2
+pub const ABI_EXIT_SAFEPOINT: i64 = 3
+pub const ABI_EXIT_FUEL_EXHAUSTED: i64 = 4
+pub const ABI_EXIT_INTERRUPT: i64 = 5
+pub const ABI_EXIT_SUSPEND: i64 = 6
+pub const ABI_EXIT_RUNTIME_FALLBACK: i64 = 7
+
+// Numeric deopt reason codes written by native code into `JitExitOut.deopt_reason`.
+pub const ABI_DEOPT_NONE: i64 = 0
+pub const ABI_DEOPT_TYPE_GUARD: i64 = 1
+pub const ABI_DEOPT_INT32_OVERFLOW: i64 = 2
+pub const ABI_DEOPT_DIV_NON_EXACT: i64 = 3
+pub const ABI_DEOPT_UNSUPPORTED_OP: i64 = 4
+pub const ABI_DEOPT_IC_MISS: i64 = 5
+pub const ABI_DEOPT_FUEL_DEPLETED: i64 = 6
+pub const ABI_DEOPT_INTERRUPT: i64 = 7
+pub const ABI_DEOPT_FORCED: i64 = 8
+
+/// Output struct populated by compiled native code immediately prior to returning.
+@repr(.c)
+@derive(BitwiseCopy)
+pub struct JitExitOut {
+    pub exit_kind: i64,
+    pub exit_pc: i64,
+    pub deopt_reason: i64,
+    pub exit_id: i64,
+    pub ret_header: u64,
+    pub ret_payload: i64,
+}
+
+impl JitExitOut {
+    pub fn empty() -> JitExitOut {
+        return JitExitOut {
+            exit_kind: ABI_EXIT_RUNTIME_FALLBACK,
+            exit_pc: 0,
+            deopt_reason: ABI_DEOPT_NONE,
+            exit_id: 0,
+            ret_header: 0,
+            ret_payload: 0,
+        }
+    }
+
+    pub fn decode_return_value(self) -> ScriptValue {
+        let aux = (self.ret_header & 0xffffffff) as u32
+        let extra = ((self.ret_header >> 32) & 0xffff) as u16
+        let tag = ((self.ret_header >> 48) & 0xff) as u8
+        let flags = ((self.ret_header >> 56) & 0xff) as u8
+        return ScriptValue {
+            tag: tag,
+            flags: flags,
+            extra: extra,
+            aux: aux,
+            payload: self.ret_payload,
+        }
+    }
+
+    pub fn to_native_exit_state(self, remaining_fuel: i64) -> NativeExitState {
+        return NativeExitState {
+            kind: NativeExitKind.from_abi_code(self.exit_kind),
+            kbc_pc: self.exit_pc,
+            deopt_reason: DeoptReason.from_abi_code(self.deopt_reason),
+            exit_id: self.exit_id as u32,
+            return_val: self.decode_return_value(),
+            remaining_fuel: remaining_fuel,
+        }
+    }
+}
+
+/// Narrow, versioned runtime context passed as argument 0 (`X0` / `RDI` / `RCX`)
+/// to every Baseline JIT native function and OSR loop entry.
+///
+/// Supplies all Realm-specific mutable pointers (`regs_ptr`, `consts_ptr`,
+/// `fuel_ptr`, `interrupt_ptr`, `ic_ptr`, `realm_ptr`, `exit_out_ptr`) so that
+/// compiled machine code remains 100% Realm-independent.
+@repr(.c)
+@derive(BitwiseCopy)
+pub struct JitFrameCtx {
+    pub abi_version: i64,
+    pub regs_ptr: u64,
+    pub regs_len: i64,
+    pub consts_ptr: u64,
+    pub consts_len: i64,
+    pub fuel_ptr: u64,
+    pub interrupt_ptr: u64,
+    pub ic_ptr: u64,
+    pub realm_ptr: u64,
+    pub exit_out_ptr: u64,
+}
+
+impl JitFrameCtx {
+    pub fn new(
+        regs_ptr: u64,
+        regs_len: i64,
+        consts_ptr: u64,
+        consts_len: i64,
+        fuel_ptr: u64,
+        interrupt_ptr: u64,
+        ic_ptr: u64,
+        realm_ptr: u64,
+        exit_out_ptr: u64,
+    ) -> JitFrameCtx {
+        return JitFrameCtx {
+            abi_version: JIT_RUNTIME_ABI_VERSION as i64,
+            regs_ptr: regs_ptr,
+            regs_len: regs_len,
+            consts_ptr: consts_ptr,
+            consts_len: consts_len,
+            fuel_ptr: fuel_ptr,
+            interrupt_ptr: interrupt_ptr,
+            ic_ptr: ic_ptr,
+            realm_ptr: realm_ptr,
+            exit_out_ptr: exit_out_ptr,
+        }
+    }
+}
+
+/// Verify at runtime that Kova's in-memory layout for `ScriptValue`, `JitExitOut`,
+/// and `JitFrameCtx` matches the exact byte offsets assumed by emitted machine code.
+pub fn verify_runtime_abi_layout() -> bool {
+    let sv = ScriptValue { tag: TAG_INT, flags: 0x12, extra: 0x3456, aux: 0x789abcde, payload: 0x1122334455667788 }
+    let sv_base = unsafe { builtin.addr(&sv) } as i64
+    let sv_w0 = unsafe { ptr_load[i64](sv_base, 0) }
+    let sv_w1 = unsafe { ptr_load[u64](sv_base, 1) }
+    let expected_w1: u64 = 0x789abcdeu64 | (0x3456u64 << 32) | ((TAG_INT as u64) << 48) | (0x12u64 << 56)
+    if sv_w0 != 0x1122334455667788 || sv_w1 != expected_w1 {
+        return false
+    }
+
+    let arr = [ScriptValue.undefined(), ScriptValue.from_i64(42)]
+    let a_base = unsafe { builtin.addr(arr.as_slice().as_ptr()) } as i64
+    if unsafe { ptr_load[i64](a_base, 2) } != 42 ||
+        unsafe { ptr_load[u64](a_base, 3) } != ((TAG_INT as u64) << 48) {
+        return false
+    }
+
+    let mut ex = JitExitOut.empty()
+    ex.exit_kind = 11
+    ex.exit_pc = 22
+    ex.deopt_reason = 33
+    ex.exit_id = 44
+    ex.ret_header = 55
+    ex.ret_payload = 66
+    let ep = unsafe { builtin.addr(&ex) } as i64
+    if unsafe { ptr_load[i64](ep, 0) } != 11 { return false }
+    if unsafe { ptr_load[i64](ep, 1) } != 22 { return false }
+    if unsafe { ptr_load[i64](ep, 2) } != 33 { return false }
+    if unsafe { ptr_load[i64](ep, 3) } != 44 { return false }
+    if unsafe { ptr_load[u64](ep, 4) } != 55 { return false }
+    if unsafe { ptr_load[i64](ep, 5) } != 66 { return false }
+
+    let ctx = JitFrameCtx.new(101, 102, 103, 104, 105, 106, 107, 108, 109)
+    let cp = unsafe { builtin.addr(&ctx) } as i64
+    if unsafe { ptr_load[i64](cp, 0) } != (JIT_RUNTIME_ABI_VERSION as i64) { return false }
+    if unsafe { ptr_load[u64](cp, 1) } != 101 { return false }
+    if unsafe { ptr_load[i64](cp, 2) } != 102 { return false }
+    if unsafe { ptr_load[u64](cp, 3) } != 103 { return false }
+    if unsafe { ptr_load[i64](cp, 4) } != 104 { return false }
+    if unsafe { ptr_load[u64](cp, 5) } != 105 { return false }
+    if unsafe { ptr_load[u64](cp, 6) } != 106 { return false }
+    if unsafe { ptr_load[u64](cp, 7) } != 107 { return false }
+    if unsafe { ptr_load[u64](cp, 8) } != 108 { return false }
+    if unsafe { ptr_load[u64](cp, 9) } != 109 { return false }
+
+    return true
+}

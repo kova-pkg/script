@@ -1,0 +1,537 @@
+//! Realm-independent Shared Code Cache (`CodeImage` + `RealmBinding` separation, §2.13).
+//!
+//! Enforces Guardrail G6 & safe lifecycle reclamation:
+//! - `CodeImage` contains ZERO Realm pointers, ZERO Heap object addresses, ZERO
+//!   Realm-local Shape/IC pointers, and ZERO Realm-local constant addresses.
+//! - Keyed by `(unit_hash, kbc_ver, semantics_id, abi_id, entry_pc, is_osr, target_id, tier)`.
+//! - Short-lived Realms bind to an existing verified `CodeImage` via `RealmBinding`
+//!   carrying a unique non-repeatable `pin_token`, making double-unbind of copied
+//!   bindings impossible.
+//! - Enforces a strict hard byte cap (`max_bytes`) with exact LRU eviction of
+//!   unpinned images, frees evicted buffers, reuses retired vector slots, and
+//!   tracks every retired/duplicate W^X slab slot for zero-leak reclamation.
+
+package x.script
+
+import deopt
+import opcode
+import osr
+import stackmap
+import value
+import std.collections.{Vec}
+
+pub const CODE_CACHE_DEFAULT_MAX_BYTES: i64 = 4 * 1024 * 1024
+pub const CODE_CACHE_KBC_VER_V1: u32 = 1
+pub const CODE_CACHE_ABI_VER_V1: u32 = 1
+
+pub const TARGET_ID_AARCH64_DARWIN: u32 = 1
+pub const TARGET_ID_AARCH64_LINUX: u32 = 2
+pub const TARGET_ID_X86_64_LINUX: u32 = 3
+pub const TARGET_ID_X86_64_WINDOWS: u32 = 4
+
+/// Canonical lookup key for realm-independent compiled code images (§2.13.2).
+@derive(BitwiseCopy)
+pub struct CodeCacheKey {
+    pub unit_hash: u64,
+    pub kbc_ver: u32,
+    pub semantics_id: u64,
+    pub abi_id: u32,
+    pub entry_pc: i64,
+    pub is_osr: bool,
+    pub target_id: u32,
+    pub tier: u8,
+}
+
+impl PartialEq for CodeCacheKey {
+    @no_suspend
+    pub fn eq(self, other: CodeCacheKey) -> bool {
+        return self.unit_hash == other.unit_hash &&
+            self.kbc_ver == other.kbc_ver &&
+            self.semantics_id == other.semantics_id &&
+            self.abi_id == other.abi_id &&
+            self.entry_pc == other.entry_pc &&
+            self.is_osr == other.is_osr &&
+            self.target_id == other.target_id &&
+            self.tier == other.tier
+    }
+}
+impl Eq for CodeCacheKey {}
+
+impl CodeCacheKey {
+    pub fn new(
+        unit_hash: u64,
+        kbc_ver: u32,
+        semantics_id: u64,
+        abi_id: u32,
+        entry_pc: i64,
+        is_osr: bool,
+        target_id: u32,
+        tier: u8,
+    ) -> CodeCacheKey {
+        return CodeCacheKey {
+            unit_hash: unit_hash,
+            kbc_ver: kbc_ver,
+            semantics_id: semantics_id,
+            abi_id: abi_id,
+            entry_pc: entry_pc,
+            is_osr: is_osr,
+            target_id: target_id,
+            tier: tier,
+        }
+    }
+}
+
+fn fnv1a_mix_u64(hash: u64, word: u64) -> u64 {
+    let mut h = hash
+    let mut shift: u64 = 0
+    while shift < 64 {
+        let b = (word >> shift) & 0xff
+        h = (h ^ b).wrapping_mul(1099511628211)
+        shift += 8
+    }
+    return h
+}
+
+/// Deterministic FNV-1a 64-bit hash over a verified `CompiledFunc` and its scalar
+/// constant descriptors (strictly Realm-independent — hashes values, never pointers).
+pub fn compute_func_unit_hash(func: CompiledFunc, constants: []ScriptValue) -> u64 {
+    let mut h: u64 = 14695981039346656037
+    h = fnv1a_mix_u64(h, func.param_count as u64)
+    h = fnv1a_mix_u64(h, func.reg_count as u64)
+    h = fnv1a_mix_u64(h, func.ic_count as u64)
+    h = fnv1a_mix_u64(h, if func.is_arrow { 1 } else { 0 })
+    h = fnv1a_mix_u64(h, if func.is_async { 2 } else { 0 })
+    h = fnv1a_mix_u64(h, if func.is_generator { 4 } else { 0 })
+    let code = func.code.as_slice()
+    h = fnv1a_mix_u64(h, code.len() as u64)
+    let mut i: i64 = 0
+    while i < code.len() {
+        let ins = code[i]
+        let packed: u64 = (ins.op as u64) |
+            ((ins.flags as u64) << 8) |
+            ((ins.a as u64) << 16) |
+            ((ins.b as u64) << 32) |
+            ((ins.c as u64) << 48)
+        h = fnv1a_mix_u64(h, packed)
+        h = fnv1a_mix_u64(h, builtin.bitcast[u64](ins.imm))
+        i += 1
+    }
+    h = fnv1a_mix_u64(h, constants.len() as u64)
+    i = 0
+    while i < constants.len() {
+        let cv = constants[i]
+        let hdr: u64 = (cv.tag as u64) | ((cv.flags as u64) << 8) | ((cv.extra as u64) << 16) | ((cv.aux as u64) << 32)
+        h = fnv1a_mix_u64(h, hdr)
+        h = fnv1a_mix_u64(h, builtin.bitcast[u64](cv.payload))
+        i += 1
+    }
+    if h == 0 {
+        return 1
+    }
+    return h
+}
+
+/// Deterministic FNV-1a 64-bit integrity digest over finalized machine code bytes.
+pub fn compute_code_digest(bytes: []u8) -> u64 {
+    let mut h: u64 = 14695981039346656037
+    let mut i: i64 = 0
+    while i < bytes.len() {
+        h = (h ^ (bytes[i] as u64)).wrapping_mul(1099511628211)
+        i += 1
+    }
+    if h == 0 {
+        return 1
+    }
+    return h
+}
+
+/// Opaque W^X publication handle recorded when a `CodeImage` is evicted, retired,
+/// or superseded by a duplicate key, so the owning `JitWxSlab` can reclaim pages.
+@derive(BitwiseCopy)
+pub struct RetiredExecSlot {
+    pub image_id: u64,
+    pub slab_id: u64,
+    pub slot_index: i64,
+    pub generation: u64,
+    pub exec_addr: u64,
+    pub exec_len: i64,
+}
+
+/// Immutable, Realm-independent compiled code artifact with attached recovery metadata.
+pub struct CodeImage {
+    pub image_id: u64,
+    pub key: CodeCacheKey,
+    pub code_bytes: Vec[u8],
+    pub code_digest: u64,
+    pub exec_addr: u64,
+    pub exec_len: i64,
+    pub exec_slab_id: u64,
+    pub exec_slot_index: i64,
+    pub exec_generation: u64,
+    pub pc_map: PcMap,
+    pub stack_maps: StackMapTable,
+    pub deopt_exits: Vec[DeoptExitDesc],
+    pub osr_plan: Option[OsrEntryPlan],
+    pub total_charged_bytes: i64,
+    pub last_used_tick: u64,
+    pub active_pins: i64,
+    pub active_pin_tokens: Vec[u64],
+    pub hit_count: u64,
+    pub retired: bool,
+    /// Guardrail G6 invariant: MUST always be `false` for shared cache admission.
+    pub contains_realm_pointers: bool,
+}
+
+impl CodeImage {
+    pub fn compute_metadata_bytes(self) -> i64 {
+        let mut total = self.pc_map.metadata_bytes() + self.stack_maps.metadata_bytes()
+        let exits = self.deopt_exits.as_slice()
+        let mut i: i64 = 0
+        while i < exits.len() {
+            total += exits[i].metadata_bytes()
+            i += 1
+        }
+        if let Some(plan) = self.osr_plan {
+            total += plan.metadata_bytes()
+        }
+        return total
+    }
+
+    pub fn lookup_deopt_exit(self, exit_id: u32) -> Option[i64] {
+        let exits = self.deopt_exits.as_slice()
+        let mut i: i64 = 0
+        while i < exits.len() {
+            if exits[i].exit_id == exit_id {
+                return Some(i)
+            }
+            i += 1
+        }
+        return None
+    }
+}
+
+/// Realm-private mutable runtime binding connecting a specific `Realm` to a
+/// shared immutable `CodeImage` with zero cross-Realm pointer sharing and a
+/// unique `pin_token` preventing double-unbind.
+@derive(BitwiseCopy)
+pub struct RealmBinding {
+    pub realm_id: u64,
+    pub image_id: u64,
+    pub pin_token: u64,
+    pub code_digest: u64,
+    pub exec_addr: u64,
+    pub entry_pc: i64,
+    pub is_osr: bool,
+    pub consts_ptr: u64,
+    pub consts_len: i64,
+    pub ic_ptr: u64,
+    pub ic_len: i64,
+    pub fuel_ptr: u64,
+    pub interrupt_ptr: u64,
+    pub realm_ptr: u64,
+    pub bound_version: u64,
+}
+
+/// Process- or service-level shared code cache with exact LRU eviction, retired-slot
+/// reuse, unique pin-token tracking, and hard byte cap.
+pub struct SharedCodeCache {
+    pub max_bytes: i64,
+    pub used_bytes: i64,
+    pub next_image_id: u64,
+    pub next_pin_token: u64,
+    pub clock_tick: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub rejections: u64,
+    pub entries: Vec[CodeImage],
+    pub retired_slots: Vec[RetiredExecSlot],
+}
+
+impl SharedCodeCache {
+    pub fn new(max_bytes: i64) -> SharedCodeCache {
+        let cap = if max_bytes < 0 { 0 } else { max_bytes }
+        return SharedCodeCache {
+            max_bytes: cap,
+            used_bytes: 0,
+            next_image_id: 1,
+            next_pin_token: 1,
+            clock_tick: 1,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            rejections: 0,
+            entries: Vec[CodeImage].new(),
+            retired_slots: Vec[RetiredExecSlot].new(),
+        }
+    }
+
+    pub fn len(self) -> i64 {
+        return self.entries.len()
+    }
+
+    pub fn lookup(mut self, key: CodeCacheKey) -> Option[i64] {
+        let n = self.entries.len()
+        let mut i: i64 = 0
+        while i < n {
+            if !self.entries.as_slice()[i].retired && self.entries.as_slice()[i].key == key {
+                self.clock_tick += 1
+                self.entries.as_mut_slice()[i].last_used_tick = self.clock_tick
+                self.entries.as_mut_slice()[i].hit_count += 1
+                self.hits += 1
+                return Some(i)
+            }
+            i += 1
+        }
+        self.misses += 1
+        return None
+    }
+
+    fn find_lru_unpinned_victim(self) -> Option[i64] {
+        let slice = self.entries.as_slice()
+        let mut best_idx: i64 = -1
+        let mut best_tick: u64 = 18446744073709551615
+        let mut i: i64 = 0
+        while i < slice.len() {
+            if !slice[i].retired && slice[i].active_pins == 0 && slice[i].last_used_tick < best_tick {
+                best_tick = slice[i].last_used_tick
+                best_idx = i
+            }
+            i += 1
+        }
+        if best_idx < 0 {
+            return None
+        }
+        return Some(best_idx)
+    }
+
+    fn find_retired_slot(self) -> Option[i64] {
+        let slice = self.entries.as_slice()
+        let mut i: i64 = 0
+        while i < slice.len() {
+            if slice[i].retired && slice[i].active_pins == 0 {
+                return Some(i)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    fn evict_entry_at(mut self, idx: i64) -> void {
+        let charged = self.entries.as_slice()[idx].total_charged_bytes
+        let exec_addr = self.entries.as_slice()[idx].exec_addr
+        let image_id = self.entries.as_slice()[idx].image_id
+        let slab_id = self.entries.as_slice()[idx].exec_slab_id
+        let slot_index = self.entries.as_slice()[idx].exec_slot_index
+        let generation = self.entries.as_slice()[idx].exec_generation
+        let exec_len = self.entries.as_slice()[idx].exec_len
+        self.used_bytes -= charged
+        if self.used_bytes < 0 {
+            self.used_bytes = 0
+        }
+        if exec_addr != 0 {
+            self.retired_slots.push(RetiredExecSlot {
+                image_id: image_id,
+                slab_id: slab_id,
+                slot_index: slot_index,
+                generation: generation,
+                exec_addr: exec_addr,
+                exec_len: exec_len,
+            })
+        }
+        // Release retained code & metadata vectors immediately upon eviction.
+        self.entries.as_mut_slice()[idx].code_bytes.truncate(0)
+        self.entries.as_mut_slice()[idx].pc_map.entries.truncate(0)
+        self.entries.as_mut_slice()[idx].stack_maps.maps.truncate(0)
+        self.entries.as_mut_slice()[idx].deopt_exits.truncate(0)
+        self.entries.as_mut_slice()[idx].active_pin_tokens.truncate(0)
+        self.entries.as_mut_slice()[idx].osr_plan = None
+        self.entries.as_mut_slice()[idx].retired = true
+        self.entries.as_mut_slice()[idx].exec_addr = 0
+        self.entries.as_mut_slice()[idx].exec_len = 0
+        self.entries.as_mut_slice()[idx].total_charged_bytes = 0
+        self.evictions += 1
+    }
+
+    /// Admit a verified, Realm-independent `CodeImage` into the shared cache.
+    /// Evicts unpinned LRU entries if needed to stay strictly within `max_bytes`.
+    /// If an active entry with the identical key already exists, records any
+    /// duplicate W^X publication slot in `retired_slots` so callers reclaim it.
+    pub fn insert(mut self, move in_img: CodeImage) -> Result[i64, String] {
+        let mut img = move in_img
+        if img.contains_realm_pointers {
+            self.rejections += 1
+            return Err("G6 violation: CodeImage must not contain Realm-private pointers")
+        }
+        if img.code_bytes.len() <= 0 {
+            self.rejections += 1
+            return Err("cannot admit empty CodeImage")
+        }
+        let charge = img.total_charged_bytes
+        if charge <= 0 || charge > self.max_bytes {
+            self.rejections += 1
+            return Err("CodeImage exceeds SharedCodeCache hard byte cap")
+        }
+
+        // Check if an identical active key already exists; reuse its entry and
+        // enqueue the redundant incoming W^X slot for immediate reclamation.
+        let mut existing: i64 = -1
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            if !self.entries.as_slice()[i].retired && self.entries.as_slice()[i].key == img.key {
+                existing = i
+                break
+            }
+            i += 1
+        }
+        if existing >= 0 {
+            if img.exec_addr != 0 {
+                self.retired_slots.push(RetiredExecSlot {
+                    image_id: img.image_id,
+                    slab_id: img.exec_slab_id,
+                    slot_index: img.exec_slot_index,
+                    generation: img.exec_generation,
+                    exec_addr: img.exec_addr,
+                    exec_len: img.exec_len,
+                })
+            }
+            self.clock_tick += 1
+            self.entries.as_mut_slice()[existing].last_used_tick = self.clock_tick
+            return Ok(existing)
+        }
+
+        // Evict unpinned LRU entries until hard byte cap is satisfied.
+        while self.used_bytes + charge > self.max_bytes {
+            let Some(victim) = self.find_lru_unpinned_victim() else {
+                self.rejections += 1
+                return Err("SharedCodeCache full with all entries pinned")
+            }
+            self.evict_entry_at(victim)
+        }
+
+        self.clock_tick += 1
+        let id = self.next_image_id
+        self.next_image_id += 1
+        img.image_id = id
+        img.last_used_tick = self.clock_tick
+        img.retired = false
+        img.active_pins = 0
+        img.active_pin_tokens.truncate(0)
+        self.used_bytes += charge
+
+        // Reuse an existing retired vector slot when available to prevent unbounded growth.
+        if let Some(reuse_idx) = self.find_retired_slot() {
+            let _ = self.entries.set(reuse_idx, move img)
+            return Ok(reuse_idx)
+        }
+        let idx = self.entries.len()
+        self.entries.push(move img)
+        return Ok(idx)
+    }
+
+    /// Pin an immutable shared `CodeImage` with a unique `pin_token` and create
+    /// a Realm-local `RealmBinding`.
+    pub fn bind_for_realm(
+        mut self,
+        entry_idx: i64,
+        realm_id: u64,
+        consts_ptr: u64,
+        consts_len: i64,
+        ic_ptr: u64,
+        ic_len: i64,
+        fuel_ptr: u64,
+        interrupt_ptr: u64,
+        realm_ptr: u64,
+    ) -> Option[RealmBinding] {
+        if entry_idx < 0 || entry_idx >= self.entries.len() {
+            return None
+        }
+        if self.entries.as_slice()[entry_idx].retired {
+            return None
+        }
+        self.clock_tick += 1
+        let pin_token = self.next_pin_token
+        self.next_pin_token += 1
+        self.entries.as_mut_slice()[entry_idx].active_pins += 1
+        self.entries.as_mut_slice()[entry_idx].active_pin_tokens.push(pin_token)
+        self.entries.as_mut_slice()[entry_idx].last_used_tick = self.clock_tick
+        let image_id = self.entries.as_slice()[entry_idx].image_id
+        let code_digest = self.entries.as_slice()[entry_idx].code_digest
+        let exec_addr = self.entries.as_slice()[entry_idx].exec_addr
+        let entry_pc = self.entries.as_slice()[entry_idx].key.entry_pc
+        let is_osr = self.entries.as_slice()[entry_idx].key.is_osr
+        return Some(RealmBinding {
+            realm_id: realm_id,
+            image_id: image_id,
+            pin_token: pin_token,
+            code_digest: code_digest,
+            exec_addr: exec_addr,
+            entry_pc: entry_pc,
+            is_osr: is_osr,
+            consts_ptr: consts_ptr,
+            consts_len: consts_len,
+            ic_ptr: ic_ptr,
+            ic_len: ic_len,
+            fuel_ptr: fuel_ptr,
+            interrupt_ptr: interrupt_ptr,
+            realm_ptr: realm_ptr,
+            bound_version: self.clock_tick,
+        })
+    }
+
+    /// Release a Realm's active pin using its unique `pin_token`.
+    /// Calling `unbind_for_realm` twice on a copied `RealmBinding` safely returns `false`
+    /// without decrementing another Realm's pin!
+    pub fn unbind_for_realm(mut self, binding: RealmBinding) -> bool {
+        if binding.pin_token == 0 {
+            return false
+        }
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            if !self.entries.as_slice()[i].retired && self.entries.as_slice()[i].image_id == binding.image_id {
+                let n_toks = self.entries.as_slice()[i].active_pin_tokens.len()
+                let mut ti: i64 = 0
+                while ti < n_toks {
+                    if self.entries.as_slice()[i].active_pin_tokens.iter_get(ti) == binding.pin_token {
+                        // Swap-remove matched token.
+                        let last = self.entries.as_slice()[i].active_pin_tokens.iter_get(n_toks - 1)
+                        let _ = self.entries.as_mut_slice()[i].active_pin_tokens.set(ti, last)
+                        let _ = self.entries.as_mut_slice()[i].active_pin_tokens.pop()
+                        let pins = self.entries.as_slice()[i].active_pins
+                        if pins > 0 {
+                            self.entries.as_mut_slice()[i].active_pins = pins - 1
+                        }
+                        return true
+                    }
+                    ti += 1
+                }
+                return false
+            }
+            i += 1
+        }
+        return false
+    }
+
+    pub fn take_retired_slots(mut self) -> Vec[RetiredExecSlot] {
+        let mut out = Vec[RetiredExecSlot].with_capacity(self.retired_slots.len())
+        let mut i: i64 = 0
+        while i < self.retired_slots.len() {
+            out.push(self.retired_slots.iter_get(i))
+            i += 1
+        }
+        self.retired_slots.truncate(0)
+        return move out
+    }
+
+    /// Retire all unpinned entries and return every retired executable slot for reclamation.
+    pub fn retire_all(mut self) -> Vec[RetiredExecSlot] {
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            if !self.entries.as_slice()[i].retired && self.entries.as_slice()[i].active_pins == 0 {
+                self.evict_entry_at(i)
+            }
+            i += 1
+        }
+        return self.take_retired_slots()
+    }
+}
