@@ -1,0 +1,379 @@
+//! Graal-style `AssumptionRegistry` and monotonic `AssumptionCell` tokens (§2.10).
+//!
+//! Tracks stability assumptions over globals, prototypes, builtins, shapes, and
+//! array representations. Each cell transitions monotonically `valid -> invalidated`
+//! with an epoch stamp; hot paths validate in O(1) via cell lookup or category
+//! epoch comparison, while mutations invalidate registered cells and collect
+//! affected `DispatchPlan` indices for lazy re-validation / de-specialization.
+
+package x.script
+
+import std.collections.{Vec}
+
+// ============================================================================
+// AssumptionKind: canonical dependency classes (§2.10.1)
+// ============================================================================
+
+pub enum AssumptionKind {
+    ShapeLayoutStable,
+    PrototypeChainStable,
+    GlobalBindingStable,
+    BuiltinIdentityStable,
+    CallTargetStable,
+    LangSemanticsStable,
+    ArrayRepresentationStable,
+}
+
+@no_suspend
+fn assumption_kind_ord(kind: AssumptionKind) -> i64 {
+    return match kind {
+        AssumptionKind.ShapeLayoutStable => 0,
+        AssumptionKind.PrototypeChainStable => 1,
+        AssumptionKind.GlobalBindingStable => 2,
+        AssumptionKind.BuiltinIdentityStable => 3,
+        AssumptionKind.CallTargetStable => 4,
+        AssumptionKind.LangSemanticsStable => 5,
+        AssumptionKind.ArrayRepresentationStable => 6,
+    }
+}
+
+impl PartialEq for AssumptionKind {
+    @no_suspend
+    pub fn eq(self, other: AssumptionKind) -> bool {
+        return assumption_kind_ord(self) == assumption_kind_ord(other)
+    }
+}
+
+impl Eq for AssumptionKind {}
+
+impl AssumptionKind {
+    @no_suspend
+    pub fn to_u8(self) -> u8 {
+        return assumption_kind_ord(self) as u8
+    }
+}
+
+pub const ASSUMP_SHAPE_LAYOUT: u8 = 0
+pub const ASSUMP_PROTOTYPE_CHAIN: u8 = 1
+pub const ASSUMP_GLOBAL_BINDING: u8 = 2
+pub const ASSUMP_BUILTIN_IDENTITY: u8 = 3
+pub const ASSUMP_CALL_TARGET: u8 = 4
+pub const ASSUMP_LANG_SEMANTICS: u8 = 5
+pub const ASSUMP_ARRAY_REPR: u8 = 6
+
+// ============================================================================
+// AssumptionCell: monotonic valid -> invalidated epoch token
+// ============================================================================
+
+@derive(BitwiseCopy)
+pub struct AssumptionCell {
+    pub id: u32,
+    pub kind: u8,
+    pub valid: bool,
+    pub target_id: i64,
+    pub created_epoch: u64,
+    pub invalidated_epoch: u64,
+    pub dependent_count: u32,
+}
+
+impl AssumptionCell {
+    @no_suspend
+    pub fn is_valid(self) -> bool {
+        return self.valid
+    }
+}
+
+/// Registered dependent listener linking an `AssumptionCell` to a unit/plan.
+@derive(BitwiseCopy)
+pub struct AssumptionDependent {
+    pub cell_id: u32,
+    pub mod_idx: u32,
+    pub func_idx: u32,
+    pub plan_idx: i32,
+    pub notified: bool,
+}
+
+// ============================================================================
+// AssumptionRegistry: zero-cold-alloc registry with O(1) epoch checks
+// ============================================================================
+
+pub struct AssumptionRegistry {
+    pub global_epoch: u64,
+    pub shape_epoch: u64,
+    pub prototype_epoch: u64,
+    pub global_binding_epoch: u64,
+    pub builtin_epoch: u64,
+    pub array_epoch: u64,
+    pub total_invalidations: i64,
+    pub cells: Vec[AssumptionCell],
+    pub dependents: Vec[AssumptionDependent],
+    pub invalidated_plans: Vec[i32],
+}
+
+impl AssumptionRegistry {
+    /// Zero heap allocations on creation (`with_capacity(0)` for all Vecs).
+    pub fn create() -> AssumptionRegistry {
+        return AssumptionRegistry {
+            global_epoch: 1,
+            shape_epoch: 1,
+            prototype_epoch: 1,
+            global_binding_epoch: 1,
+            builtin_epoch: 1,
+            array_epoch: 1,
+            total_invalidations: 0,
+            cells: Vec[AssumptionCell].with_capacity(0),
+            dependents: Vec[AssumptionDependent].with_capacity(0),
+            invalidated_plans: Vec[i32].with_capacity(0),
+        }
+    }
+
+    @no_suspend
+    pub fn cell_count(self) -> i64 {
+        return self.cells.len()
+    }
+
+    @no_suspend
+    pub fn current_epoch(self) -> u64 {
+        return self.global_epoch
+    }
+
+    @no_suspend
+    pub fn category_epoch(self, kind: AssumptionKind) -> u64 {
+        let k = kind.to_u8()
+        if k == ASSUMP_SHAPE_LAYOUT { return self.shape_epoch }
+        if k == ASSUMP_PROTOTYPE_CHAIN { return self.prototype_epoch }
+        if k == ASSUMP_GLOBAL_BINDING { return self.global_binding_epoch }
+        if k == ASSUMP_BUILTIN_IDENTITY { return self.builtin_epoch }
+        if k == ASSUMP_ARRAY_REPR { return self.array_epoch }
+        return self.global_epoch
+    }
+
+    /// O(1) category epoch check.
+    @no_suspend
+    pub fn is_epoch_valid(self, kind: AssumptionKind, expected_epoch: u64) -> bool {
+        return self.category_epoch(kind) == expected_epoch
+    }
+
+    /// O(1) monotonic cell validity check.
+    @no_suspend
+    pub fn is_valid(self, cell_id: u32) -> bool {
+        let idx = cell_id as i64
+        if idx < 0 || idx >= self.cells.len() {
+            return false
+        }
+        return self.cells.as_slice()[idx].valid
+    }
+
+    @no_suspend
+    pub fn get_cell(self, cell_id: u32) -> Option[AssumptionCell] {
+        let idx = cell_id as i64
+        if idx < 0 || idx >= self.cells.len() {
+            return None
+        }
+        return Some(self.cells.iter_get(idx))
+    }
+
+    /// Create a fresh valid `AssumptionCell` stamped with the current epoch.
+    pub fn create_cell(mut self, kind: AssumptionKind, target_id: i64) -> u32 {
+        let id = self.cells.len() as u32
+        self.cells.push(AssumptionCell {
+            id: id,
+            kind: kind.to_u8(),
+            valid: true,
+            target_id: target_id,
+            created_epoch: self.global_epoch,
+            invalidated_epoch: 0,
+            dependent_count: 0,
+        })
+        return id
+    }
+
+    /// Find an existing still-valid cell for `(kind, target_id)` or create one.
+    pub fn get_or_create(mut self, kind: AssumptionKind, target_id: i64) -> u32 {
+        let k = kind.to_u8()
+        let cells = self.cells.as_slice()
+        let mut i = 0
+        while i < cells.len() {
+            let c = cells[i]
+            if c.valid && c.kind == k && c.target_id == target_id {
+                return c.id
+            }
+            i += 1
+        }
+        return self.create_cell(kind, target_id)
+    }
+
+    pub fn get_or_create_global(mut self, atom_id: u32) -> u32 {
+        return self.get_or_create(AssumptionKind.GlobalBindingStable, atom_id as i64)
+    }
+
+    pub fn get_or_create_prototype(mut self, proto_obj_id: i64) -> u32 {
+        return self.get_or_create(AssumptionKind.PrototypeChainStable, proto_obj_id)
+    }
+
+    pub fn get_or_create_shape(mut self, shape_id: u32) -> u32 {
+        return self.get_or_create(AssumptionKind.ShapeLayoutStable, shape_id as i64)
+    }
+
+    pub fn get_or_create_builtin(mut self, builtin_id: i64) -> u32 {
+        return self.get_or_create(AssumptionKind.BuiltinIdentityStable, builtin_id)
+    }
+
+    /// Register a dependent compiled/quickened plan on an assumption cell.
+    /// Returns `false` if the cell is already invalidated (caller must not assume it).
+    pub fn register_dependent(mut self, cell_id: u32, mod_idx: u32, func_idx: u32, plan_idx: i32) -> bool {
+        let idx = cell_id as i64
+        if idx < 0 || idx >= self.cells.len() {
+            return false
+        }
+        if !self.cells.as_slice()[idx].valid {
+            return false
+        }
+        let deps = self.dependents.as_slice()
+        let mut i = 0
+        while i < deps.len() {
+            let d = deps[i]
+            if d.cell_id == cell_id && d.mod_idx == mod_idx && d.func_idx == func_idx && d.plan_idx == plan_idx && !d.notified {
+                return true
+            }
+            i += 1
+        }
+        self.dependents.push(AssumptionDependent {
+            cell_id: cell_id,
+            mod_idx: mod_idx,
+            func_idx: func_idx,
+            plan_idx: plan_idx,
+            notified: false,
+        })
+        self.cells.as_mut_slice()[idx].dependent_count += 1
+        return true
+    }
+
+    @no_suspend
+    fn bump_category_epoch(mut self, kind_u8: u8) -> void {
+        self.global_epoch += 1
+        if kind_u8 == ASSUMP_SHAPE_LAYOUT {
+            self.shape_epoch += 1
+        } else if kind_u8 == ASSUMP_PROTOTYPE_CHAIN {
+            self.prototype_epoch += 1
+        } else if kind_u8 == ASSUMP_GLOBAL_BINDING {
+            self.global_binding_epoch += 1
+        } else if kind_u8 == ASSUMP_BUILTIN_IDENTITY {
+            self.builtin_epoch += 1
+        } else if kind_u8 == ASSUMP_ARRAY_REPR {
+            self.array_epoch += 1
+        }
+    }
+
+    /// Monotonically invalidate `cell_id` (`valid -> false`), bump epochs,
+    /// and mark all registered dependent plans for invalidation.
+    /// Returns the number of newly notified dependents.
+    pub fn invalidate_cell(mut self, cell_id: u32) -> u32 {
+        let idx = cell_id as i64
+        if idx < 0 || idx >= self.cells.len() {
+            return 0
+        }
+        if !self.cells.as_slice()[idx].valid {
+            return 0
+        }
+        let kind_u8 = self.cells.as_slice()[idx].kind
+        self.bump_category_epoch(kind_u8)
+        let cur_epoch = self.global_epoch
+        self.cells.as_mut_slice()[idx].valid = false
+        self.cells.as_mut_slice()[idx].invalidated_epoch = cur_epoch
+        self.total_invalidations += 1
+
+        let mut notified: u32 = 0
+        let dlen = self.dependents.len()
+        let mut i = 0
+        while i < dlen {
+            let d = self.dependents.iter_get(i)
+            if d.cell_id == cell_id && !d.notified {
+                self.dependents.as_mut_slice()[i].notified = true
+                if d.plan_idx >= 0 {
+                    self.invalidated_plans.push(d.plan_idx)
+                }
+                notified += 1
+            }
+            i += 1
+        }
+        return notified
+    }
+
+    /// Invalidate all valid cells matching `(kind_u8, target_id)` or wildcard (`target_id == -1`).
+    fn invalidate_matching(mut self, kind_u8: u8, target_id: i64) -> u32 {
+        let clen = self.cells.len()
+        if clen == 0 {
+            self.bump_category_epoch(kind_u8)
+            return 0
+        }
+        let mut invalidated_any = false
+        let mut notified: u32 = 0
+        let mut i = 0
+        while i < clen {
+            let c = self.cells.iter_get(i)
+            if c.valid && c.kind == kind_u8 && (c.target_id == target_id || c.target_id == -1 || target_id == -1) {
+                invalidated_any = true
+                notified += self.invalidate_cell(c.id)
+            }
+            i += 1
+        }
+        if !invalidated_any {
+            self.bump_category_epoch(kind_u8)
+        }
+        return notified
+    }
+
+    /// Hook: global binding defined or mutated (`OP_DEF_GLOBAL`, `OP_SET_GLOBAL`, `globalThis` mutation).
+    pub fn on_global_mutated(mut self, atom_id: u32) -> u32 {
+        return self.invalidate_matching(ASSUMP_GLOBAL_BINDING, atom_id as i64)
+    }
+
+    /// Hook: prototype chain link or prototype object property mutated.
+    pub fn on_prototype_mutated(mut self, proto_obj_id: i64) -> u32 {
+        return self.invalidate_matching(ASSUMP_PROTOTYPE_CHAIN, proto_obj_id)
+    }
+
+    /// Hook: shape attributes/properties/layout mutated.
+    pub fn on_shape_mutated(mut self, shape_id: u32) -> u32 {
+        return self.invalidate_matching(ASSUMP_SHAPE_LAYOUT, shape_id as i64)
+    }
+
+    /// Hook: builtin binding or prototype identity replaced.
+    pub fn on_builtin_mutated(mut self, builtin_id: i64) -> u32 {
+        return self.invalidate_matching(ASSUMP_BUILTIN_IDENTITY, builtin_id)
+    }
+
+    /// Hook: array representation changed (e.g. holey / dictionary / length shrink).
+    pub fn on_array_representation_mutated(mut self, arr_obj_id: i64) -> u32 {
+        return self.invalidate_matching(ASSUMP_ARRAY_REPR, arr_obj_id)
+    }
+
+    /// Synchronize with `ShapeTable` mutation/prototype epochs (catches mutations
+    /// initiated inside `heap.kova` or `semantics.kova`).
+    pub fn sync_shape_table_epochs(mut self, shape_proto_epoch: u64, shape_mut_epoch: u64) -> u32 {
+        let mut notified: u32 = 0
+        if shape_proto_epoch > self.prototype_epoch {
+            notified += self.invalidate_matching(ASSUMP_PROTOTYPE_CHAIN, -1)
+            if shape_proto_epoch > self.prototype_epoch {
+                self.prototype_epoch = shape_proto_epoch
+            }
+        }
+        if shape_mut_epoch > self.shape_epoch {
+            notified += self.invalidate_matching(ASSUMP_SHAPE_LAYOUT, -1)
+            if shape_mut_epoch > self.shape_epoch {
+                self.shape_epoch = shape_mut_epoch
+            }
+        }
+        return notified
+    }
+
+    @no_suspend
+    pub fn has_pending_plan_invalidations(self) -> bool {
+        return self.invalidated_plans.len() > 0
+    }
+
+    pub fn pop_invalidated_plan(mut self) -> Option[i32] {
+        return self.invalidated_plans.pop()
+    }
+}

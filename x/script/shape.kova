@@ -21,6 +21,276 @@ pub struct ShapeProp {
 
 pub const SHAPE_STAT_ALLOCS: i64 = 0
 pub const SHAPE_STAT_TRANSITIONS: i64 = 1
+pub const SHAPE_STAT_PROTO_EPOCH: i64 = 2
+pub const SHAPE_STAT_MUTATION_EPOCH: i64 = 3
+
+// ============================================================================
+// 4-Way Polymorphic Inline Cache (`ShapePic`) & Bounded `MegamorphicPropCache`
+// ============================================================================
+
+pub const PIC_STATE_UNINIT: u8 = 0
+pub const PIC_STATE_MONO: u8 = 1
+pub const PIC_STATE_POLY: u8 = 2
+pub const PIC_STATE_MEGA: u8 = 3
+pub const PIC_MAX_ENTRIES: u8 = 4
+
+pub const PIC_KIND_OWN_DATA: u8 = 0
+pub const PIC_KIND_PROTO_DATA: u8 = 1
+
+@derive(BitwiseCopy)
+pub struct PicEntry {
+    pub shape_id: i32,
+    pub slot: i32,
+    pub holder_obj: i32,
+    pub holder_shape: i32,
+    pub kind: u8,
+    pub attrs: u8,
+}
+
+impl PicEntry {
+    @no_suspend
+    pub fn empty() -> PicEntry {
+        return PicEntry {
+            shape_id: -1,
+            slot: -1,
+            holder_obj: -1,
+            holder_shape: -1,
+            kind: PIC_KIND_OWN_DATA,
+            attrs: 0,
+        }
+    }
+}
+
+/// Inline 4-way PIC: `Uninitialized -> Monomorphic -> Polymorphic(2..4) -> Megamorphic`.
+/// Zero nested heap allocations (`@derive(BitwiseCopy)`).
+@derive(BitwiseCopy)
+pub struct ShapePic {
+    pub state: u8,
+    pub count: u8,
+    pub proto_epoch: u64,
+    pub hits: u32,
+    pub misses: u32,
+    pub e0: PicEntry,
+    pub e1: PicEntry,
+    pub e2: PicEntry,
+    pub e3: PicEntry,
+}
+
+impl ShapePic {
+    @no_suspend
+    pub fn uninitialized() -> ShapePic {
+        let z = PicEntry.empty()
+        return ShapePic {
+            state: PIC_STATE_UNINIT,
+            count: 0,
+            proto_epoch: 0,
+            hits: 0,
+            misses: 0,
+            e0: z,
+            e1: z,
+            e2: z,
+            e3: z,
+        }
+    }
+
+    /// Fast O(1) own-data lookup across up to 4 polymorphic entries.
+    /// Returns slot index `>= 0` on hit, or `-1` on miss.
+    @no_suspend
+    pub fn lookup_own(self, shape_id: u32) -> i32 {
+        let sid = shape_id as i32
+        let cnt = self.count
+        if cnt == 0 || self.state == PIC_STATE_MEGA {
+            return -1
+        }
+        if self.e0.shape_id == sid && self.e0.kind == PIC_KIND_OWN_DATA {
+            return self.e0.slot
+        }
+        if cnt >= 2 && self.e1.shape_id == sid && self.e1.kind == PIC_KIND_OWN_DATA {
+            return self.e1.slot
+        }
+        if cnt >= 3 && self.e2.shape_id == sid && self.e2.kind == PIC_KIND_OWN_DATA {
+            return self.e2.slot
+        }
+        if cnt >= 4 && self.e3.shape_id == sid && self.e3.kind == PIC_KIND_OWN_DATA {
+            return self.e3.slot
+        }
+        return -1
+    }
+
+    /// Lookup any matching PIC entry (own or prototype-guarded) for `shape_id`.
+    @no_suspend
+    pub fn lookup_entry(self, shape_id: u32) -> Option[PicEntry] {
+        let sid = shape_id as i32
+        let cnt = self.count
+        if cnt == 0 || self.state == PIC_STATE_MEGA {
+            return None
+        }
+        if self.e0.shape_id == sid { return Some(self.e0) }
+        if cnt >= 2 && self.e1.shape_id == sid { return Some(self.e1) }
+        if cnt >= 3 && self.e2.shape_id == sid { return Some(self.e2) }
+        if cnt >= 4 && self.e3.shape_id == sid { return Some(self.e3) }
+        return None
+    }
+
+    @no_suspend
+    fn insert_entry(mut self, entry: PicEntry) -> u8 {
+        if self.state == PIC_STATE_MEGA {
+            return PIC_STATE_MEGA
+        }
+        let sid = entry.shape_id
+        // Update in place if this shape is already present.
+        if self.count >= 1 && self.e0.shape_id == sid {
+            self.e0 = entry
+            return self.state
+        }
+        if self.count >= 2 && self.e1.shape_id == sid {
+            self.e1 = entry
+            return self.state
+        }
+        if self.count >= 3 && self.e2.shape_id == sid {
+            self.e2 = entry
+            return self.state
+        }
+        if self.count >= 4 && self.e3.shape_id == sid {
+            self.e3 = entry
+            return self.state
+        }
+
+        if self.count == 0 {
+            self.e0 = entry
+            self.count = 1
+            self.state = PIC_STATE_MONO
+            return PIC_STATE_MONO
+        }
+        if self.count == 1 {
+            self.e1 = entry
+            self.count = 2
+            self.state = PIC_STATE_POLY
+            return PIC_STATE_POLY
+        }
+        if self.count == 2 {
+            self.e2 = entry
+            self.count = 3
+            self.state = PIC_STATE_POLY
+            return PIC_STATE_POLY
+        }
+        if self.count == 3 {
+            self.e3 = entry
+            self.count = 4
+            self.state = PIC_STATE_POLY
+            return PIC_STATE_POLY
+        }
+        // 5th distinct shape -> transition to Megamorphic!
+        self.state = PIC_STATE_MEGA
+        return PIC_STATE_MEGA
+    }
+
+    @no_suspend
+    pub fn record_own_data(mut self, shape_id: u32, slot: u32, attrs: u8) -> u8 {
+        self.misses += 1
+        return self.insert_entry(PicEntry {
+            shape_id: shape_id as i32,
+            slot: slot as i32,
+            holder_obj: -1,
+            holder_shape: -1,
+            kind: PIC_KIND_OWN_DATA,
+            attrs: attrs,
+        })
+    }
+
+    @no_suspend
+    pub fn record_proto_data(mut self, shape_id: u32, slot: u32, holder_obj: i32, holder_shape: i32, attrs: u8, proto_epoch: u64) -> u8 {
+        self.misses += 1
+        self.proto_epoch = proto_epoch
+        return self.insert_entry(PicEntry {
+            shape_id: shape_id as i32,
+            slot: slot as i32,
+            holder_obj: holder_obj,
+            holder_shape: holder_shape,
+            kind: PIC_KIND_PROTO_DATA,
+            attrs: attrs,
+        })
+    }
+}
+
+/// Bounded direct-mapped Realm-level cache for Megamorphic IC sites (§2.4.3).
+/// Lazily allocates its 256-entry table ONLY when the first site goes megamorphic!
+pub const MEGA_CACHE_SIZE: i64 = 256
+pub const MEGA_CACHE_MASK: u64 = 255
+
+@derive(BitwiseCopy)
+pub struct MegamorphicEntry {
+    pub shape_id: i32,
+    pub key: u32,
+    pub slot: i32,
+    pub is_store: bool,
+    pub attrs: u8,
+}
+
+pub struct MegamorphicPropCache {
+    pub entries: Vec[MegamorphicEntry],
+    pub hits: i64,
+    pub misses: i64,
+}
+
+@no_suspend
+fn mega_hash(shape_id: u32, key: u32, is_store: bool) -> i64 {
+    let mut h: u64 = ((shape_id as u64) * 2654435761) ^ ((key as u64) * 40503)
+    if is_store { h ^= 0x9e3779b9 }
+    return (h & MEGA_CACHE_MASK) as i64
+}
+
+impl MegamorphicPropCache {
+    /// Zero heap allocations on creation (`with_capacity(0)`).
+    pub fn create() -> MegamorphicPropCache {
+        return MegamorphicPropCache {
+            entries: Vec[MegamorphicEntry].with_capacity(0),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    fn ensure_allocated(mut self) -> void {
+        if self.entries.len() == MEGA_CACHE_SIZE {
+            return
+        }
+        let mut v = Vec[MegamorphicEntry].with_capacity(MEGA_CACHE_SIZE)
+        let empty = MegamorphicEntry { shape_id: -1, key: 0, slot: -1, is_store: false, attrs: 0 }
+        let mut i = 0
+        while i < MEGA_CACHE_SIZE {
+            v.push(empty)
+            i += 1
+        }
+        self.entries = move v
+    }
+
+    @no_suspend
+    pub fn lookup(mut self, shape_id: u32, key: u32, is_store: bool) -> i32 {
+        if self.entries.len() == 0 {
+            return -1
+        }
+        let idx = mega_hash(shape_id, key, is_store)
+        let e = self.entries.iter_get(idx)
+        if e.shape_id == (shape_id as i32) && e.key == key && e.is_store == is_store && e.slot >= 0 {
+            self.hits += 1
+            return e.slot
+        }
+        self.misses += 1
+        return -1
+    }
+
+    pub fn insert(mut self, shape_id: u32, key: u32, slot: u32, is_store: bool, attrs: u8) -> void {
+        self.ensure_allocated()
+        let idx = mega_hash(shape_id, key, is_store)
+        let _ = self.entries.set(idx, MegamorphicEntry {
+            shape_id: shape_id as i32,
+            key: key,
+            slot: slot as i32,
+            is_store: is_store,
+            attrs: attrs,
+        })
+    }
+}
 
 pub struct Shape {
     pub id: u32,
@@ -53,9 +323,11 @@ fn pack_transition_key(from_shape: u32, prop_key: u32) -> i64 {
 
 impl ShapeTable {
     pub fn create() -> ShapeTable {
-        let mut stats = Vec[i64].with_capacity(2)
+        let mut stats = Vec[i64].with_capacity(4)
         stats.push(1)
         stats.push(0)
+        stats.push(1)
+        stats.push(1)
         let mut t = ShapeTable {
             shapes: Vec[Shape].with_capacity(32),
             root_shapes: HashMap[i64, i64].with_capacity(32),
@@ -66,6 +338,26 @@ impl ShapeTable {
         t.shapes.push(Shape { id: 0, proto_obj: -1, flags: 1, next_sibling: -1, props: Vec[ShapeProp].new() })
         let _ = t.root_shapes.insert(pack_root_key(-1, 1), 0)
         return t
+    }
+
+    pub fn proto_epoch(self) -> u64 {
+        return self.stats.iter_get(SHAPE_STAT_PROTO_EPOCH) as u64
+    }
+
+    pub fn mutation_epoch(self) -> u64 {
+        return self.stats.iter_get(SHAPE_STAT_MUTATION_EPOCH) as u64
+    }
+
+    pub fn bump_proto_epoch(mut self) -> u64 {
+        let next = self.stats.iter_get(SHAPE_STAT_PROTO_EPOCH) + 1
+        let _ = self.stats.set(SHAPE_STAT_PROTO_EPOCH, next)
+        return next as u64
+    }
+
+    pub fn bump_mutation_epoch(mut self) -> u64 {
+        let next = self.stats.iter_get(SHAPE_STAT_MUTATION_EPOCH) + 1
+        let _ = self.stats.set(SHAPE_STAT_MUTATION_EPOCH, next)
+        return next as u64
     }
 
     pub fn shape_allocs(self) -> i64 {
@@ -159,6 +451,8 @@ impl ShapeTable {
 
     // Re-shape an object when prototype or descriptor attributes mutate in place.
     pub fn fork_with_proto(mut self, from_shape: u32, new_proto: i64) -> u32 {
+        let _ = self.bump_proto_epoch()
+        let _ = self.bump_mutation_epoch()
         let base_flags = self.shapes.as_slice()[from_shape as i64].flags
         let props = self.shapes.as_slice()[from_shape as i64].props.clone()
         if props.len() == 0 {
@@ -171,6 +465,7 @@ impl ShapeTable {
     }
 
     pub fn fork_update_attrs(mut self, from_shape: u32, key: u32, attrs: u8) -> u32 {
+        let _ = self.bump_mutation_epoch()
         let base_proto = self.shapes.as_slice()[from_shape as i64].proto_obj
         let base_flags = self.shapes.as_slice()[from_shape as i64].flags
         let mut next_props = self.shapes.as_slice()[from_shape as i64].props.clone()
@@ -190,6 +485,7 @@ impl ShapeTable {
     }
 
     pub fn fork_remove_prop(mut self, from_shape: u32, key: u32) -> u32 {
+        let _ = self.bump_mutation_epoch()
         let base_proto = self.shapes.as_slice()[from_shape as i64].proto_obj
         let base_flags = self.shapes.as_slice()[from_shape as i64].flags
         let base_props = self.shapes.as_slice()[from_shape as i64].props.as_slice()

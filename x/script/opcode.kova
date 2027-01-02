@@ -449,6 +449,23 @@ pub fn opcode_name(op: u8) -> String {
     }
 }
 
+/// Pure metadata helpers for runtime quickening & feedback classification.
+/// Never alters KBC1 opcode IDs or wire serialization!
+@no_suspend
+pub fn is_quickening_arith_subop(subop: u16) -> bool {
+    return subop == BIN_ADD || subop == BIN_SUB || subop == BIN_MUL
+}
+
+@no_suspend
+pub fn is_quickening_cmp_subop(subop: u16) -> bool {
+    return subop == BIN_LT || subop == BIN_LE || subop == BIN_GT || subop == BIN_GE
+}
+
+@no_suspend
+pub fn is_prop_ic_opcode(op: u8) -> bool {
+    return op == OP_GET_PROP_IC || op == OP_SET_PROP_IC
+}
+
 @derive(BitwiseCopy)
 pub struct ImportBinding {
     pub spec_atom: u32,

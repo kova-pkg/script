@@ -1,0 +1,854 @@
+//! Side-table runtime quickening (`DispatchPlan`) and PGO superinstructions (§2.4.2, §2.4.4).
+//!
+//! Strictly preserves Invariant 3: original `CompiledFunc.code` KBC is NEVER mutated.
+//! Each warm function owns an optional `DispatchPlan` indexed 1:1 by KBC PC.
+//! Every quickened op or fused superinstruction carries explicit guard conditions
+//! and automatically de-specializes to `QOP_GENERIC` (or widens e.g. `ADD_I32 ->
+//! ADD_F64 -> QOP_GENERIC`, `GET_PROP_MONO -> GET_PROP_POLY -> QOP_GENERIC`) on
+//! type/shape miss or assumption invalidation.
+
+package x.script
+
+import opcode
+import runtime_contract
+import shape
+import std.collections.{Vec}
+
+// ============================================================================
+// Runtime quickened opcodes (ephemeral side-table only — NEVER in KBC1 wire!)
+// ============================================================================
+
+pub const QOP_GENERIC: u8 = 0
+
+// Arithmetic & comparison quickened runtime ops
+pub const QOP_ADD_I32: u8 = 1
+pub const QOP_ADD_F64: u8 = 2
+pub const QOP_ADD_STR: u8 = 3
+pub const QOP_SUB_I32: u8 = 4
+pub const QOP_MUL_I32: u8 = 5
+pub const QOP_LT_I32: u8 = 6
+pub const QOP_LE_I32: u8 = 7
+pub const QOP_GT_I32: u8 = 8
+pub const QOP_GE_I32: u8 = 9
+
+// Property inline-cache quickened runtime ops (monomorphic & 4-way polymorphic)
+pub const QOP_GET_PROP_MONO: u8 = 10
+pub const QOP_GET_PROP_POLY: u8 = 11
+pub const QOP_SET_PROP_MONO: u8 = 12
+pub const QOP_SET_PROP_POLY: u8 = 13
+
+// PGO superinstructions (guaranteed never to cross a jump/handler target!)
+pub const QOP_LOAD_ADD_I32: u8 = 14          // LOAD_INT r_k, imm ; BINARY r_dst, r_x, r_k, ADD/SUB
+pub const QOP_CMP_JMP_I32: u8 = 15           // BINARY r_c, r_l, r_r, LT/LE/GT/GE ; JUMP_IF_FALSE r_c, target
+pub const QOP_GET_PROP_CHAIN: u8 = 16        // GET_PROP_IC r1, r0, k1 ; GET_PROP_IC r2, r1, k2
+pub const QOP_LOAD_CMP_JMP_I32: u8 = 17      // LOAD_INT r_k, imm ; BINARY r_c, r_x, r_k, CMP ; JUMP_IF_FALSE r_c, target
+pub const QOP_ADD_MOVE_I32: u8 = 18          // BINARY r_tmp, r_l, r_r, ADD/SUB ; MOVE r_dst, r_tmp
+pub const QOP_LOAD_ADD_MOVE_I32: u8 = 19     // LOAD_INT r_k, imm ; BINARY r_t, r_x, r_k, ADD/SUB ; MOVE r_dst, r_t
+pub const QOP_MOVE_LOAD_CMP_JMP_I32: u8 = 20 // MOVE r_m, r_x ; LOAD_INT r_k, imm ; BINARY r_c, r_m, r_k, CMP ; JUMP_IF_FALSE r_c, target
+pub const QOP_MOVE_MOVE_ADD_MOVE_I32: u8 = 21 // MOVE r_m1, r_a ; MOVE r_m2, r_b ; BINARY r_t, r_m1, r_m2, ADD/SUB ; MOVE r_dst, r_t
+pub const QOP_INC_I32: u8 = 22               // LOAD_INT r_k, imm ; MOVE r_m, r_x ; UNARY r_u, r_m, UN_POS ; BINARY r_t, r_u, r_k, ADD/SUB ; MOVE r_dst, r_t
+pub const QOP_GET_GLOBAL_CONST: u8 = 23      // Assumption-guarded const global load (O(1) cell validity check!)
+pub const QOP_GET_GLOBAL_LEX: u8 = 24        // Pre-remapped lexical global load fastpath
+pub const QOP_SET_GLOBAL_LEX: u8 = 25        // Pre-remapped mutable lexical global store fastpath
+
+// Flags packed into `QuickOp.flags`
+pub const QFLAG_NONE: u8 = 0
+pub const QFLAG_WRITE_TMP: u8 = 1          // Must preserve intermediate register write
+pub const QFLAG_IS_SUB: u8 = 2             // Arithmetic superinstruction performs SUB instead of ADD
+pub const QFLAG_RHS_IS_IMM: u8 = 4         // In LOAD_CMP_JMP / LOAD_ADD: literal is RHS (else LHS)
+
+// Comparison subops packed into `QuickOp.subop`
+pub const QCMP_LT: u8 = 0
+pub const QCMP_LE: u8 = 1
+pub const QCMP_GT: u8 = 2
+pub const QCMP_GE: u8 = 3
+
+// ============================================================================
+// QuickOp: flat self-contained side-table dispatch entry
+// ============================================================================
+
+@derive(BitwiseCopy)
+pub struct QuickOp {
+    pub qop: u8,
+    pub subop: u8,
+    pub len: u8,
+    pub flags: u8,
+    pub a: u16,       // destination register (or target reg for SET_PROP)
+    pub b: u16,       // lhs / receiver register
+    pub c: u16,       // rhs / value / cond register
+    pub d: u16,       // auxiliary intermediate register (for 2/3-op superinstructions)
+    pub imm: i64,     // literal int or jump target
+    pub aux0: i32,    // mono shape_id OR jump target (when imm holds literal)
+    pub aux1: i32,    // mono slot OR pic_idx
+    pub aux2: i32,    // chained shape_id2 OR fb_prop_slot
+    pub aux3: i32,    // chained slot2 OR remapped atom key
+}
+
+impl QuickOp {
+    @no_suspend
+    pub fn generic() -> QuickOp {
+        return QuickOp {
+            qop: QOP_GENERIC,
+            subop: 0,
+            len: 1,
+            flags: 0,
+            a: 0,
+            b: 0,
+            c: 0,
+            d: 0,
+            imm: 0,
+            aux0: -1,
+            aux1: -1,
+            aux2: -1,
+            aux3: -1,
+        }
+    }
+}
+
+// ============================================================================
+// DispatchPlan: side-table plan per warm function (KBC stays immutable!)
+// ============================================================================
+
+pub struct DispatchPlan {
+    pub mod_idx: u32,
+    pub func_idx: u32,
+    pub valid: bool,
+    pub epoch: u64,
+    pub proto_epoch: u64,
+    pub quickened_count: i64,
+    pub fused_count: i64,
+    pub despec_count: i64,
+    pub ops: Vec[QuickOp],
+    pub jump_targets: Vec[u8],
+}
+
+fn mark_jump_target(mut targets: Vec[u8], pc: i64) -> void {
+    if pc >= 0 && pc < targets.len() {
+        let _ = targets.set(pc, 1)
+    }
+}
+
+fn cmp_subop_code(bop: u16) -> i32 {
+    if bop == BIN_LT { return QCMP_LT as i32 }
+    if bop == BIN_LE { return QCMP_LE as i32 }
+    if bop == BIN_GT { return QCMP_GT as i32 }
+    if bop == BIN_GE { return QCMP_GE as i32 }
+    return -1
+}
+
+/// Count exact register reads across the entire function to soundly determine
+/// whether a scratch register (`r_k`, `r_cond`, `r_tmp`) is dead outside a
+/// fused superinstruction. Conservatively marks captured/range registers live.
+fn compute_reg_read_counts(code: []Instr, reg_count: i64) -> Vec[u16] {
+    let cap = if reg_count > 0 { reg_count } else { 1 }
+    let mut reads = Vec[u16].with_capacity(cap)
+    let mut i = 0
+    while i < cap {
+        reads.push(0)
+        i += 1
+    }
+    let n = code.len()
+    let mut pc = 0
+    while pc < n {
+        let ins = code[pc]
+        if let Some(desc) = opcode_desc(ins.op) {
+            let rmask = desc.reg_reads_mask
+            if (rmask & REG_READ_A) != 0 && (ins.a as i64) < cap {
+                let cur = reads.iter_get(ins.a as i64)
+                if cur < 65535 { let _ = reads.set(ins.a as i64, cur + 1) }
+            }
+            if (rmask & REG_READ_B) != 0 && (ins.b as i64) < cap {
+                let cur = reads.iter_get(ins.b as i64)
+                if cur < 65535 { let _ = reads.set(ins.b as i64, cur + 1) }
+            }
+            if (rmask & REG_READ_C) != 0 && (ins.c as i64) < cap {
+                let cur = reads.iter_get(ins.c as i64)
+                if cur < 65535 { let _ = reads.set(ins.c as i64, cur + 1) }
+            }
+            if (rmask & REG_READ_B_PLUS_1) != 0 && ((ins.b as i64) + 1) < cap {
+                let idx = (ins.b as i64) + 1
+                let cur = reads.iter_get(idx)
+                if cur < 65535 { let _ = reads.set(idx, cur + 1) }
+            }
+            if (rmask & REG_READ_B_OPT) != 0 && ins.b != 65535 && (ins.b as i64) < cap {
+                let cur = reads.iter_get(ins.b as i64)
+                if cur < 65535 { let _ = reads.set(ins.b as i64, cur + 1) }
+            }
+            if (rmask & REG_READ_C_OPT) != 0 && ins.c != 65535 && (ins.c as i64) < cap {
+                let cur = reads.iter_get(ins.c as i64)
+                if cur < 65535 { let _ = reads.set(ins.c as i64, cur + 1) }
+            }
+            if (rmask & REG_READ_CALL_RANGE) != 0 {
+                let start = if desc.implicit_range_kind == RANGE_METHOD_B_PLUS_C_PLUS_1 {
+                    (ins.b as i64) + 2
+                } else {
+                    (ins.b as i64) + 1
+                }
+                let cnt = ins.c as i64
+                let mut k = 0
+                while k < cnt {
+                    let r = start + k
+                    if r >= 0 && r < cap {
+                        let cur = reads.iter_get(r)
+                        if cur < 65535 { let _ = reads.set(r, cur + 1) }
+                    }
+                    k += 1
+                }
+            }
+            // Only `OP_CLOSURE` can capture local registers as open upvalues;
+            // `OP_CLOSE_UPVALS` without any closure in the function observes nothing.
+            if ins.op == OP_CLOSURE {
+                let mut r = 0
+                while r < cap {
+                    let _ = reads.set(r, 100)
+                    r += 1
+                }
+            }
+        }
+        pc += 1
+    }
+    return move reads
+}
+
+impl DispatchPlan {
+    /// Build a side-table `DispatchPlan` over immutable `code` using safe jump-target
+    /// analysis and register liveness. Original `code` is NEVER modified.
+    pub fn build(
+        mod_idx: u32,
+        func_idx: u32,
+        code: []Instr,
+        reg_count: i64,
+        ic_base: i64,
+        epoch: u64,
+        proto_epoch: u64,
+    ) -> DispatchPlan {
+        let n = code.len()
+        let mut jump_targets = Vec[u8].with_capacity(n)
+        let mut ops = Vec[QuickOp].with_capacity(n)
+        let mut i = 0
+        while i < n {
+            jump_targets.push(0)
+            ops.push(QuickOp.generic())
+            i += 1
+        }
+
+        // Pass 1: mark every control-flow target & handler entry so superinstructions
+        // NEVER fuse across a branch target or exception handler entry (§2.4.4).
+        let mut pc = 0
+        while pc < n {
+            let ins = code[pc]
+            let op = ins.op
+            if op == OP_JUMP || op == OP_JUMP_IF_TRUE || op == OP_JUMP_IF_FALSE ||
+               op == OP_JUMP_IF_NULLISH || op == OP_JUMP_IF_NOT_UNDEF ||
+               op == OP_LOOP_BACKEDGE || op == OP_JUMP_UNWIND {
+                mark_jump_target(mut jump_targets, ins.imm)
+            } else if op == OP_PUSH_TRY {
+                if ins.b != 65535 { mark_jump_target(mut jump_targets, ins.b as i64) }
+                if ins.c != 65535 { mark_jump_target(mut jump_targets, ins.c as i64) }
+            }
+            pc += 1
+        }
+
+        let reads = compute_reg_read_counts(code, reg_count)
+        let mut quickened_count: i64 = 0
+        let mut fused_count: i64 = 0
+
+        // Pass 2: select safe quickened runtime ops & PGO superinstructions.
+        pc = 0
+        while pc < n {
+            let ins = code[pc]
+            let op = ins.op
+
+            // Pattern 0a (5-op): LOAD_INT r_k, imm ; MOVE r_m, r_x ; UNARY r_u, r_m, UN_POS ; BINARY r_t, r_u, r_k, ADD/SUB ; MOVE r_dst, r_t
+            if op == OP_LOAD_INT && pc + 4 < n &&
+               jump_targets.iter_get(pc + 1) == 0 && jump_targets.iter_get(pc + 2) == 0 &&
+               jump_targets.iter_get(pc + 3) == 0 && jump_targets.iter_get(pc + 4) == 0 {
+                let ins1 = code[pc + 1]
+                let ins2 = code[pc + 2]
+                let ins3 = code[pc + 3]
+                let ins4 = code[pc + 4]
+                if ins1.op == OP_MOVE && ins2.op == OP_UNARY && ins3.op == OP_BINARY && ins4.op == OP_MOVE &&
+                   ins2.imm == (UN_POS as i64) && ins2.b == ins1.a &&
+                   ins4.b == ins3.a && ins.a != ins1.b {
+                    let bop = ins3.imm as u16
+                    if (bop == BIN_ADD || bop == BIN_SUB) &&
+                       ((ins3.b == ins2.a && ins3.c == ins.a) || (bop == BIN_ADD && ins3.c == ins2.a && ins3.b == ins.a)) {
+                        let k_dead = (ins.a as i64) < reads.len() && reads.iter_get(ins.a as i64) == 1
+                        let m_dead = (ins1.a as i64) < reads.len() && reads.iter_get(ins1.a as i64) == 1
+                        let u_dead = (ins2.a as i64) < reads.len() && reads.iter_get(ins2.a as i64) == 1
+                        let t_dead = ((ins3.a as i64) < reads.len() && reads.iter_get(ins3.a as i64) == 1) || ins4.a == ins3.a
+                        if k_dead && m_dead && u_dead && t_dead {
+                            let mut qflags: u8 = QFLAG_RHS_IS_IMM
+                            if bop == BIN_SUB { qflags |= QFLAG_IS_SUB }
+                            let _ = ops.set(pc, QuickOp {
+                                qop: QOP_INC_I32,
+                                subop: 0,
+                                len: 5,
+                                flags: qflags,
+                                a: ins4.a,     // final dst reg (r_x)
+                                b: ins1.b,     // source reg (r_x)
+                                c: 0,
+                                d: 0,
+                                imm: ins.imm,
+                                aux0: -1,
+                                aux1: -1,
+                                aux2: -1,
+                                aux3: -1,
+                            })
+                            quickened_count += 1
+                            fused_count += 1
+                            pc += 5
+                            continue
+                        }
+                    }
+                }
+            }
+
+            // Pattern 0b (4-op): MOVE r_m, r_x ; LOAD_INT r_k, imm ; BINARY r_c, r_m, r_k, CMP ; JUMP_IF_FALSE r_c, target
+            if op == OP_MOVE && pc + 3 < n &&
+               jump_targets.iter_get(pc + 1) == 0 && jump_targets.iter_get(pc + 2) == 0 &&
+               jump_targets.iter_get(pc + 3) == 0 {
+                let ins1 = code[pc + 1]
+                let ins2 = code[pc + 2]
+                let ins3 = code[pc + 3]
+                if ins1.op == OP_LOAD_INT && ins2.op == OP_BINARY && ins3.op == OP_JUMP_IF_FALSE &&
+                   ins3.a == ins2.a && ins1.a != ins.a && ins1.a != ins.b {
+                    let ccode = cmp_subop_code(ins2.imm as u16)
+                    if ccode >= 0 && ((ins2.b == ins.a && ins2.c == ins1.a) || (ins2.c == ins.a && ins2.b == ins1.a)) {
+                        let m_dead = (ins.a as i64) < reads.len() && reads.iter_get(ins.a as i64) == 1
+                        let k_dead = (ins1.a as i64) < reads.len() && reads.iter_get(ins1.a as i64) == 1
+                        let c_dead = (ins2.a as i64) < reads.len() && reads.iter_get(ins2.a as i64) == 1
+                        if m_dead && k_dead {
+                            let rhs_is_imm = ins2.c == ins1.a
+                            let mut qflags: u8 = if rhs_is_imm { QFLAG_RHS_IS_IMM } else { 0 }
+                            if !c_dead { qflags |= QFLAG_WRITE_TMP }
+                            let _ = ops.set(pc, QuickOp {
+                                qop: QOP_MOVE_LOAD_CMP_JMP_I32,
+                                subop: ccode as u8,
+                                len: 4,
+                                flags: qflags,
+                                a: ins2.a,
+                                b: ins.b,
+                                c: 0,
+                                d: 0,
+                                imm: ins1.imm,
+                                aux0: ins3.imm as i32,
+                                aux1: -1,
+                                aux2: -1,
+                                aux3: -1,
+                            })
+                            quickened_count += 1
+                            fused_count += 1
+                            pc += 4
+                            continue
+                        }
+                    }
+                }
+                // Pattern 0c (4-op): MOVE r_m1, r_a ; MOVE r_m2, r_b ; BINARY r_t, r_m1, r_m2, ADD/SUB ; MOVE r_dst, r_t
+                if ins1.op == OP_MOVE && ins2.op == OP_BINARY && ins3.op == OP_MOVE &&
+                   ins3.b == ins2.a && ins.a != ins1.b && ins.a != ins1.a {
+                    let bop = ins2.imm as u16
+                    if (bop == BIN_ADD || bop == BIN_SUB) && ins2.b == ins.a && ins2.c == ins1.a {
+                        let m1_dead = (ins.a as i64) < reads.len() && reads.iter_get(ins.a as i64) == 1
+                        let m2_dead = (ins1.a as i64) < reads.len() && reads.iter_get(ins1.a as i64) == 1
+                        let t_dead = ((ins2.a as i64) < reads.len() && reads.iter_get(ins2.a as i64) == 1) || ins3.a == ins2.a
+                        if m1_dead && m2_dead && t_dead {
+                            let qflags: u8 = if bop == BIN_SUB { QFLAG_IS_SUB } else { 0 }
+                            let _ = ops.set(pc, QuickOp {
+                                qop: QOP_MOVE_MOVE_ADD_MOVE_I32,
+                                subop: 0,
+                                len: 4,
+                                flags: qflags,
+                                a: ins3.a,
+                                b: ins.b,
+                                c: ins1.b,
+                                d: 0,
+                                imm: 0,
+                                aux0: -1,
+                                aux1: -1,
+                                aux2: -1,
+                                aux3: -1,
+                            })
+                            quickened_count += 1
+                            fused_count += 1
+                            pc += 4
+                            continue
+                        }
+                    }
+                }
+            }
+
+            // Pattern A (3-op): LOAD_INT r_k, imm ; BINARY r_c, r_x, r_k, CMP ; JUMP_IF_FALSE r_c, target
+            if op == OP_LOAD_INT && pc + 2 < n &&
+               jump_targets.iter_get(pc + 1) == 0 && jump_targets.iter_get(pc + 2) == 0 {
+                let ins1 = code[pc + 1]
+                let ins2 = code[pc + 2]
+                if ins1.op == OP_BINARY && ins2.op == OP_JUMP_IF_FALSE && ins2.a == ins1.a {
+                    let ccode = cmp_subop_code(ins1.imm as u16)
+                    if ccode >= 0 && (ins1.c == ins.a || ins1.b == ins.a) && ins1.b != ins1.c {
+                        let k_dead = (ins.a as i64) < reads.len() && reads.iter_get(ins.a as i64) == 1
+                        let c_dead = (ins1.a as i64) < reads.len() && reads.iter_get(ins1.a as i64) == 1
+                        if k_dead {
+                            let rhs_is_imm = ins1.c == ins.a
+                            let x_reg = if rhs_is_imm { ins1.b } else { ins1.c }
+                            let mut qflags: u8 = if rhs_is_imm { QFLAG_RHS_IS_IMM } else { 0 }
+                            if !c_dead {
+                                qflags |= QFLAG_WRITE_TMP
+                            }
+                            let _ = ops.set(pc, QuickOp {
+                                qop: QOP_LOAD_CMP_JMP_I32,
+                                subop: ccode as u8,
+                                len: 3,
+                                flags: qflags,
+                                a: ins1.a,      // cond reg (only written if QFLAG_WRITE_TMP)
+                                b: x_reg,       // variable operand reg
+                                c: ins.a,       // literal temp reg
+                                d: 0,
+                                imm: ins.imm,   // literal i64
+                                aux0: ins2.imm as i32, // jump target PC
+                                aux1: -1,
+                                aux2: -1,
+                                aux3: -1,
+                            })
+                            quickened_count += 1
+                            fused_count += 1
+                            pc += 3
+                            continue
+                        }
+                    }
+                }
+                // Pattern B (3-op): LOAD_INT r_k, imm ; BINARY r_t, r_x, r_k, ADD/SUB ; MOVE r_dst, r_t
+                if ins1.op == OP_BINARY && ins2.op == OP_MOVE && ins2.b == ins1.a {
+                    let bop = ins1.imm as u16
+                    if (bop == BIN_ADD || bop == BIN_SUB) && (ins1.c == ins.a || (bop == BIN_ADD && ins1.b == ins.a)) && ins1.b != ins1.c {
+                        let k_dead = (ins.a as i64) < reads.len() && reads.iter_get(ins.a as i64) == 1
+                        let t_dead = (ins1.a as i64) < reads.len() && reads.iter_get(ins1.a as i64) == 1
+                        if k_dead && (t_dead || ins2.a == ins1.a) {
+                            let x_reg = if ins1.c == ins.a { ins1.b } else { ins1.c }
+                            let mut qflags: u8 = QFLAG_RHS_IS_IMM
+                            if bop == BIN_SUB { qflags |= QFLAG_IS_SUB }
+                            let _ = ops.set(pc, QuickOp {
+                                qop: QOP_LOAD_ADD_MOVE_I32,
+                                subop: 0,
+                                len: 3,
+                                flags: qflags,
+                                a: ins2.a,      // final dst reg
+                                b: x_reg,       // source reg
+                                c: ins1.a,      // intermediate reg
+                                d: ins.a,       // literal reg
+                                imm: ins.imm,
+                                aux0: -1,
+                                aux1: -1,
+                                aux2: -1,
+                                aux3: -1,
+                            })
+                            quickened_count += 1
+                            fused_count += 1
+                            pc += 3
+                            continue
+                        }
+                    }
+                }
+            }
+
+            // Pattern C (2-op): LOAD_INT r_k, imm ; BINARY r_dst, r_x, r_k, ADD/SUB
+            if op == OP_LOAD_INT && pc + 1 < n && jump_targets.iter_get(pc + 1) == 0 {
+                let ins1 = code[pc + 1]
+                if ins1.op == OP_BINARY {
+                    let bop = ins1.imm as u16
+                    if (bop == BIN_ADD || bop == BIN_SUB) && (ins1.c == ins.a || (bop == BIN_ADD && ins1.b == ins.a)) && ins1.b != ins1.c {
+                        let k_dead = ((ins.a as i64) < reads.len() && reads.iter_get(ins.a as i64) == 1) || ins1.a == ins.a
+                        if k_dead {
+                            let x_reg = if ins1.c == ins.a { ins1.b } else { ins1.c }
+                            let mut qflags: u8 = QFLAG_RHS_IS_IMM
+                            if bop == BIN_SUB { qflags |= QFLAG_IS_SUB }
+                            let _ = ops.set(pc, QuickOp {
+                                qop: QOP_LOAD_ADD_I32,
+                                subop: 0,
+                                len: 2,
+                                flags: qflags,
+                                a: ins1.a,
+                                b: x_reg,
+                                c: ins.a,
+                                d: 0,
+                                imm: ins.imm,
+                                aux0: -1,
+                                aux1: -1,
+                                aux2: -1,
+                                aux3: -1,
+                            })
+                            quickened_count += 1
+                            fused_count += 1
+                            pc += 2
+                            continue
+                        }
+                    }
+                }
+            }
+
+            // Pattern D (2-op): BINARY r_c, r_l, r_r, CMP ; JUMP_IF_FALSE r_c, target
+            if op == OP_BINARY && pc + 1 < n && jump_targets.iter_get(pc + 1) == 0 {
+                let ins1 = code[pc + 1]
+                let bop = ins.imm as u16
+                let ccode = cmp_subop_code(bop)
+                if ccode >= 0 && ins1.op == OP_JUMP_IF_FALSE && ins1.a == ins.a {
+                    let c_dead = (ins.a as i64) < reads.len() && reads.iter_get(ins.a as i64) == 1
+                    let qflags: u8 = if c_dead { 0 } else { QFLAG_WRITE_TMP }
+                    let _ = ops.set(pc, QuickOp {
+                        qop: QOP_CMP_JMP_I32,
+                        subop: ccode as u8,
+                        len: 2,
+                        flags: qflags,
+                        a: ins.a,
+                        b: ins.b,
+                        c: ins.c,
+                        d: 0,
+                        imm: ins1.imm,
+                        aux0: ins1.imm as i32,
+                        aux1: -1,
+                        aux2: -1,
+                        aux3: -1,
+                    })
+                    quickened_count += 1
+                    fused_count += 1
+                    pc += 2
+                    continue
+                }
+                // Pattern E (2-op): BINARY r_t, r_l, r_r, ADD/SUB ; MOVE r_dst, r_t
+                if (bop == BIN_ADD || bop == BIN_SUB) && ins1.op == OP_MOVE && ins1.b == ins.a {
+                    let t_dead = ((ins.a as i64) < reads.len() && reads.iter_get(ins.a as i64) == 1) || ins1.a == ins.a
+                    if t_dead {
+                        let qflags: u8 = if bop == BIN_SUB { QFLAG_IS_SUB } else { 0 }
+                        let _ = ops.set(pc, QuickOp {
+                            qop: QOP_ADD_MOVE_I32,
+                            subop: 0,
+                            len: 2,
+                            flags: qflags,
+                            a: ins1.a,
+                            b: ins.b,
+                            c: ins.c,
+                            d: ins.a,
+                            imm: 0,
+                            aux0: -1,
+                            aux1: -1,
+                            aux2: -1,
+                            aux3: -1,
+                        })
+                        quickened_count += 1
+                        fused_count += 1
+                        pc += 2
+                        continue
+                    }
+                }
+            }
+
+            // Single-instruction quickening for arithmetic & comparisons
+            if op == OP_BINARY {
+                let bop = ins.imm as u16
+                let mut q: u8 = QOP_GENERIC
+                if bop == BIN_ADD { q = QOP_ADD_I32 }
+                else if bop == BIN_SUB { q = QOP_SUB_I32 }
+                else if bop == BIN_MUL { q = QOP_MUL_I32 }
+                else if bop == BIN_LT { q = QOP_LT_I32 }
+                else if bop == BIN_LE { q = QOP_LE_I32 }
+                else if bop == BIN_GT { q = QOP_GT_I32 }
+                else if bop == BIN_GE { q = QOP_GE_I32 }
+                if q != QOP_GENERIC {
+                    let _ = ops.set(pc, QuickOp {
+                        qop: q,
+                        subop: 0,
+                        len: 1,
+                        flags: 0,
+                        a: ins.a,
+                        b: ins.b,
+                        c: ins.c,
+                        d: 0,
+                        imm: ins.imm,
+                        aux0: -1,
+                        aux1: -1,
+                        aux2: -1,
+                        aux3: -1,
+                    })
+                    quickened_count += 1
+                }
+                pc += 1
+                continue
+            }
+
+            // Property loads: prepare for MONO/POLY/CHAIN specialization once IC warms up!
+            // Starts as QOP_GENERIC until the 4-way PIC records a concrete shape/slot.
+            if op == OP_GET_PROP_IC {
+                let ic_idx = if ins.c == 65535 { -1 } else { (ic_base + (ins.c as i64)) as i32 }
+                // Check for 2-op GET_PROP_CHAIN candidate (marked when both ICs are mono).
+                let _ = ic_idx
+                pc += 1
+                continue
+            }
+
+            pc += 1
+        }
+
+        return DispatchPlan {
+            mod_idx: mod_idx,
+            func_idx: func_idx,
+            valid: true,
+            epoch: epoch,
+            proto_epoch: proto_epoch,
+            quickened_count: quickened_count,
+            fused_count: fused_count,
+            despec_count: 0,
+            ops: move ops,
+            jump_targets: move jump_targets,
+        }
+    }
+
+    @no_suspend
+    pub fn is_jump_target(self, pc: i64) -> bool {
+        if pc < 0 || pc >= self.jump_targets.len() {
+            return true
+        }
+        return self.jump_targets.iter_get(pc) != 0
+    }
+
+    /// Specialize a property load PC to `QOP_GET_PROP_MONO`, `QOP_GET_PROP_POLY`,
+    /// or `QOP_GET_PROP_CHAIN` (when followed by another monomorphic chained load!).
+    pub fn specialize_get_prop(
+        mut self,
+        pc: i64,
+        ins: Instr,
+        ic_idx: i32,
+        pic: ShapePic,
+        next_ins: Option[Instr],
+        next_is_jump_target: bool,
+        next_pic: Option[ShapePic],
+        mid_reg_dead: bool,
+    ) -> void {
+        if pc < 0 || pc >= self.ops.len() { return }
+        if pic.state == PIC_STATE_MONO && pic.e0.kind == PIC_KIND_OWN_DATA {
+            // Try fusing GET_PROP_CHAIN (`r1 = r0.k1; r2 = r1.k2`) when both are mono own-data!
+            if let Some(nins) = next_ins {
+                if !next_is_jump_target && nins.op == OP_GET_PROP_IC && nins.b == ins.a {
+                    if let Some(npic) = next_pic {
+                        if npic.state == PIC_STATE_MONO && npic.e0.kind == PIC_KIND_OWN_DATA {
+                            let qflags: u8 = if mid_reg_dead { 0 } else { QFLAG_WRITE_TMP }
+                            let _ = self.ops.set(pc, QuickOp {
+                                qop: QOP_GET_PROP_CHAIN,
+                                subop: 0,
+                                len: 2,
+                                flags: qflags,
+                                a: nins.a,       // final dst reg r2
+                                b: ins.b,        // root receiver reg r0
+                                c: ins.a,        // intermediate reg r1
+                                d: 0,
+                                imm: 0,
+                                aux0: pic.e0.shape_id,
+                                aux1: pic.e0.slot,
+                                aux2: npic.e0.shape_id,
+                                aux3: npic.e0.slot,
+                            })
+                            self.fused_count += 1
+                            return
+                        }
+                    }
+                }
+            }
+            let _ = self.ops.set(pc, QuickOp {
+                qop: QOP_GET_PROP_MONO,
+                subop: 0,
+                len: 1,
+                flags: 0,
+                a: ins.a,
+                b: ins.b,
+                c: 0,
+                d: 0,
+                imm: ins.imm,
+                aux0: pic.e0.shape_id,
+                aux1: pic.e0.slot,
+                aux2: ic_idx,
+                aux3: -1,
+            })
+            self.quickened_count += 1
+        } else if pic.state == PIC_STATE_POLY {
+            let _ = self.ops.set(pc, QuickOp {
+                qop: QOP_GET_PROP_POLY,
+                subop: 0,
+                len: 1,
+                flags: 0,
+                a: ins.a,
+                b: ins.b,
+                c: 0,
+                d: 0,
+                imm: ins.imm,
+                aux0: ic_idx,
+                aux1: -1,
+                aux2: -1,
+                aux3: -1,
+            })
+            self.quickened_count += 1
+        } else {
+            let _ = self.ops.set(pc, QuickOp.generic())
+        }
+    }
+
+    pub fn specialize_set_prop(mut self, pc: i64, ins: Instr, ic_idx: i32, pic: ShapePic) -> void {
+        if pc < 0 || pc >= self.ops.len() { return }
+        if pic.state == PIC_STATE_MONO && pic.e0.kind == PIC_KIND_OWN_DATA && (pic.e0.attrs & PROP_WRITABLE) != 0 {
+            let _ = self.ops.set(pc, QuickOp {
+                qop: QOP_SET_PROP_MONO,
+                subop: 0,
+                len: 1,
+                flags: 0,
+                a: ins.a,
+                b: ins.b,
+                c: 0,
+                d: 0,
+                imm: ins.imm,
+                aux0: pic.e0.shape_id,
+                aux1: pic.e0.slot,
+                aux2: ic_idx,
+                aux3: -1,
+            })
+            self.quickened_count += 1
+        } else if pic.state == PIC_STATE_POLY {
+            let _ = self.ops.set(pc, QuickOp {
+                qop: QOP_SET_PROP_POLY,
+                subop: 0,
+                len: 1,
+                flags: 0,
+                a: ins.a,
+                b: ins.b,
+                c: 0,
+                d: 0,
+                imm: ins.imm,
+                aux0: ic_idx,
+                aux1: -1,
+                aux2: -1,
+                aux3: -1,
+            })
+            self.quickened_count += 1
+        } else {
+            let _ = self.ops.set(pc, QuickOp.generic())
+        }
+    }
+
+    pub fn specialize_get_global_const(mut self, pc: i64, dst_reg: u16, val_tag: u8, val_aux: u32, val_payload: i64, cell_id: u32) -> void {
+        if pc < 0 || pc >= self.ops.len() { return }
+        let _ = self.ops.set(pc, QuickOp {
+            qop: QOP_GET_GLOBAL_CONST,
+            subop: 0,
+            len: 1,
+            flags: 0,
+            a: dst_reg,
+            b: 0,
+            c: 0,
+            d: 0,
+            imm: val_payload,
+            aux0: val_tag as i32,
+            aux1: val_aux as i32,
+            aux2: cell_id as i32,
+            aux3: -1,
+        })
+        self.quickened_count += 1
+    }
+
+    pub fn specialize_get_global_lex(mut self, pc: i64, dst_reg: u16, gatom: u32) -> void {
+        if pc < 0 || pc >= self.ops.len() { return }
+        let _ = self.ops.set(pc, QuickOp {
+            qop: QOP_GET_GLOBAL_LEX,
+            subop: 0,
+            len: 1,
+            flags: 0,
+            a: dst_reg,
+            b: 0,
+            c: 0,
+            d: 0,
+            imm: gatom as i64,
+            aux0: -1,
+            aux1: -1,
+            aux2: -1,
+            aux3: -1,
+        })
+        self.quickened_count += 1
+    }
+
+    pub fn specialize_set_global_lex(mut self, pc: i64, src_reg: u16, gatom: u32) -> void {
+        if pc < 0 || pc >= self.ops.len() { return }
+        let _ = self.ops.set(pc, QuickOp {
+            qop: QOP_SET_GLOBAL_LEX,
+            subop: 0,
+            len: 1,
+            flags: 0,
+            a: src_reg,
+            b: 0,
+            c: 0,
+            d: 0,
+            imm: gatom as i64,
+            aux0: -1,
+            aux1: -1,
+            aux2: -1,
+            aux3: -1,
+        })
+        self.quickened_count += 1
+    }
+
+    /// Re-specialize or de-specialize a quickened op at `pc` on guard miss.
+    pub fn despecialize_pc(mut self, pc: i64, next_qop: u8) -> void {
+        if pc < 0 || pc >= self.ops.len() { return }
+        let mut entry = self.ops.iter_get(pc)
+        if next_qop == QOP_GENERIC {
+            entry = QuickOp.generic()
+        } else {
+            entry.qop = next_qop
+            entry.len = 1
+        }
+        let _ = self.ops.set(pc, entry)
+        self.despec_count += 1
+    }
+
+    /// Invalidate the entire plan (e.g. due to assumption invalidation); every
+    /// PC falls back cleanly to original immutable KBC.
+    pub fn invalidate(mut self) -> void {
+        self.valid = false
+        let n = self.ops.len()
+        let mut i = 0
+        while i < n {
+            let _ = self.ops.set(i, QuickOp.generic())
+            i += 1
+        }
+        self.despec_count += 1
+    }
+}
+
+// ============================================================================
+// QuickeningTable: owns all runtime DispatchPlans (zero cold allocation!)
+// ============================================================================
+
+pub struct QuickeningTable {
+    pub plans: Vec[DispatchPlan],
+}
+
+impl QuickeningTable {
+    /// Zero heap allocation on creation (`with_capacity(0)`).
+    pub fn create() -> QuickeningTable {
+        return QuickeningTable {
+            plans: Vec[DispatchPlan].with_capacity(0),
+        }
+    }
+
+    @no_suspend
+    pub fn plan_count(self) -> i64 {
+        return self.plans.len()
+    }
+
+    pub fn add_plan(mut self, move plan: DispatchPlan) -> i64 {
+        let idx = self.plans.len()
+        self.plans.push(move plan)
+        return idx
+    }
+
+    pub fn invalidate_plan(mut self, plan_idx: i64) -> void {
+        if plan_idx >= 0 && plan_idx < self.plans.len() {
+            self.plans.as_mut_slice()[plan_idx].invalidate()
+        }
+    }
+}

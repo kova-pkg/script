@@ -1,0 +1,475 @@
+//! Canonical T0/T1/T2 execution contract for `x.script` (Track SJ0 / P0).
+//!
+//! Establishes the three core invariants shared across the quickened T0
+//! interpreter and future T1/T2 tiers:
+//!   1. KBC PC is the unified semantic position across all execution layers.
+//!   2. `ExecFrame` is the canonical recoverable execution state.
+//!   3. Original `CompiledFunc.code` KBC remains strictly immutable; all
+//!      profiling, tiering, quickening, and invalidation state lives in
+//!      sidecar metadata (`UnitExecMetadata`, `FeedbackVector`, `DispatchPlan`).
+
+package x.script
+
+// ============================================================================
+// P0–P2 Tiering & Budget Constants (aligned with §2.5.3, §2.5.7, §2.18)
+// ============================================================================
+
+/// Function entry count threshold to promote `Cold -> T0Profile` (lazy feedback).
+/// Single-shot cold scripts (`entry_count == 1`, `backedge_count == 0`) remain
+/// strictly `Cold` with ZERO `FeedbackVector` or `DispatchPlan` allocation.
+pub const WARM_ENTRY_THRESHOLD: i64 = 4
+
+/// Loop backedge count threshold to promote `Cold -> T0Profile` mid-loop.
+pub const WARM_BACKEDGE_THRESHOLD: i64 = 64
+
+/// Initial tiering thresholds reserved for T1 / T2 controllers (§2.5.3).
+pub const T1_ENTRY_THRESHOLD: i64 = 32
+pub const T1_BACKEDGE_THRESHOLD: i64 = 512
+pub const T2_ENTRY_THRESHOLD: i64 = 512
+pub const T2_BACKEDGE_THRESHOLD: i64 = 8192
+
+/// Deopt storm & exponential cooldown parameters (§2.5.7).
+pub const DEOPT_WINDOW_EVENTS: i64 = 1024
+pub const DEOPT_DISABLE_THRESHOLD: u32 = 3
+pub const COOLDOWN_INITIAL_EVENTS: i64 = 8192
+pub const COOLDOWN_MAX_EVENTS: i64 = 131072
+pub const COOLDOWN_MAX_STRIKES: u32 = 3
+
+/// Default Realm-local bounded feedback + IC memory budget (256 KiB per §2.18).
+pub const DEFAULT_FEEDBACK_BUDGET_BYTES: i64 = 262144
+
+/// Maximum KBC instruction length eligible for T0 quickened dispatch plans.
+pub const MAX_QUICKENED_FUNC_INSTRS: i64 = 4096
+
+// ============================================================================
+// TierPolicy: explicit deployment execution policy (§2.6)
+// ============================================================================
+
+pub enum TierPolicy {
+    /// Strictly disallow dynamic profiling, quickening, and JIT (cold sandboxes / constrained hosts).
+    InterpreterOnly,
+    /// Disallow dynamic JIT compilation, but permit verified cached/quickened execution.
+    CacheOnly,
+    /// Allow lazy two-level T0 profiling, quickening, 4-way PIC, superinstructions, and future T1/T2.
+    Adaptive,
+}
+
+@no_suspend
+fn tier_policy_ord(p: TierPolicy) -> i64 {
+    return match p {
+        TierPolicy.InterpreterOnly => 0,
+        TierPolicy.CacheOnly => 1,
+        TierPolicy.Adaptive => 2,
+    }
+}
+
+impl PartialEq for TierPolicy {
+    @no_suspend
+    pub fn eq(self, other: TierPolicy) -> bool {
+        return tier_policy_ord(self) == tier_policy_ord(other)
+    }
+}
+
+impl Eq for TierPolicy {}
+
+impl TierPolicy {
+    @no_suspend
+    pub fn to_u8(self) -> u8 {
+        return tier_policy_ord(self) as u8
+    }
+
+    @no_suspend
+    pub fn allows_profiling(self) -> bool {
+        return match self {
+            TierPolicy.Adaptive => true,
+            _ => false,
+        }
+    }
+
+    @no_suspend
+    pub fn allows_quickening(self) -> bool {
+        return match self {
+            TierPolicy.InterpreterOnly => false,
+            TierPolicy.CacheOnly => true,
+            TierPolicy.Adaptive => true,
+        }
+    }
+
+    @no_suspend
+    pub fn allows_shared_cache(self) -> bool {
+        return match self {
+            TierPolicy.InterpreterOnly => false,
+            TierPolicy.CacheOnly => true,
+            TierPolicy.Adaptive => true,
+        }
+    }
+
+    @no_suspend
+    pub fn allows_dynamic_jit(self) -> bool {
+        return match self {
+            TierPolicy.Adaptive => true,
+            _ => false,
+        }
+    }
+}
+
+// ============================================================================
+// NativeExitKind: unified exit contract across T0/T1/T2 (§2.3)
+// ============================================================================
+
+pub enum NativeExitKind {
+    Return,
+    Throw,
+    Deopt,
+    Safepoint,
+    FuelExhausted,
+    Interrupt,
+    Suspend,
+    RuntimeFallback,
+}
+
+@no_suspend
+fn native_exit_kind_ord(k: NativeExitKind) -> i64 {
+    return match k {
+        NativeExitKind.Return => 0,
+        NativeExitKind.Throw => 1,
+        NativeExitKind.Deopt => 2,
+        NativeExitKind.Safepoint => 3,
+        NativeExitKind.FuelExhausted => 4,
+        NativeExitKind.Interrupt => 5,
+        NativeExitKind.Suspend => 6,
+        NativeExitKind.RuntimeFallback => 7,
+    }
+}
+
+impl PartialEq for NativeExitKind {
+    @no_suspend
+    pub fn eq(self, other: NativeExitKind) -> bool {
+        return native_exit_kind_ord(self) == native_exit_kind_ord(other)
+    }
+}
+
+impl Eq for NativeExitKind {}
+
+impl NativeExitKind {
+    @no_suspend
+    pub fn to_u8(self) -> u8 {
+        return native_exit_kind_ord(self) as u8
+    }
+}
+
+// ============================================================================
+// DeoptReason: typed guard failure & de-specialization cause (§2.5.7, §2.9)
+// ============================================================================
+
+pub enum DeoptReason {
+    None,
+    TypeGuardFailed,
+    IntOverflow,
+    ShapeGuardFailed,
+    AssumptionInvalidated,
+    CallTargetMismatch,
+    BoundsCheckFailed,
+    FuelBoundary,
+    UnsupportedExotic,
+    ForcedDeopt,
+}
+
+@no_suspend
+fn deopt_reason_ord(r: DeoptReason) -> i64 {
+    return match r {
+        DeoptReason.None => 0,
+        DeoptReason.TypeGuardFailed => 1,
+        DeoptReason.IntOverflow => 2,
+        DeoptReason.ShapeGuardFailed => 3,
+        DeoptReason.AssumptionInvalidated => 4,
+        DeoptReason.CallTargetMismatch => 5,
+        DeoptReason.BoundsCheckFailed => 6,
+        DeoptReason.FuelBoundary => 7,
+        DeoptReason.UnsupportedExotic => 8,
+        DeoptReason.ForcedDeopt => 9,
+    }
+}
+
+impl PartialEq for DeoptReason {
+    @no_suspend
+    pub fn eq(self, other: DeoptReason) -> bool {
+        return deopt_reason_ord(self) == deopt_reason_ord(other)
+    }
+}
+
+impl Eq for DeoptReason {}
+
+impl DeoptReason {
+    @no_suspend
+    pub fn to_u8(self) -> u8 {
+        return deopt_reason_ord(self) as u8
+    }
+
+    @no_suspend
+    pub fn from_u8(tag: u8) -> DeoptReason {
+        if tag == 1 { return DeoptReason.TypeGuardFailed }
+        if tag == 2 { return DeoptReason.IntOverflow }
+        if tag == 3 { return DeoptReason.ShapeGuardFailed }
+        if tag == 4 { return DeoptReason.AssumptionInvalidated }
+        if tag == 5 { return DeoptReason.CallTargetMismatch }
+        if tag == 6 { return DeoptReason.BoundsCheckFailed }
+        if tag == 7 { return DeoptReason.FuelBoundary }
+        if tag == 8 { return DeoptReason.UnsupportedExotic }
+        if tag == 9 { return DeoptReason.ForcedDeopt }
+        return DeoptReason.None
+    }
+}
+
+// ============================================================================
+// ExecutionTier: per-unit lifecycle state machine (§2.5.6)
+// ============================================================================
+
+pub enum ExecutionTier {
+    Cold,
+    T0Profile,
+    T1Ready,
+    T2Ready,
+    Cooldown,
+}
+
+@no_suspend
+fn execution_tier_ord(t: ExecutionTier) -> i64 {
+    return match t {
+        ExecutionTier.Cold => 0,
+        ExecutionTier.T0Profile => 1,
+        ExecutionTier.T1Ready => 2,
+        ExecutionTier.T2Ready => 3,
+        ExecutionTier.Cooldown => 4,
+    }
+}
+
+impl PartialEq for ExecutionTier {
+    @no_suspend
+    pub fn eq(self, other: ExecutionTier) -> bool {
+        return execution_tier_ord(self) == execution_tier_ord(other)
+    }
+}
+
+impl Eq for ExecutionTier {}
+
+impl ExecutionTier {
+    @no_suspend
+    pub fn to_u8(self) -> u8 {
+        return execution_tier_ord(self) as u8
+    }
+
+    @no_suspend
+    pub fn from_u8(tag: u8) -> ExecutionTier {
+        if tag == 1 { return ExecutionTier.T0Profile }
+        if tag == 2 { return ExecutionTier.T1Ready }
+        if tag == 3 { return ExecutionTier.T2Ready }
+        if tag == 4 { return ExecutionTier.Cooldown }
+        return ExecutionTier.Cold
+    }
+}
+
+// ============================================================================
+// FrameStateDesc: canonical KBC recovery descriptor (§2.3, §2.9.1)
+// ============================================================================
+
+@derive(BitwiseCopy)
+pub struct FrameStateDesc {
+    pub mod_idx: u32,
+    pub func_idx: u32,
+    pub kbc_pc: i64,
+    pub live_reg_count: u16,
+    pub inline_depth: u16,
+    pub fuel_charged: i64,
+    pub resume_after_op: bool,
+    pub exit_kind: u8,
+    pub deopt_reason: u8,
+}
+
+impl FrameStateDesc {
+    @no_suspend
+    pub fn at_kbc(
+        mod_idx: u32,
+        func_idx: u32,
+        kbc_pc: i64,
+        live_reg_count: u16,
+        fuel_charged: i64,
+        resume_after_op: bool,
+        exit_kind: NativeExitKind,
+        reason: DeoptReason,
+    ) -> FrameStateDesc {
+        return FrameStateDesc {
+            mod_idx: mod_idx,
+            func_idx: func_idx,
+            kbc_pc: kbc_pc,
+            live_reg_count: live_reg_count,
+            inline_depth: 0,
+            fuel_charged: fuel_charged,
+            resume_after_op: resume_after_op,
+            exit_kind: exit_kind.to_u8(),
+            deopt_reason: reason.to_u8(),
+        }
+    }
+
+    @no_suspend
+    pub fn reason(self) -> DeoptReason {
+        return DeoptReason.from_u8(self.deopt_reason)
+    }
+}
+
+// ============================================================================
+// UnitExecMetadata: sidecar per-function execution contract (KBC immutable!)
+// ============================================================================
+
+@derive(BitwiseCopy)
+pub struct UnitExecMetadata {
+    pub mod_idx: u32,
+    pub func_idx: u32,
+    pub code_len: i64,
+    pub kbc_version: u32,
+    pub tier_tag: u8,
+    pub t2_disabled: bool,
+    pub entry_count: i64,
+    pub backedge_count: i64,
+    pub feedback_idx: i64,
+    pub plan_idx: i64,
+    pub deopt_count: i64,
+    pub cooldown_remaining: i64,
+    pub cooldown_strikes: u32,
+    pub assumption_epoch: u64,
+}
+
+impl UnitExecMetadata {
+    @no_suspend
+    pub fn create_cold(mod_idx: u32, func_idx: u32, code_len: i64, assumption_epoch: u64) -> UnitExecMetadata {
+        return UnitExecMetadata {
+            mod_idx: mod_idx,
+            func_idx: func_idx,
+            code_len: code_len,
+            kbc_version: 1,
+            tier_tag: ExecutionTier.Cold.to_u8(),
+            t2_disabled: false,
+            entry_count: 0,
+            backedge_count: 0,
+            feedback_idx: -1,
+            plan_idx: -1,
+            deopt_count: 0,
+            cooldown_remaining: 0,
+            cooldown_strikes: 0,
+            assumption_epoch: assumption_epoch,
+        }
+    }
+
+    @no_suspend
+    pub fn tier(self) -> ExecutionTier {
+        return ExecutionTier.from_u8(self.tier_tag)
+    }
+
+    @no_suspend
+    pub fn set_tier(mut self, tier: ExecutionTier) -> void {
+        self.tier_tag = tier.to_u8()
+    }
+
+    @no_suspend
+    pub fn is_cold(self) -> bool {
+        return self.tier_tag == ExecutionTier.Cold.to_u8()
+    }
+
+    @no_suspend
+    pub fn has_feedback(self) -> bool {
+        return self.feedback_idx >= 0
+    }
+
+    @no_suspend
+    pub fn has_dispatch_plan(self) -> bool {
+        return self.plan_idx >= 0
+    }
+
+    @no_suspend
+    pub fn should_promote_to_profile(self, policy: TierPolicy) -> bool {
+        if !policy.allows_profiling() {
+            return false
+        }
+        if !self.is_cold() {
+            return false
+        }
+        if self.code_len <= 0 || self.code_len > MAX_QUICKENED_FUNC_INSTRS {
+            return false
+        }
+        return self.entry_count >= WARM_ENTRY_THRESHOLD || self.backedge_count >= WARM_BACKEDGE_THRESHOLD
+    }
+
+    @no_suspend
+    pub fn enter_cooldown(mut self) -> void {
+        self.cooldown_strikes += 1
+        let mut duration = COOLDOWN_INITIAL_EVENTS
+        let mut s: u32 = 1
+        while s < self.cooldown_strikes && duration < COOLDOWN_MAX_EVENTS {
+            duration = duration * 2
+            s += 1
+        }
+        if duration > COOLDOWN_MAX_EVENTS {
+            duration = COOLDOWN_MAX_EVENTS
+        }
+        self.cooldown_remaining = duration
+        self.tier_tag = ExecutionTier.Cooldown.to_u8()
+        if self.cooldown_strikes >= COOLDOWN_MAX_STRIKES {
+            self.t2_disabled = true
+        }
+    }
+
+    @no_suspend
+    pub fn tick_cooldown(mut self) -> bool {
+        if self.tier_tag != ExecutionTier.Cooldown.to_u8() {
+            return false
+        }
+        if self.cooldown_remaining > 0 {
+            self.cooldown_remaining -= 1
+        }
+        if self.cooldown_remaining <= 0 {
+            self.tier_tag = ExecutionTier.T0Profile.to_u8()
+            return true
+        }
+        return false
+    }
+}
+
+// ============================================================================
+// P0Metrics: lightweight flat telemetry struct (zero heap allocations!)
+// ============================================================================
+
+@derive(BitwiseCopy)
+pub struct P0Metrics {
+    pub function_entries: i64,
+    pub loop_backedges: i64,
+    pub feedback_allocs: i64,
+    pub dispatch_plan_allocs: i64,
+    pub quickened_hits: i64,
+    pub quickened_despecs: i64,
+    pub superinstr_hits: i64,
+    pub pic_mono_hits: i64,
+    pub pic_poly_hits: i64,
+    pub pic_mega_hits: i64,
+    pub pic_misses: i64,
+    pub assumption_invalidations: i64,
+}
+
+impl P0Metrics {
+    @no_suspend
+    pub fn zero() -> P0Metrics {
+        return P0Metrics {
+            function_entries: 0,
+            loop_backedges: 0,
+            feedback_allocs: 0,
+            dispatch_plan_allocs: 0,
+            quickened_hits: 0,
+            quickened_despecs: 0,
+            superinstr_hits: 0,
+            pic_mono_hits: 0,
+            pic_poly_hits: 0,
+            pic_mega_hits: 0,
+            pic_misses: 0,
+            assumption_invalidations: 0,
+        }
+    }
+}

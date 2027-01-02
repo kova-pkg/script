@@ -1,0 +1,624 @@
+//! Two-level lazy Feedback Vectors and bounded per-site runtime profiling (§2.4.1).
+//!
+//! Level 1 (Cold): only tiny entry/backedge counters in `UnitExecMetadata` —
+//!   ZERO `FeedbackVector` heap allocation on `sandbox_cold_eval` or `InterpreterOnly`!
+//! Level 2 (Warm): once a function reaches `WARM_ENTRY_THRESHOLD` or
+//!   `WARM_BACKEDGE_THRESHOLD`, lazily allocates a bounded `FeedbackVector`
+//!   containing typed feedback slots for arithmetic, 4-way property PIC, calls,
+//!   branches, loops, and deopts.
+
+package x.script
+
+import opcode
+import runtime_contract
+import shape
+import value
+import std.collections.{Vec}
+
+// ============================================================================
+// Arithmetic feedback lattice (`ArithFeedback`)
+// ============================================================================
+
+pub const ARITH_FB_NONE: u8 = 0
+pub const ARITH_FB_INT32: u8 = 1
+pub const ARITH_FB_FLOAT: u8 = 2
+pub const ARITH_FB_STRING: u8 = 4
+pub const ARITH_FB_GENERIC: u8 = 8
+
+@derive(BitwiseCopy)
+pub struct ArithFeedback {
+    pub pc: u32,
+    pub subop: u16,
+    pub observed_mask: u8,
+    pub flags: u8,
+    pub overflow_count: u16,
+    pub sample_count: u32,
+}
+
+impl ArithFeedback {
+    @no_suspend
+    pub fn empty(pc: u32, subop: u16) -> ArithFeedback {
+        return ArithFeedback {
+            pc: pc,
+            subop: subop,
+            observed_mask: ARITH_FB_NONE,
+            flags: 0,
+            overflow_count: 0,
+            sample_count: 0,
+        }
+    }
+
+    @no_suspend
+    pub fn observe(mut self, lhs_tag: u8, rhs_tag: u8) -> void {
+        self.sample_count += 1
+        if lhs_tag == TAG_INT && rhs_tag == TAG_INT {
+            self.observed_mask |= ARITH_FB_INT32
+        } else if (lhs_tag == TAG_INT || lhs_tag == TAG_FLOAT) && (rhs_tag == TAG_INT || rhs_tag == TAG_FLOAT) {
+            self.observed_mask |= ARITH_FB_FLOAT
+        } else if (lhs_tag == TAG_STRING || lhs_tag == TAG_HEAP_STR) && (rhs_tag == TAG_STRING || rhs_tag == TAG_HEAP_STR) {
+            self.observed_mask |= ARITH_FB_STRING
+        } else {
+            self.observed_mask |= ARITH_FB_GENERIC
+        }
+    }
+
+    @no_suspend
+    pub fn observe_overflow(mut self) -> void {
+        self.overflow_count += 1
+        self.observed_mask |= ARITH_FB_FLOAT
+    }
+
+    @no_suspend
+    pub fn is_monomorphic_i32(self) -> bool {
+        return self.observed_mask == ARITH_FB_INT32 && self.overflow_count == 0
+    }
+
+    @no_suspend
+    pub fn is_number_only(self) -> bool {
+        let num_bits = ARITH_FB_INT32 | ARITH_FB_FLOAT
+        return self.observed_mask != ARITH_FB_NONE && (self.observed_mask & ~num_bits) == 0
+    }
+
+    @no_suspend
+    pub fn is_monomorphic_string(self) -> bool {
+        return self.observed_mask == ARITH_FB_STRING
+    }
+
+    @no_suspend
+    pub fn is_generic(self) -> bool {
+        return (self.observed_mask & ARITH_FB_GENERIC) != 0 ||
+            ((self.observed_mask & ARITH_FB_STRING) != 0 && (self.observed_mask & (ARITH_FB_INT32 | ARITH_FB_FLOAT)) != 0)
+    }
+}
+
+// ============================================================================
+// Property 4-way PIC feedback (`PropFeedback`)
+// ============================================================================
+
+@derive(BitwiseCopy)
+pub struct PropFeedback {
+    pub pc: u32,
+    pub ic_slot: i32,
+    pub is_store: bool,
+    pub pic: ShapePic,
+}
+
+impl PropFeedback {
+    @no_suspend
+    pub fn empty(pc: u32, ic_slot: i32, is_store: bool) -> PropFeedback {
+        return PropFeedback {
+            pc: pc,
+            ic_slot: ic_slot,
+            is_store: is_store,
+            pic: ShapePic.uninitialized(),
+        }
+    }
+
+    @no_suspend
+    pub fn state(self) -> u8 {
+        return self.pic.state
+    }
+
+    @no_suspend
+    pub fn count(self) -> u8 {
+        return self.pic.count
+    }
+
+    @no_suspend
+    pub fn record_own_data(mut self, shape_id: u32, slot: u32, attrs: u8) -> u8 {
+        return self.pic.record_own_data(shape_id, slot, attrs)
+    }
+
+    @no_suspend
+    pub fn record_proto_data(mut self, shape_id: u32, slot: u32, holder_obj: i32, holder_shape: i32, attrs: u8, proto_epoch: u64) -> u8 {
+        return self.pic.record_proto_data(shape_id, slot, holder_obj, holder_shape, attrs, proto_epoch)
+    }
+}
+
+// ============================================================================
+// Call target feedback (`CallFeedback`)
+// ============================================================================
+
+pub const CALL_FB_UNINIT: u8 = 0
+pub const CALL_FB_MONO: u8 = 1
+pub const CALL_FB_POLY: u8 = 2
+pub const CALL_FB_MEGA: u8 = 3
+
+@derive(BitwiseCopy)
+pub struct CallFeedback {
+    pub pc: u32,
+    pub state: u8,
+    pub target_count: u8,
+    pub last_argc: u16,
+    pub total_calls: u32,
+    pub t0_mod: u32,
+    pub t0_func: u32,
+    pub t1_mod: u32,
+    pub t1_func: u32,
+    pub native_builtin_id: i32,
+}
+
+impl CallFeedback {
+    @no_suspend
+    pub fn empty(pc: u32) -> CallFeedback {
+        return CallFeedback {
+            pc: pc,
+            state: CALL_FB_UNINIT,
+            target_count: 0,
+            last_argc: 0,
+            total_calls: 0,
+            t0_mod: 0,
+            t0_func: 0,
+            t1_mod: 0,
+            t1_func: 0,
+            native_builtin_id: -1,
+        }
+    }
+
+    @no_suspend
+    pub fn record_closure_target(mut self, mod_idx: u32, func_idx: u32, argc: u16) -> void {
+        self.total_calls += 1
+        self.last_argc = argc
+        if self.state == CALL_FB_UNINIT {
+            self.t0_mod = mod_idx
+            self.t0_func = func_idx
+            self.target_count = 1
+            self.state = CALL_FB_MONO
+            return
+        }
+        if self.state == CALL_FB_MONO {
+            if self.t0_mod == mod_idx && self.t0_func == func_idx {
+                return
+            }
+            self.t1_mod = mod_idx
+            self.t1_func = func_idx
+            self.target_count = 2
+            self.state = CALL_FB_POLY
+            return
+        }
+        if self.state == CALL_FB_POLY {
+            if (self.t0_mod == mod_idx && self.t0_func == func_idx) ||
+               (self.t1_mod == mod_idx && self.t1_func == func_idx) {
+                return
+            }
+            self.state = CALL_FB_MEGA
+        }
+    }
+
+    @no_suspend
+    pub fn record_native_target(mut self, builtin_id: i32, argc: u16) -> void {
+        self.total_calls += 1
+        self.last_argc = argc
+        if self.state == CALL_FB_UNINIT {
+            self.native_builtin_id = builtin_id
+            self.target_count = 1
+            self.state = CALL_FB_MONO
+            return
+        }
+        if self.state == CALL_FB_MONO && self.native_builtin_id == builtin_id {
+            return
+        }
+        self.state = CALL_FB_MEGA
+    }
+}
+
+// ============================================================================
+// Branch, Loop, and Deopt feedback slots
+// ============================================================================
+
+@derive(BitwiseCopy)
+pub struct BranchFeedback {
+    pub pc: u32,
+    pub taken: u32,
+    pub not_taken: u32,
+}
+
+impl BranchFeedback {
+    @no_suspend
+    pub fn empty(pc: u32) -> BranchFeedback {
+        return BranchFeedback { pc: pc, taken: 0, not_taken: 0 }
+    }
+
+    @no_suspend
+    pub fn record(mut self, was_taken: bool) -> void {
+        if was_taken {
+            self.taken += 1
+        } else {
+            self.not_taken += 1
+        }
+    }
+
+    @no_suspend
+    pub fn taken_ratio_pct(self) -> i64 {
+        let total = (self.taken as i64) + (self.not_taken as i64)
+        if total <= 0 { return 50 }
+        return ((self.taken as i64) * 100) / total
+    }
+}
+
+@derive(BitwiseCopy)
+pub struct LoopFeedback {
+    pub header_pc: u32,
+    pub backedge_pc: u32,
+    pub backedge_count: i64,
+    pub osr_attempts: u16,
+}
+
+impl LoopFeedback {
+    @no_suspend
+    pub fn empty(header_pc: u32, backedge_pc: u32) -> LoopFeedback {
+        return LoopFeedback {
+            header_pc: header_pc,
+            backedge_pc: backedge_pc,
+            backedge_count: 0,
+            osr_attempts: 0,
+        }
+    }
+}
+
+@derive(BitwiseCopy)
+pub struct DeoptFeedback {
+    pub pc: u32,
+    pub reason: u8,
+    pub count: u32,
+    pub last_event_tick: i64,
+}
+
+// ============================================================================
+// FeedbackVector: bounded per-function level-2 feedback container
+// ============================================================================
+
+pub const FB_KIND_NONE: u8 = 0
+pub const FB_KIND_ARITH: u8 = 1
+pub const FB_KIND_PROP: u8 = 2
+pub const FB_KIND_CALL: u8 = 3
+pub const FB_KIND_BRANCH: u8 = 4
+pub const FB_KIND_LOOP: u8 = 5
+
+@derive(BitwiseCopy)
+pub struct PcFeedbackRef {
+    pub kind: u8,
+    pub slot: i32,
+}
+
+pub struct FeedbackVector {
+    pub mod_idx: u32,
+    pub func_idx: u32,
+    pub estimated_bytes: i64,
+    pub pc_map: Vec[PcFeedbackRef],
+    pub arith: Vec[ArithFeedback],
+    pub props: Vec[PropFeedback],
+    pub calls: Vec[CallFeedback],
+    pub branches: Vec[BranchFeedback],
+    pub loops: Vec[LoopFeedback],
+    pub deopts: Vec[DeoptFeedback],
+}
+
+impl FeedbackVector {
+    /// Build a bounded `FeedbackVector` from immutable KBC instructions.
+    /// Does NOT mutate `code`.
+    pub fn build_for_code(mod_idx: u32, func_idx: u32, code: []Instr, ic_base: i64) -> FeedbackVector {
+        let n = code.len()
+        let mut pc_map = Vec[PcFeedbackRef].with_capacity(n)
+        let mut arith = Vec[ArithFeedback].with_capacity(0)
+        let mut props = Vec[PropFeedback].with_capacity(0)
+        let mut calls = Vec[CallFeedback].with_capacity(0)
+        let mut branches = Vec[BranchFeedback].with_capacity(0)
+        let mut loops = Vec[LoopFeedback].with_capacity(0)
+
+        let mut pc = 0
+        while pc < n {
+            let ins = code[pc]
+            let op = ins.op
+            if op == OP_BINARY {
+                let slot = arith.len() as i32
+                arith.push(ArithFeedback.empty(pc as u32, ins.imm as u16))
+                pc_map.push(PcFeedbackRef { kind: FB_KIND_ARITH, slot: slot })
+            } else if op == OP_GET_PROP_IC || op == OP_SET_PROP_IC {
+                let slot = props.len() as i32
+                let ic_idx = if ins.c == 65535 { -1 } else { (ic_base + (ins.c as i64)) as i32 }
+                props.push(PropFeedback.empty(pc as u32, ic_idx, op == OP_SET_PROP_IC))
+                pc_map.push(PcFeedbackRef { kind: FB_KIND_PROP, slot: slot })
+            } else if op == OP_CALL || op == OP_CALL_METHOD || op == OP_CONSTRUCT {
+                let slot = calls.len() as i32
+                calls.push(CallFeedback.empty(pc as u32))
+                pc_map.push(PcFeedbackRef { kind: FB_KIND_CALL, slot: slot })
+            } else if op == OP_JUMP_IF_TRUE || op == OP_JUMP_IF_FALSE || op == OP_JUMP_IF_NULLISH || op == OP_JUMP_IF_NOT_UNDEF {
+                let slot = branches.len() as i32
+                branches.push(BranchFeedback.empty(pc as u32))
+                pc_map.push(PcFeedbackRef { kind: FB_KIND_BRANCH, slot: slot })
+            } else if op == OP_LOOP_BACKEDGE || (op == OP_JUMP && ins.imm <= pc) {
+                let slot = loops.len() as i32
+                let hdr = if ins.imm >= 0 { ins.imm as u32 } else { 0 }
+                loops.push(LoopFeedback.empty(hdr, pc as u32))
+                pc_map.push(PcFeedbackRef { kind: FB_KIND_LOOP, slot: slot })
+            } else {
+                pc_map.push(PcFeedbackRef { kind: FB_KIND_NONE, slot: -1 })
+            }
+            pc += 1
+        }
+
+        let est = (n * 8) +
+            (arith.len() * 16) +
+            (props.len() * 96) +
+            (calls.len() * 32) +
+            (branches.len() * 12) +
+            (loops.len() * 24) + 128
+
+        return FeedbackVector {
+            mod_idx: mod_idx,
+            func_idx: func_idx,
+            estimated_bytes: est,
+            pc_map: move pc_map,
+            arith: move arith,
+            props: move props,
+            calls: move calls,
+            branches: move branches,
+            loops: move loops,
+            deopts: Vec[DeoptFeedback].with_capacity(0),
+        }
+    }
+
+    pub fn record_arith(mut self, pc: i64, lhs_tag: u8, rhs_tag: u8) -> void {
+        if pc < 0 || pc >= self.pc_map.len() { return }
+        let r = self.pc_map.iter_get(pc)
+        if r.kind == FB_KIND_ARITH && r.slot >= 0 {
+            let mut af = self.arith.iter_get(r.slot as i64)
+            af.observe(lhs_tag, rhs_tag)
+            let _ = self.arith.set(r.slot as i64, af)
+        }
+    }
+
+    pub fn record_arith_overflow(mut self, pc: i64) -> void {
+        if pc < 0 || pc >= self.pc_map.len() { return }
+        let r = self.pc_map.iter_get(pc)
+        if r.kind == FB_KIND_ARITH && r.slot >= 0 {
+            let mut af = self.arith.iter_get(r.slot as i64)
+            af.observe_overflow()
+            let _ = self.arith.set(r.slot as i64, af)
+        }
+    }
+
+    pub fn record_branch(mut self, pc: i64, taken: bool) -> void {
+        if pc < 0 || pc >= self.pc_map.len() { return }
+        let r = self.pc_map.iter_get(pc)
+        if r.kind == FB_KIND_BRANCH && r.slot >= 0 {
+            let mut bf = self.branches.iter_get(r.slot as i64)
+            bf.record(taken)
+            let _ = self.branches.set(r.slot as i64, bf)
+        }
+    }
+
+    pub fn record_loop_backedge(mut self, pc: i64) -> i64 {
+        if pc < 0 || pc >= self.pc_map.len() { return 0 }
+        let r = self.pc_map.iter_get(pc)
+        if r.kind == FB_KIND_LOOP && r.slot >= 0 {
+            let mut lf = self.loops.iter_get(r.slot as i64)
+            lf.backedge_count += 1
+            let _ = self.loops.set(r.slot as i64, lf)
+            return lf.backedge_count
+        }
+        return 0
+    }
+
+    pub fn record_deopt(mut self, pc: i64, reason: DeoptReason, tick: i64) -> u32 {
+        let rtag = reason.to_u8()
+        let pcu = if pc >= 0 { pc as u32 } else { 0 }
+        let dlen = self.deopts.len()
+        let mut i = 0
+        while i < dlen {
+            let mut df = self.deopts.iter_get(i)
+            if df.pc == pcu && df.reason == rtag {
+                df.count += 1
+                df.last_event_tick = tick
+                let _ = self.deopts.set(i, df)
+                return df.count
+            }
+            i += 1
+        }
+        if dlen < 32 {
+            self.deopts.push(DeoptFeedback {
+                pc: pcu,
+                reason: rtag,
+                count: 1,
+                last_event_tick: tick,
+            })
+        }
+        return 1
+    }
+}
+
+// ============================================================================
+// FeedbackManager: 2-level lazy allocator bounded by `budget_bytes`
+// ============================================================================
+
+pub struct FeedbackManager {
+    pub budget_bytes: i64,
+    pub used_bytes: i64,
+    /// Per-function lightweight Level-1 metadata (entry/backedge counts, tier, indices).
+    pub units: Vec[UnitExecMetadata],
+    /// Level-2 lazily allocated `FeedbackVector`s (strictly empty while Cold!).
+    pub vectors: Vec[FeedbackVector],
+    /// O(1) `(mod_idx, func_idx) -> unit_idx` flat index tables (zero cold allocation).
+    mod_unit_base: Vec[i32],
+    mod_func_count: Vec[i32],
+    func_to_unit: Vec[i32],
+}
+
+impl FeedbackManager {
+    /// Zero heap allocations on creation (`with_capacity(0)`).
+    pub fn create(budget_bytes: i64) -> FeedbackManager {
+        return FeedbackManager {
+            budget_bytes: if budget_bytes > 0 { budget_bytes } else { DEFAULT_FEEDBACK_BUDGET_BYTES },
+            used_bytes: 0,
+            units: Vec[UnitExecMetadata].with_capacity(0),
+            vectors: Vec[FeedbackVector].with_capacity(0),
+            mod_unit_base: Vec[i32].with_capacity(0),
+            mod_func_count: Vec[i32].with_capacity(0),
+            func_to_unit: Vec[i32].with_capacity(0),
+        }
+    }
+
+    @no_suspend
+    pub fn allocated_vector_count(self) -> i64 {
+        return self.vectors.len()
+    }
+
+    @no_suspend
+    pub fn find_unit_idx(self, mod_idx: u32, func_idx: u32) -> i64 {
+        let mi = mod_idx as i64
+        if mi >= 0 && mi < self.mod_unit_base.len() {
+            let base = self.mod_unit_base.iter_get(mi)
+            let fcnt = self.mod_func_count.iter_get(mi)
+            let fi = func_idx as i64
+            if base >= 0 && fi >= 0 && fi < (fcnt as i64) {
+                return self.func_to_unit.iter_get((base as i64) + fi) as i64
+            }
+        }
+        return -1
+    }
+
+    /// Ensure O(1) slot table capacity for `mod_idx` with `func_count` functions.
+    pub fn ensure_module_slots(mut self, mod_idx: u32, func_count: i64) -> void {
+        let mi = mod_idx as i64
+        if mi < 0 || func_count <= 0 { return }
+        while self.mod_unit_base.len() <= mi {
+            self.mod_unit_base.push(-1)
+            self.mod_func_count.push(0)
+        }
+        if self.mod_unit_base.iter_get(mi) >= 0 {
+            return
+        }
+        let base = self.func_to_unit.len() as i32
+        let _ = self.mod_unit_base.set(mi, base)
+        let _ = self.mod_func_count.set(mi, func_count as i32)
+        self.func_to_unit.reserve(func_count)
+        let mut i = 0
+        while i < func_count {
+            let _ = self.func_to_unit.push_reserved(-1)
+            i += 1
+        }
+    }
+
+    /// Ensure a Level-1 cold metadata slot exists for `(mod_idx, func_idx)`.
+    /// Does NOT allocate a `FeedbackVector`!
+    pub fn get_or_create_unit_fast(mut self, mod_idx: u32, func_idx: u32, func_count: i64, code_len: i64, assumption_epoch: u64) -> i64 {
+        let existing = self.find_unit_idx(mod_idx, func_idx)
+        if existing >= 0 {
+            return existing
+        }
+        self.ensure_module_slots(mod_idx, func_count)
+        let idx = self.units.len()
+        self.units.push(UnitExecMetadata.create_cold(mod_idx, func_idx, code_len, assumption_epoch))
+        let base = self.mod_unit_base.iter_get(mod_idx as i64) as i64
+        let _ = self.func_to_unit.set(base + (func_idx as i64), idx as i32)
+        return idx
+    }
+
+    pub fn get_or_create_unit(mut self, mod_idx: u32, func_idx: u32, code_len: i64, assumption_epoch: u64) -> i64 {
+        let fcnt = (func_idx as i64) + 1
+        return self.get_or_create_unit_fast(mod_idx, func_idx, fcnt, code_len, assumption_epoch)
+    }
+
+    /// Record a function entry in Level-1 metadata. Returns `true` if the unit
+    /// just crossed the warm threshold and should be promoted to `T0Profile`.
+    pub fn record_entry(mut self, unit_idx: i64, policy: TierPolicy) -> bool {
+        if unit_idx < 0 || unit_idx >= self.units.len() {
+            return false
+        }
+        self.units.as_mut_slice()[unit_idx].entry_count += 1
+        let ttag = self.units.as_slice()[unit_idx].tier_tag
+        if ttag == 1 {
+            return false
+        }
+        if ttag == 4 {
+            let mut u = self.units.iter_get(unit_idx)
+            let _ = u.tick_cooldown()
+            let _ = self.units.set(unit_idx, u)
+            return false
+        }
+        return self.units.as_slice()[unit_idx].should_promote_to_profile(policy)
+    }
+
+    /// Record a loop backedge in Level-1 metadata. Returns `true` if the unit
+    /// just crossed the warm threshold and should be promoted to `T0Profile`.
+    pub fn record_backedge(mut self, unit_idx: i64, policy: TierPolicy) -> bool {
+        if unit_idx < 0 || unit_idx >= self.units.len() {
+            return false
+        }
+        self.units.as_mut_slice()[unit_idx].backedge_count += 1
+        let ttag = self.units.as_slice()[unit_idx].tier_tag
+        if ttag == 1 {
+            return false
+        }
+        if ttag == 4 {
+            let mut u = self.units.iter_get(unit_idx)
+            let _ = u.tick_cooldown()
+            let _ = self.units.set(unit_idx, u)
+            return false
+        }
+        return self.units.as_slice()[unit_idx].should_promote_to_profile(policy)
+    }
+
+    /// Install a pre-built `FeedbackVector` for `unit_idx` (enforcing `budget_bytes`).
+    /// Returns the new `fb_idx`, or `-1` if policy/budget rejects it.
+    pub fn try_install_vector(mut self, unit_idx: i64, move vec: FeedbackVector, policy: TierPolicy) -> i64 {
+        if !policy.allows_profiling() {
+            return -1
+        }
+        if unit_idx < 0 || unit_idx >= self.units.len() {
+            return -1
+        }
+        let cur = self.units.iter_get(unit_idx)
+        if cur.feedback_idx >= 0 {
+            return cur.feedback_idx
+        }
+        let need = vec.estimated_bytes
+        if self.used_bytes + need > self.budget_bytes {
+            return -1
+        }
+        let fb_idx = self.vectors.len()
+        self.used_bytes += need
+        self.vectors.push(move vec)
+        self.units.as_mut_slice()[unit_idx].feedback_idx = fb_idx
+        self.units.as_mut_slice()[unit_idx].tier_tag = ExecutionTier.T0Profile.to_u8()
+        return fb_idx
+    }
+
+    /// Lazily allocate a Level-2 `FeedbackVector` when a unit becomes warm.
+    /// Enforces `budget_bytes` (Guardrail G8): returns `-1` cleanly if budget exceeded.
+    pub fn try_promote_unit(mut self, unit_idx: i64, code: []Instr, ic_base: i64, policy: TierPolicy) -> i64 {
+        if !policy.allows_profiling() {
+            return -1
+        }
+        if unit_idx < 0 || unit_idx >= self.units.len() {
+            return -1
+        }
+        let cur = self.units.iter_get(unit_idx)
+        if cur.feedback_idx >= 0 {
+            return cur.feedback_idx
+        }
+        let vec = FeedbackVector.build_for_code(cur.mod_idx, cur.func_idx, code, ic_base)
+        return self.try_install_vector(unit_idx, move vec, policy)
+    }
+}

@@ -4,14 +4,18 @@
 
 package x.script
 
+import assumptions
 import atom
 import diagnostic
+import feedback
 import interrupt
 import heap
 import host
 import m1_contract
 import m1_execution_types
 import opcode
+import quickening
+import runtime_contract
 import shape
 import value
 import std.collections.{Vec}
@@ -57,6 +61,7 @@ struct FrameMeta {
     susp_token: u64,
     f_rcount: i64,
     ic_base: i64,
+    unit_idx: i64,
     is_isolated: bool,
     has_disposal: bool,
     disposal: DisposeWork,
@@ -207,6 +212,13 @@ pub struct RegisterVm {
     pub realm: Realm,
     pub lang: dyn LangSemantics,
     pub interrupt: Vec[Option[InterruptHandle]],
+    pub tier_policy: TierPolicy,
+    pub feedback: FeedbackManager,
+    pub quickening: QuickeningTable,
+    pub assumptions: AssumptionRegistry,
+    pub pics: Vec[ShapePic],
+    pub mega_cache: MegamorphicPropCache,
+    pub p0_metrics: P0Metrics,
     dispatch_ticks: Vec[i64],
     frame_meta: Vec[FrameMeta],
     handler_errors: Vec[HandlerErrMeta],
@@ -233,6 +245,13 @@ impl RegisterVm {
             realm: move realm,
             lang: lang,
             interrupt: intr,
+            tier_policy: TierPolicy.Adaptive,
+            feedback: FeedbackManager.create(DEFAULT_FEEDBACK_BUDGET_BYTES),
+            quickening: QuickeningTable.create(),
+            assumptions: AssumptionRegistry.create(),
+            pics: Vec[ShapePic].with_capacity(0),
+            mega_cache: MegamorphicPropCache.create(),
+            p0_metrics: P0Metrics.zero(),
             dispatch_ticks: dt,
             frame_meta: Vec[FrameMeta].with_capacity(16),
             handler_errors: Vec[HandlerErrMeta].with_capacity(8),
@@ -242,6 +261,225 @@ impl RegisterVm {
             stat_temp_arg_vec_allocs: stat_vec,
             stat_arguments_array_allocs: stat_args,
         }
+    }
+
+    pub fn set_tier_policy(mut self, policy: TierPolicy) -> void {
+        self.tier_policy = policy
+    }
+
+    @no_suspend
+    pub fn get_tier_policy(self) -> TierPolicy {
+        return self.tier_policy
+    }
+
+    @no_suspend
+    pub fn feedback_vector_count(self) -> i64 {
+        return self.feedback.allocated_vector_count()
+    }
+
+    @no_suspend
+    pub fn dispatch_plan_count(self) -> i64 {
+        return self.quickening.plan_count()
+    }
+
+    @no_suspend
+    pub fn p0_snapshot(self) -> P0Metrics {
+        return self.p0_metrics
+    }
+
+    pub fn reset_p0_metrics(mut self) -> void {
+        self.p0_metrics = P0Metrics.zero()
+    }
+
+    @no_suspend
+    pub fn pic_at(self, ic_slot: i64) -> Option[ShapePic] {
+        if ic_slot < 0 || ic_slot >= self.pics.len() {
+            return None
+        }
+        return Some(self.pics.iter_get(ic_slot))
+    }
+
+    @no_suspend
+    pub fn unit_metadata(self, mod_idx: u32, func_idx: u32) -> Option[UnitExecMetadata] {
+        let idx = self.feedback.find_unit_idx(mod_idx, func_idx)
+        if idx < 0 {
+            return None
+        }
+        return Some(self.feedback.units.iter_get(idx))
+    }
+
+    fn ensure_pic_slot(mut self, ic_slot: i64) -> void {
+        if ic_slot < 0 { return }
+        while self.pics.len() <= ic_slot {
+            self.pics.push(ShapePic.uninitialized())
+        }
+    }
+
+    fn drain_assumption_invalidations(mut self) -> i64 {
+        let mut count: i64 = 0
+        while let Some(pidx) = self.assumptions.pop_invalidated_plan() {
+            self.quickening.invalidate_plan(pidx as i64)
+            let ulen = self.feedback.units.len()
+            let mut ui = 0
+            while ui < ulen {
+                if self.feedback.units.as_slice()[ui].plan_idx == (pidx as i64) {
+                    self.feedback.units.as_mut_slice()[ui].plan_idx = -1
+                }
+                ui += 1
+            }
+            count += 1
+        }
+        self.p0_metrics.assumption_invalidations += count
+        return count
+    }
+
+    pub fn sync_assumptions(mut self) -> i64 {
+        let _ = self.assumptions.sync_shape_table_epochs(
+            self.realm.shapes.proto_epoch(),
+            self.realm.shapes.mutation_epoch(),
+        )
+        return self.drain_assumption_invalidations()
+    }
+
+    fn on_global_assumption_mutated(mut self, atom_id: u32) -> void {
+        let notified = self.assumptions.on_global_mutated(atom_id)
+        if notified > 0 || self.assumptions.has_pending_plan_invalidations() {
+            let _ = self.drain_assumption_invalidations()
+        }
+    }
+
+    fn on_proto_assumption_mutated(mut self, proto_obj_id: i64) -> void {
+        let notified = self.assumptions.on_prototype_mutated(proto_obj_id)
+        if notified > 0 || self.assumptions.has_pending_plan_invalidations() {
+            let _ = self.drain_assumption_invalidations()
+        }
+    }
+
+    fn on_object_assumption_mutated(mut self, oid: i64) -> void {
+        if self.assumptions.cell_count() == 0 {
+            return
+        }
+        let notified_p = self.assumptions.on_prototype_mutated(oid)
+        let mut notified_s: u32 = 0
+        if oid >= 0 && oid < self.realm.objects.len() {
+            let sh = self.realm.objects.as_slice()[oid].shape_id
+            notified_s = self.assumptions.on_shape_mutated(sh)
+        }
+        if notified_p > 0 || notified_s > 0 || self.assumptions.has_pending_plan_invalidations() {
+            let _ = self.drain_assumption_invalidations()
+        }
+    }
+
+    fn promote_unit_to_profile(mut self, unit_idx: i64, mod_idx: u32, func_idx: u32, ic_base: i64) -> void {
+        if !self.tier_policy.allows_profiling() || unit_idx < 0 || unit_idx >= self.feedback.units.len() {
+            return
+        }
+        let mi = mod_idx as i64
+        let fi = func_idx as i64
+        let reg_count = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].reg_count as i64
+        let had_fb = self.feedback.units.as_slice()[unit_idx].feedback_idx >= 0
+        if !had_fb {
+            let built_vec = FeedbackVector.build_for_code(
+                mod_idx,
+                func_idx,
+                self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].code.as_slice(),
+                ic_base,
+            )
+            let fb_idx = self.feedback.try_install_vector(unit_idx, move built_vec, self.tier_policy)
+            if fb_idx >= 0 {
+                self.p0_metrics.feedback_allocs += 1
+            }
+        }
+        if self.tier_policy.allows_quickening() && self.feedback.units.as_slice()[unit_idx].plan_idx < 0 {
+            let plan = DispatchPlan.build(
+                mod_idx,
+                func_idx,
+                self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].code.as_slice(),
+                reg_count,
+                ic_base,
+                self.assumptions.current_epoch(),
+                self.realm.shapes.proto_epoch(),
+            )
+            let plan_idx = self.quickening.add_plan(move plan)
+            self.feedback.units.as_mut_slice()[unit_idx].plan_idx = plan_idx
+            self.p0_metrics.dispatch_plan_allocs += 1
+            // Pre-specialize any property IC sites that already warmed up while Cold.
+            let clen = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].code.len()
+            let mut pc = 0
+            while pc < clen {
+                let ins = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].code.iter_get(pc)
+                if (ins.op == OP_GET_PROP_IC || ins.op == OP_SET_PROP_IC) && ins.c != 65535 {
+                    let ic_idx = ic_base + (ins.c as i64)
+                    if ic_idx >= 0 && ic_idx < self.pics.len() {
+                        let pic = self.pics.iter_get(ic_idx)
+                        if pic.state == PIC_STATE_MONO || pic.state == PIC_STATE_POLY {
+                            if ins.op == OP_GET_PROP_IC {
+                                self.specialize_plan_get_prop(plan_idx, pc, mi, fi, ic_base, ic_idx as i32, pic)
+                            } else {
+                                self.quickening.plans.as_mut_slice()[plan_idx].specialize_set_prop(pc, ins, ic_idx as i32, pic)
+                            }
+                        }
+                    }
+                }
+                pc += 1
+            }
+        }
+    }
+
+    fn specialize_plan_get_prop(mut self, plan_idx: i64, pc: i64, mi: i64, fi: i64, ic_base: i64, ic_idx: i32, pic: ShapePic) -> void {
+        if plan_idx < 0 || plan_idx >= self.quickening.plans.len() {
+            return
+        }
+        let clen = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].code.len()
+        if pc < 0 || pc >= clen { return }
+        let ins = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].code.iter_get(pc)
+        let mut next_ins: Option[Instr] = None
+        let mut next_jt = true
+        let mut next_pic: Option[ShapePic] = None
+        if pc + 1 < clen {
+            let nins = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].code.iter_get(pc + 1)
+            next_ins = Some(nins)
+            next_jt = self.quickening.plans.as_slice()[plan_idx].is_jump_target(pc + 1)
+            if nins.op == OP_GET_PROP_IC && nins.c != 65535 {
+                let nic = ic_base + (nins.c as i64)
+                if nic >= 0 && nic < self.pics.len() {
+                    next_pic = Some(self.pics.iter_get(nic))
+                }
+            }
+        }
+        self.quickening.plans.as_mut_slice()[plan_idx].specialize_get_prop(
+            pc, ins, ic_idx, pic, next_ins, next_jt, next_pic, false,
+        )
+        // Also check backward chain fusion: if pc-1 was a mono GET_PROP_IC feeding pc!
+        if pc > 0 && pic.state == PIC_STATE_MONO && pic.e0.kind == PIC_KIND_OWN_DATA &&
+           !self.quickening.plans.as_slice()[plan_idx].is_jump_target(pc) {
+            let prev_ins = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].code.iter_get(pc - 1)
+            let prev_q = self.quickening.plans.as_slice()[plan_idx].ops.iter_get(pc - 1)
+            if prev_ins.op == OP_GET_PROP_IC && prev_q.qop == QOP_GET_PROP_MONO && prev_ins.a == ins.b && prev_ins.c != 65535 {
+                let prev_ic = ic_base + (prev_ins.c as i64)
+                if prev_ic >= 0 && prev_ic < self.pics.len() {
+                    let prev_pic = self.pics.iter_get(prev_ic)
+                    if prev_pic.state == PIC_STATE_MONO && prev_pic.e0.kind == PIC_KIND_OWN_DATA {
+                        self.quickening.plans.as_mut_slice()[plan_idx].specialize_get_prop(
+                            pc - 1, prev_ins, prev_ic as i32, prev_pic, Some(ins), false, Some(pic), false,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_frame_enter_profile(mut self, mod_idx: u32, func_idx: u32, code_len: i64, ic_base: i64) -> i64 {
+        if self.tier_policy == TierPolicy.InterpreterOnly {
+            return -1
+        }
+        let fcnt = self.realm.modules.as_slice()[mod_idx as i64].module.funcs.len()
+        let unit_idx = self.feedback.get_or_create_unit_fast(mod_idx, func_idx, fcnt, code_len, self.assumptions.current_epoch())
+        self.p0_metrics.function_entries += 1
+        if self.feedback.record_entry(unit_idx, self.tier_policy) {
+            self.promote_unit_to_profile(unit_idx, mod_idx, func_idx, ic_base)
+        }
+        return unit_idx
     }
 
     pub fn temp_arg_vec_allocs(self) -> i64 {
@@ -1966,12 +2204,15 @@ impl RegisterVm {
             continuation: cont,
             pending: Completion.normal(),
         })
+        let susp_clen = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].code.len()
+        let susp_unit_idx = self.on_frame_enter_profile(mod_idx, func_idx, susp_clen, ic_base)
         self.frame_meta.push(FrameMeta {
             closure_idx: -1,
             susp_idx: sidx,
             susp_token: susp_token,
             f_rcount: f_rcount,
             ic_base: ic_base,
+            unit_idx: susp_unit_idx,
             is_isolated: is_isolated,
             has_disposal: false,
             disposal: empty_dispose_work(),
@@ -2033,12 +2274,15 @@ impl RegisterVm {
             continuation: CallContinuation { kind: CONT_NATIVE_RETURN, destination: -1, receiver: ScriptValue.undefined() },
             pending: Completion.normal(),
         })
+        let mod_clen = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].code.len()
+        let mod_unit_idx = self.on_frame_enter_profile(mod_idx, func_idx, mod_clen, ic_base)
         self.frame_meta.push(FrameMeta {
             closure_idx: -1,
             susp_idx: -1,
             susp_token: 0,
             f_rcount: f_rcount,
             ic_base: ic_base,
+            unit_idx: mod_unit_idx,
             is_isolated: is_isolated,
             has_disposal: false,
             disposal: empty_dispose_work(),
@@ -2182,12 +2426,15 @@ impl RegisterVm {
             continuation: cont,
             pending: Completion.normal(),
         })
+        let pcw_clen = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].code.len()
+        let pcw_unit_idx = self.on_frame_enter_profile(cl_mod, cl_func, pcw_clen, ic_base)
         self.frame_meta.push(FrameMeta {
             closure_idx: cidx,
             susp_idx: -1,
             susp_token: 0,
             f_rcount: f_rcount,
             ic_base: ic_base,
+            unit_idx: pcw_unit_idx,
             is_isolated: is_isolated,
             has_disposal: false,
             disposal: empty_dispose_work(),
@@ -2288,12 +2535,15 @@ impl RegisterVm {
             continuation: cont,
             pending: Completion.normal(),
         })
+        let pcw_clen = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].code.len()
+        let pcw_unit_idx = self.on_frame_enter_profile(cl_mod, cl_func, pcw_clen, ic_base)
         self.frame_meta.push(FrameMeta {
             closure_idx: cidx,
             susp_idx: -1,
             susp_token: 0,
             f_rcount: f_rcount,
             ic_base: ic_base,
+            unit_idx: pcw_unit_idx,
             is_isolated: is_isolated,
             has_disposal: false,
             disposal: empty_dispose_work(),
@@ -2751,12 +3001,31 @@ impl RegisterVm {
                 return self.namespace_value(exotic_idx, key)
             }
             if exotic_kind != EXOTIC_PROXY {
-                if ic_slot >= 0 {
-                    let ic = self.realm.ics.iter_get(ic_slot)
-                    if ic.shape_id == (shape_id as i64) && ic.slot >= 0 {
-                        let hits = self.realm.counter(CNT_IC_HITS)
-                        self.realm.set_counter(CNT_IC_HITS, hits + 1)
-                        return Ok(self.realm.objects.as_slice()[oid].slots.iter_get(ic.slot))
+                if ic_slot >= 0 && ic_slot < self.pics.len() {
+                    let pic = self.pics.iter_get(ic_slot)
+                    if pic.state == PIC_STATE_MONO {
+                        if pic.e0.shape_id == (shape_id as i32) && pic.e0.kind == PIC_KIND_OWN_DATA {
+                            let hits = self.realm.counter(CNT_IC_HITS)
+                            self.realm.set_counter(CNT_IC_HITS, hits + 1)
+                            self.p0_metrics.pic_mono_hits += 1
+                            return Ok(self.realm.objects.as_slice()[oid].slots.iter_get(pic.e0.slot as i64))
+                        }
+                    } else if pic.state == PIC_STATE_POLY {
+                        let pslot = pic.lookup_own(shape_id)
+                        if pslot >= 0 {
+                            let hits = self.realm.counter(CNT_IC_HITS)
+                            self.realm.set_counter(CNT_IC_HITS, hits + 1)
+                            self.p0_metrics.pic_poly_hits += 1
+                            return Ok(self.realm.objects.as_slice()[oid].slots.iter_get(pslot as i64))
+                        }
+                    } else if pic.state == PIC_STATE_MEGA {
+                        let mslot = self.mega_cache.lookup(shape_id, key, false)
+                        if mslot >= 0 {
+                            let hits = self.realm.counter(CNT_IC_HITS)
+                            self.realm.set_counter(CNT_IC_HITS, hits + 1)
+                            self.p0_metrics.pic_mega_hits += 1
+                            return Ok(self.realm.objects.as_slice()[oid].slots.iter_get(mslot as i64))
+                        }
                     }
                 }
                 if let Some(prop) = self.realm.shapes.find_prop(shape_id, key) {
@@ -2764,7 +3033,15 @@ impl RegisterVm {
                         if ic_slot >= 0 {
                             let misses = self.realm.counter(CNT_IC_MISSES)
                             self.realm.set_counter(CNT_IC_MISSES, misses + 1)
+                            self.p0_metrics.pic_misses += 1
                             let _ = self.realm.ics.set(ic_slot, InlineCache { shape_id: shape_id as i64, slot: prop.slot as i64 })
+                            self.ensure_pic_slot(ic_slot)
+                            let mut pic = self.pics.iter_get(ic_slot)
+                            let next_state = pic.record_own_data(shape_id, prop.slot, prop.attrs)
+                            let _ = self.pics.set(ic_slot, pic)
+                            if next_state == PIC_STATE_MEGA {
+                                self.mega_cache.insert(shape_id, key, prop.slot, false, prop.attrs)
+                            }
                         }
                         return Ok(self.realm.objects.as_slice()[oid].slots.iter_get(prop.slot as i64))
                     }
@@ -2788,14 +3065,39 @@ impl RegisterVm {
             let oid = recv.obj_id() as i64
             let exotic_kind = self.realm.objects.as_slice()[oid].exotic_kind
             let shape_id = self.realm.objects.as_slice()[oid].shape_id
-            if exotic_kind == EXOTIC_ORDINARY {
-                if ic_slot >= 0 {
-                    let ic = self.realm.ics.iter_get(ic_slot)
-                    if ic.shape_id == (shape_id as i64) && ic.slot >= 0 {
-                        let hits = self.realm.counter(CNT_IC_HITS)
-                        self.realm.set_counter(CNT_IC_HITS, hits + 1)
-                        let _ = self.realm.objects.as_mut_slice()[oid].slots.set(ic.slot, val)
-                        return Ok(void)
+            let flags = self.realm.objects.as_slice()[oid].flags
+            if exotic_kind == EXOTIC_ORDINARY && (flags & OBJ_FROZEN) == 0 {
+                if ic_slot >= 0 && ic_slot < self.pics.len() {
+                    let pic = self.pics.iter_get(ic_slot)
+                    if pic.state == PIC_STATE_MONO {
+                        if pic.e0.shape_id == (shape_id as i32) && pic.e0.kind == PIC_KIND_OWN_DATA && (pic.e0.attrs & PROP_WRITABLE) != 0 {
+                            let hits = self.realm.counter(CNT_IC_HITS)
+                            self.realm.set_counter(CNT_IC_HITS, hits + 1)
+                            self.p0_metrics.pic_mono_hits += 1
+                            let _ = self.realm.objects.as_mut_slice()[oid].slots.set(pic.e0.slot as i64, val)
+                            self.on_object_assumption_mutated(oid)
+                            return Ok(void)
+                        }
+                    } else if pic.state == PIC_STATE_POLY {
+                        let pslot = pic.lookup_own(shape_id)
+                        if pslot >= 0 {
+                            let hits = self.realm.counter(CNT_IC_HITS)
+                            self.realm.set_counter(CNT_IC_HITS, hits + 1)
+                            self.p0_metrics.pic_poly_hits += 1
+                            let _ = self.realm.objects.as_mut_slice()[oid].slots.set(pslot as i64, val)
+                            self.on_object_assumption_mutated(oid)
+                            return Ok(void)
+                        }
+                    } else if pic.state == PIC_STATE_MEGA {
+                        let mslot = self.mega_cache.lookup(shape_id, key, true)
+                        if mslot >= 0 {
+                            let hits = self.realm.counter(CNT_IC_HITS)
+                            self.realm.set_counter(CNT_IC_HITS, hits + 1)
+                            self.p0_metrics.pic_mega_hits += 1
+                            let _ = self.realm.objects.as_mut_slice()[oid].slots.set(mslot as i64, val)
+                            self.on_object_assumption_mutated(oid)
+                            return Ok(void)
+                        }
                     }
                 }
                 if let Some(prop) = self.realm.shapes.find_prop(shape_id, key) {
@@ -2803,16 +3105,33 @@ impl RegisterVm {
                         if ic_slot >= 0 {
                             let misses = self.realm.counter(CNT_IC_MISSES)
                             self.realm.set_counter(CNT_IC_MISSES, misses + 1)
+                            self.p0_metrics.pic_misses += 1
                             let _ = self.realm.ics.set(ic_slot, InlineCache { shape_id: shape_id as i64, slot: prop.slot as i64 })
+                            self.ensure_pic_slot(ic_slot)
+                            let mut pic = self.pics.iter_get(ic_slot)
+                            let next_state = pic.record_own_data(shape_id, prop.slot, prop.attrs)
+                            let _ = self.pics.set(ic_slot, pic)
+                            if next_state == PIC_STATE_MEGA {
+                                self.mega_cache.insert(shape_id, key, prop.slot, true, prop.attrs)
+                            }
                         }
                         let _ = self.realm.objects.as_mut_slice()[oid].slots.set(prop.slot as i64, val)
+                        self.on_object_assumption_mutated(oid)
                         return Ok(void)
                     }
                 }
             }
         }
         let lang = self.lang
-        return lang.set_prop_slow(mut self, recv, key, val)
+        let res = lang.set_prop_slow(mut self, recv, key, val)
+        if recv.is_object() {
+            let oid = recv.obj_id() as i64
+            self.on_object_assumption_mutated(oid)
+            if oid == self.realm.counter(CNT_GLOBAL_OBJ) {
+                self.on_global_assumption_mutated(key)
+            }
+        }
+        return res
     }
 
     fn lookup_name(mut self, mod_idx: u32, atom: u32) -> Option[ScriptValue] {
@@ -2987,18 +3306,61 @@ impl RegisterVm {
         let mut pc: i64 = 0
         let mut f_rcount: i64 = 0
         let mut ic_base: i64 = 0
+        let mut unit_idx: i64 = -1
+        let mut plan_idx: i64 = -1
+        let mut fb_idx: i64 = -1
         let mut is_isolated: bool = false
         let mut handler_base: i64 = 0
         let mut dispose_base: i64 = 0
         let mut code_len: i64 = 0
+        let mut hot_ic_hits: i64 = 0
+        let mut hot_quick_hits: i64 = 0
+        let mut hot_super_hits: i64 = 0
+        let mut hot_backedges: i64 = 0
         while self.realm.exec_state.frames.len() > floor {
             if reload_frame {
                 ticks = self.dispatch_ticks.iter_get(0)
+                if hot_ic_hits > 0 {
+                    let cur_h = self.realm.counters.iter_get(CNT_IC_HITS)
+                    let _ = self.realm.counters.set(CNT_IC_HITS, cur_h + hot_ic_hits)
+                    self.p0_metrics.pic_mono_hits += hot_ic_hits
+                    hot_ic_hits = 0
+                }
+                if hot_quick_hits > 0 {
+                    self.p0_metrics.quickened_hits += hot_quick_hits
+                    hot_quick_hits = 0
+                }
+                if hot_super_hits > 0 {
+                    self.p0_metrics.superinstr_hits += hot_super_hits
+                    hot_super_hits = 0
+                }
+                if hot_backedges > 0 {
+                    self.p0_metrics.loop_backedges += hot_backedges
+                    hot_backedges = 0
+                }
             }
             ticks += 1
             if ticks >= INTERRUPT_POLL_INTERVAL {
                 ticks = 0
                 let _ = self.dispatch_ticks.set(0, 0)
+                if hot_ic_hits > 0 {
+                    let cur_h = self.realm.counters.iter_get(CNT_IC_HITS)
+                    let _ = self.realm.counters.set(CNT_IC_HITS, cur_h + hot_ic_hits)
+                    self.p0_metrics.pic_mono_hits += hot_ic_hits
+                    hot_ic_hits = 0
+                }
+                if hot_quick_hits > 0 {
+                    self.p0_metrics.quickened_hits += hot_quick_hits
+                    hot_quick_hits = 0
+                }
+                if hot_super_hits > 0 {
+                    self.p0_metrics.superinstr_hits += hot_super_hits
+                    hot_super_hits = 0
+                }
+                if hot_backedges > 0 {
+                    self.p0_metrics.loop_backedges += hot_backedges
+                    hot_backedges = 0
+                }
                 if !reload_frame {
                     self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = pc
                 }
@@ -3011,6 +3373,7 @@ impl RegisterVm {
                     }
                 }
                 let _ = gc_safepoint(mut self.realm)
+                let _ = self.sync_assumptions()
                 reload_frame = true
             }
 
@@ -3274,6 +3637,19 @@ impl RegisterVm {
             dispose_base = ef.dispose_base
             f_rcount = self.frame_meta.as_slice()[top_idx].f_rcount
             ic_base = self.frame_meta.as_slice()[top_idx].ic_base
+            unit_idx = self.frame_meta.as_slice()[top_idx].unit_idx
+            if unit_idx >= 0 && unit_idx < self.feedback.units.len() {
+                let u = self.feedback.units.iter_get(unit_idx)
+                fb_idx = u.feedback_idx
+                if u.plan_idx >= 0 && u.plan_idx < self.quickening.plans.len() && self.quickening.plans.as_slice()[u.plan_idx].valid {
+                    plan_idx = u.plan_idx
+                } else {
+                    plan_idx = -1
+                }
+            } else {
+                fb_idx = -1
+                plan_idx = -1
+            }
             is_isolated = self.frame_meta.as_slice()[top_idx].is_isolated
             code_len = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].code.len()
             reload_frame = false
@@ -3282,6 +3658,24 @@ impl RegisterVm {
             if pc >= code_len {
                 self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = pc
                 let _ = self.dispatch_ticks.set(0, ticks)
+                if hot_ic_hits > 0 {
+                    let cur_h = self.realm.counters.iter_get(CNT_IC_HITS)
+                    let _ = self.realm.counters.set(CNT_IC_HITS, cur_h + hot_ic_hits)
+                    self.p0_metrics.pic_mono_hits += hot_ic_hits
+                    hot_ic_hits = 0
+                }
+                if hot_quick_hits > 0 {
+                    self.p0_metrics.quickened_hits += hot_quick_hits
+                    hot_quick_hits = 0
+                }
+                if hot_super_hits > 0 {
+                    self.p0_metrics.superinstr_hits += hot_super_hits
+                    hot_super_hits = 0
+                }
+                if hot_backedges > 0 {
+                    self.p0_metrics.loop_backedges += hot_backedges
+                    hot_backedges = 0
+                }
                 reload_frame = true
                 let has_d = self.realm.exec_state.disposals.len() > dispose_base
                 let has_h = self.realm.exec_state.handlers.len() > handler_base
@@ -3300,7 +3694,491 @@ impl RegisterVm {
                 continue
             }
 
-            let ins = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].code.iter_get(pc)
+            // ----------------------------------------------------------------
+            // Tier-0 Quickened DispatchPlan + PGO Superinstructions fastpath
+            // (Immutable KBC is NEVER mutated; any guard miss de-specializes
+            //  cleanly and falls through to canonical KBC execution at `pc`!)
+            // ----------------------------------------------------------------
+            if plan_idx >= 0 {
+                let q = self.quickening.plans.as_slice()[plan_idx].ops.iter_get(pc)
+                let qop = q.qop
+                if qop != QOP_GENERIC {
+                    if qop == QOP_GET_PROP_MONO {
+                        let recv = self.realm.exec_state.reg_stack.iter_get(base + (q.b as i64))
+                        if recv.tag == TAG_OBJECT {
+                            let oid = recv.aux as i64
+                            let sh = self.realm.objects.as_slice()[oid].shape_id
+                            let ek = self.realm.objects.as_slice()[oid].exotic_kind
+                            if (sh as i32) == q.aux0 && ek != EXOTIC_PROXY && ek != EXOTIC_MODULE_NAMESPACE {
+                                let v = self.realm.objects.as_slice()[oid].slots.iter_get(q.aux1 as i64)
+                                let _ = self.realm.exec_state.reg_stack.set(base + (q.a as i64), v)
+                                hot_ic_hits += 1
+                                hot_quick_hits += 1
+                                pc += 1
+                                continue
+                            }
+                        }
+                        self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_GENERIC)
+                        self.p0_metrics.quickened_despecs += 1
+                        if fb_idx >= 0 {
+                            let _ = self.feedback.vectors.as_mut_slice()[fb_idx].record_deopt(pc, DeoptReason.ShapeGuardFailed, ticks)
+                        }
+                    } else if qop == QOP_INC_I32 {
+                        let x = self.realm.exec_state.reg_stack.iter_get(base + (q.b as i64))
+                        if x.tag == TAG_INT {
+                            let res = if (q.flags & QFLAG_IS_SUB) != 0 { x.payload - q.imm } else { x.payload + q.imm }
+                            if res >= -2147483648 && res <= 2147483647 {
+                                let _ = self.realm.exec_state.reg_stack.set(base + (q.a as i64), ScriptValue.from_i64(res))
+                                hot_super_hits += 1
+                                hot_quick_hits += 1
+                                ticks += 4
+                                pc += 5
+                                continue
+                            }
+                            if fb_idx >= 0 {
+                                self.feedback.vectors.as_mut_slice()[fb_idx].record_arith_overflow(pc + 3)
+                                let _ = self.feedback.vectors.as_mut_slice()[fb_idx].record_deopt(pc, DeoptReason.IntOverflow, ticks)
+                            }
+                        } else if fb_idx >= 0 {
+                            let _ = self.feedback.vectors.as_mut_slice()[fb_idx].record_deopt(pc, DeoptReason.TypeGuardFailed, ticks)
+                        }
+                        self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_GENERIC)
+                        self.p0_metrics.quickened_despecs += 1
+                    } else if qop == QOP_MOVE_LOAD_CMP_JMP_I32 || qop == QOP_LOAD_CMP_JMP_I32 {
+                        let lhs = self.realm.exec_state.reg_stack.iter_get(base + (q.b as i64))
+                        if lhs.tag == TAG_INT {
+                            let lv = if (q.flags & QFLAG_RHS_IS_IMM) != 0 { lhs.payload } else { q.imm }
+                            let rv = if (q.flags & QFLAG_RHS_IS_IMM) != 0 { q.imm } else { lhs.payload }
+                            let ok = if q.subop == QCMP_LT { lv < rv }
+                                     else if q.subop == QCMP_LE { lv <= rv }
+                                     else if q.subop == QCMP_GT { lv > rv }
+                                     else { lv >= rv }
+                            if (q.flags & QFLAG_WRITE_TMP) != 0 {
+                                let _ = self.realm.exec_state.reg_stack.set(base + (q.a as i64), ScriptValue.from_bool(ok))
+                            }
+                            let step_len = q.len as i64
+                            hot_super_hits += 1
+                            hot_quick_hits += 1
+                            ticks += step_len - 1
+                            let next_pc = pc + step_len
+                            if !ok {
+                                let target = q.aux0 as i64
+                                if target < next_pc {
+                                    let fuel = self.realm.counters.iter_get(CNT_FUEL)
+                                    if fuel < 1 {
+                                        self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = next_pc
+                                        let _ = self.dispatch_ticks.set(0, ticks)
+                                        let _ = self.realm.counters.set(CNT_FUEL, 0)
+                                        self.set_frame_pending_err(top_idx, ScriptError.runtime(ScriptErrKind.FuelExhausted, "RangeError", "script execution fuel limit exceeded"))
+                                        reload_frame = true
+                                        continue
+                                    }
+                                    let _ = self.realm.counters.set(CNT_FUEL, fuel - 1)
+                                }
+                                pc = target
+                            } else {
+                                pc = next_pc
+                            }
+                            continue
+                        }
+                        self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_GENERIC)
+                        self.p0_metrics.quickened_despecs += 1
+                        if fb_idx >= 0 {
+                            let _ = self.feedback.vectors.as_mut_slice()[fb_idx].record_deopt(pc, DeoptReason.TypeGuardFailed, ticks)
+                        }
+                    } else if qop == QOP_MOVE_MOVE_ADD_MOVE_I32 || qop == QOP_ADD_MOVE_I32 {
+                        let lhs = self.realm.exec_state.reg_stack.iter_get(base + (q.b as i64))
+                        let rhs = self.realm.exec_state.reg_stack.iter_get(base + (q.c as i64))
+                        if lhs.tag == TAG_INT && rhs.tag == TAG_INT {
+                            let res = if (q.flags & QFLAG_IS_SUB) != 0 { lhs.payload - rhs.payload } else { lhs.payload + rhs.payload }
+                            if res >= -2147483648 && res <= 2147483647 {
+                                let _ = self.realm.exec_state.reg_stack.set(base + (q.a as i64), ScriptValue.from_i64(res))
+                                let step_len = q.len as i64
+                                hot_super_hits += 1
+                                hot_quick_hits += 1
+                                ticks += step_len - 1
+                                pc += step_len
+                                continue
+                            }
+                            if fb_idx >= 0 {
+                                self.feedback.vectors.as_mut_slice()[fb_idx].record_arith_overflow(pc)
+                                let _ = self.feedback.vectors.as_mut_slice()[fb_idx].record_deopt(pc, DeoptReason.IntOverflow, ticks)
+                            }
+                        } else if fb_idx >= 0 {
+                            self.feedback.vectors.as_mut_slice()[fb_idx].record_arith(pc, lhs.tag, rhs.tag)
+                            let _ = self.feedback.vectors.as_mut_slice()[fb_idx].record_deopt(pc, DeoptReason.TypeGuardFailed, ticks)
+                        }
+                        self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_GENERIC)
+                        self.p0_metrics.quickened_despecs += 1
+                    } else if qop == QOP_GET_GLOBAL_CONST {
+                        if !is_isolated && self.assumptions.is_valid(q.aux2 as u32) {
+                            let vtag = q.aux0 as u8
+                            let vaux = q.aux1 as u32
+                            if vtag != TAG_OBJECT || self.realm.is_object_alive(vaux) {
+                                let _ = self.realm.exec_state.reg_stack.set(base + (q.a as i64), ScriptValue {
+                                    tag: vtag,
+                                    flags: 0,
+                                    extra: 0,
+                                    aux: vaux,
+                                    payload: q.imm,
+                                })
+                                hot_quick_hits += 1
+                                pc += 1
+                                continue
+                            }
+                        }
+                        self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_GENERIC)
+                        self.p0_metrics.quickened_despecs += 1
+                        if fb_idx >= 0 {
+                            let _ = self.feedback.vectors.as_mut_slice()[fb_idx].record_deopt(pc, DeoptReason.AssumptionInvalidated, ticks)
+                        }
+                    } else if qop == QOP_GET_GLOBAL_LEX {
+                        if !is_isolated {
+                            if let Some(gv) = self.realm.lexical_globals.get_copy(q.imm) {
+                                if !gv.is_uninitialized() {
+                                    let _ = self.realm.exec_state.reg_stack.set(base + (q.a as i64), gv)
+                                    hot_quick_hits += 1
+                                    pc += 1
+                                    continue
+                                }
+                            }
+                        }
+                        self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_GENERIC)
+                        self.p0_metrics.quickened_despecs += 1
+                    } else if qop == QOP_SET_GLOBAL_LEX {
+                        if !is_isolated && (self.realm.lexical_const_globals.get_copy(q.imm) ?? 0) == 0 {
+                            if let Some(cur_lex) = self.realm.lexical_globals.get_copy(q.imm) {
+                                if !cur_lex.is_uninitialized() {
+                                    let new_v = self.realm.exec_state.reg_stack.iter_get(base + (q.a as i64))
+                                    let _ = self.realm.lexical_globals.insert(q.imm, new_v)
+                                    self.on_global_assumption_mutated(q.imm as u32)
+                                    hot_quick_hits += 1
+                                    pc += 1
+                                    continue
+                                }
+                            }
+                        }
+                        self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_GENERIC)
+                        self.p0_metrics.quickened_despecs += 1
+                    } else if qop == QOP_LOAD_ADD_MOVE_I32 || qop == QOP_LOAD_ADD_I32 {
+                        let x = self.realm.exec_state.reg_stack.iter_get(base + (q.b as i64))
+                        if x.tag == TAG_INT {
+                            let res = if (q.flags & QFLAG_IS_SUB) != 0 { x.payload - q.imm } else { x.payload + q.imm }
+                            if res >= -2147483648 && res <= 2147483647 {
+                                let _ = self.realm.exec_state.reg_stack.set(base + (q.a as i64), ScriptValue.from_i64(res))
+                                hot_super_hits += 1
+                                hot_quick_hits += 1
+                                ticks += (q.len as i64) - 1
+                                pc += q.len as i64
+                                continue
+                            }
+                            if fb_idx >= 0 {
+                                self.feedback.vectors.as_mut_slice()[fb_idx].record_arith_overflow(pc + 1)
+                                let _ = self.feedback.vectors.as_mut_slice()[fb_idx].record_deopt(pc, DeoptReason.IntOverflow, ticks)
+                            }
+                        } else if fb_idx >= 0 {
+                            let _ = self.feedback.vectors.as_mut_slice()[fb_idx].record_deopt(pc, DeoptReason.TypeGuardFailed, ticks)
+                        }
+                        self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_GENERIC)
+                        self.p0_metrics.quickened_despecs += 1
+                    } else if qop == QOP_CMP_JMP_I32 {
+                        let lhs = self.realm.exec_state.reg_stack.iter_get(base + (q.b as i64))
+                        let rhs = self.realm.exec_state.reg_stack.iter_get(base + (q.c as i64))
+                        if lhs.tag == TAG_INT && rhs.tag == TAG_INT {
+                            let ok = if q.subop == QCMP_LT { lhs.payload < rhs.payload }
+                                     else if q.subop == QCMP_LE { lhs.payload <= rhs.payload }
+                                     else if q.subop == QCMP_GT { lhs.payload > rhs.payload }
+                                     else { lhs.payload >= rhs.payload }
+                            if (q.flags & QFLAG_WRITE_TMP) != 0 {
+                                let _ = self.realm.exec_state.reg_stack.set(base + (q.a as i64), ScriptValue.from_bool(ok))
+                            }
+                            hot_super_hits += 1
+                            hot_quick_hits += 1
+                            ticks += 1
+                            let next_pc = pc + 2
+                            if !ok {
+                                let target = q.aux0 as i64
+                                if target < next_pc {
+                                    let fuel = self.realm.counters.iter_get(CNT_FUEL)
+                                    if fuel < 1 {
+                                        self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = next_pc
+                                        let _ = self.dispatch_ticks.set(0, ticks)
+                                        let _ = self.realm.counters.set(CNT_FUEL, 0)
+                                        self.set_frame_pending_err(top_idx, ScriptError.runtime(ScriptErrKind.FuelExhausted, "RangeError", "script execution fuel limit exceeded"))
+                                        reload_frame = true
+                                        continue
+                                    }
+                                    let _ = self.realm.counters.set(CNT_FUEL, fuel - 1)
+                                }
+                                pc = target
+                            } else {
+                                pc = next_pc
+                            }
+                            continue
+                        }
+                        self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_GENERIC)
+                        self.p0_metrics.quickened_despecs += 1
+                        if fb_idx >= 0 {
+                            self.feedback.vectors.as_mut_slice()[fb_idx].record_arith(pc, lhs.tag, rhs.tag)
+                            let _ = self.feedback.vectors.as_mut_slice()[fb_idx].record_deopt(pc, DeoptReason.TypeGuardFailed, ticks)
+                        }
+                    } else if qop == QOP_ADD_I32 {
+                        let lhs = self.realm.exec_state.reg_stack.iter_get(base + (q.b as i64))
+                        let rhs = self.realm.exec_state.reg_stack.iter_get(base + (q.c as i64))
+                        if lhs.tag == TAG_INT && rhs.tag == TAG_INT {
+                            let sum = lhs.payload + rhs.payload
+                            if sum >= -2147483648 && sum <= 2147483647 {
+                                let _ = self.realm.exec_state.reg_stack.set(base + (q.a as i64), ScriptValue.from_i64(sum))
+                                hot_quick_hits += 1
+                                pc += 1
+                                continue
+                            }
+                            if fb_idx >= 0 {
+                                self.feedback.vectors.as_mut_slice()[fb_idx].record_arith_overflow(pc)
+                                let _ = self.feedback.vectors.as_mut_slice()[fb_idx].record_deopt(pc, DeoptReason.IntOverflow, ticks)
+                            }
+                            self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_ADD_F64)
+                            self.p0_metrics.quickened_despecs += 1
+                            let _ = self.realm.exec_state.reg_stack.set(base + (q.a as i64), ScriptValue.from_f64(lhs.as_f64() + rhs.as_f64()))
+                            pc += 1
+                            continue
+                        }
+                        if fb_idx >= 0 {
+                            self.feedback.vectors.as_mut_slice()[fb_idx].record_arith(pc, lhs.tag, rhs.tag)
+                            let _ = self.feedback.vectors.as_mut_slice()[fb_idx].record_deopt(pc, DeoptReason.TypeGuardFailed, ticks)
+                        }
+                        if lhs.is_number() && rhs.is_number() {
+                            self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_ADD_F64)
+                            self.p0_metrics.quickened_despecs += 1
+                            let _ = self.realm.exec_state.reg_stack.set(base + (q.a as i64), ScriptValue.from_f64(lhs.as_f64() + rhs.as_f64()))
+                            pc += 1
+                            continue
+                        } else if lhs.is_string() && rhs.is_string() {
+                            self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_ADD_STR)
+                            self.p0_metrics.quickened_despecs += 1
+                        } else {
+                            self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_GENERIC)
+                            self.p0_metrics.quickened_despecs += 1
+                        }
+                    } else if qop == QOP_ADD_F64 {
+                        let lhs = self.realm.exec_state.reg_stack.iter_get(base + (q.b as i64))
+                        let rhs = self.realm.exec_state.reg_stack.iter_get(base + (q.c as i64))
+                        if lhs.is_number() && rhs.is_number() {
+                            let _ = self.realm.exec_state.reg_stack.set(base + (q.a as i64), ScriptValue.from_f64(lhs.as_f64() + rhs.as_f64()))
+                            hot_quick_hits += 1
+                            pc += 1
+                            continue
+                        }
+                        if fb_idx >= 0 {
+                            self.feedback.vectors.as_mut_slice()[fb_idx].record_arith(pc, lhs.tag, rhs.tag)
+                            let _ = self.feedback.vectors.as_mut_slice()[fb_idx].record_deopt(pc, DeoptReason.TypeGuardFailed, ticks)
+                        }
+                        if lhs.is_string() && rhs.is_string() {
+                            self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_ADD_STR)
+                        } else {
+                            self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_GENERIC)
+                        }
+                        self.p0_metrics.quickened_despecs += 1
+                    } else if qop == QOP_ADD_STR {
+                        let lhs = self.realm.exec_state.reg_stack.iter_get(base + (q.b as i64))
+                        let rhs = self.realm.exec_state.reg_stack.iter_get(base + (q.c as i64))
+                        if lhs.is_string() && rhs.is_string() {
+                            let rbytes_opt = self.realm.str_byte_len(lhs).checked_add(self.realm.str_byte_len(rhs))
+                            if let Some(rbytes) = rbytes_opt {
+                                if let Ok(_) = self.realm.reserve_arena_bytes(rbytes) {
+                                    let fcost = 1 + rbytes / 4096
+                                    let cur_fuel = self.realm.counters.iter_get(CNT_FUEL)
+                                    if cur_fuel >= fcost {
+                                        let _ = self.realm.counters.set(CNT_FUEL, cur_fuel - fcost)
+                                        self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = pc + 1
+                                        match self.realm.concat_heap_strs(lhs, rhs) {
+                                            Ok(sv) => {
+                                                let _ = self.realm.exec_state.reg_stack.set(base + (q.a as i64), sv)
+                                                hot_quick_hits += 1
+                                                pc += 1
+                                                continue
+                                            },
+                                            Err(ce) => {
+                                                let _ = self.dispatch_ticks.set(0, ticks)
+                                                self.set_frame_pending_err(top_idx, ce)
+                                                reload_frame = true
+                                                continue
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            if fb_idx >= 0 {
+                                self.feedback.vectors.as_mut_slice()[fb_idx].record_arith(pc, lhs.tag, rhs.tag)
+                                let _ = self.feedback.vectors.as_mut_slice()[fb_idx].record_deopt(pc, DeoptReason.TypeGuardFailed, ticks)
+                            }
+                            self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_GENERIC)
+                            self.p0_metrics.quickened_despecs += 1
+                        }
+                    } else if qop == QOP_SUB_I32 {
+                        let lhs = self.realm.exec_state.reg_stack.iter_get(base + (q.b as i64))
+                        let rhs = self.realm.exec_state.reg_stack.iter_get(base + (q.c as i64))
+                        if lhs.tag == TAG_INT && rhs.tag == TAG_INT {
+                            let diff = lhs.payload - rhs.payload
+                            if diff >= -2147483648 && diff <= 2147483647 {
+                                let _ = self.realm.exec_state.reg_stack.set(base + (q.a as i64), ScriptValue.from_i64(diff))
+                                hot_quick_hits += 1
+                                pc += 1
+                                continue
+                            }
+                        }
+                        self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_GENERIC)
+                        self.p0_metrics.quickened_despecs += 1
+                        if fb_idx >= 0 {
+                            self.feedback.vectors.as_mut_slice()[fb_idx].record_arith(pc, lhs.tag, rhs.tag)
+                            let _ = self.feedback.vectors.as_mut_slice()[fb_idx].record_deopt(pc, DeoptReason.TypeGuardFailed, ticks)
+                        }
+                    } else if qop == QOP_MUL_I32 {
+                        let lhs = self.realm.exec_state.reg_stack.iter_get(base + (q.b as i64))
+                        let rhs = self.realm.exec_state.reg_stack.iter_get(base + (q.c as i64))
+                        if lhs.tag == TAG_INT && rhs.tag == TAG_INT {
+                            if !(lhs.payload == 0 && rhs.payload < 0) && !(rhs.payload == 0 && lhs.payload < 0) {
+                                let prod = lhs.payload * rhs.payload
+                                if prod >= -2147483648 && prod <= 2147483647 {
+                                    let _ = self.realm.exec_state.reg_stack.set(base + (q.a as i64), ScriptValue.from_i64(prod))
+                                    hot_quick_hits += 1
+                                    pc += 1
+                                    continue
+                                }
+                            }
+                        }
+                        self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_GENERIC)
+                        self.p0_metrics.quickened_despecs += 1
+                        if fb_idx >= 0 {
+                            self.feedback.vectors.as_mut_slice()[fb_idx].record_arith(pc, lhs.tag, rhs.tag)
+                            let _ = self.feedback.vectors.as_mut_slice()[fb_idx].record_deopt(pc, DeoptReason.TypeGuardFailed, ticks)
+                        }
+                    } else if qop == QOP_LT_I32 || qop == QOP_LE_I32 || qop == QOP_GT_I32 || qop == QOP_GE_I32 {
+                        let lhs = self.realm.exec_state.reg_stack.iter_get(base + (q.b as i64))
+                        let rhs = self.realm.exec_state.reg_stack.iter_get(base + (q.c as i64))
+                        if lhs.tag == TAG_INT && rhs.tag == TAG_INT {
+                            let ok = if qop == QOP_LT_I32 { lhs.payload < rhs.payload }
+                                     else if qop == QOP_LE_I32 { lhs.payload <= rhs.payload }
+                                     else if qop == QOP_GT_I32 { lhs.payload > rhs.payload }
+                                     else { lhs.payload >= rhs.payload }
+                            let _ = self.realm.exec_state.reg_stack.set(base + (q.a as i64), ScriptValue.from_bool(ok))
+                            hot_quick_hits += 1
+                            pc += 1
+                            continue
+                        }
+                        self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_GENERIC)
+                        self.p0_metrics.quickened_despecs += 1
+                        if fb_idx >= 0 {
+                            self.feedback.vectors.as_mut_slice()[fb_idx].record_arith(pc, lhs.tag, rhs.tag)
+                            let _ = self.feedback.vectors.as_mut_slice()[fb_idx].record_deopt(pc, DeoptReason.TypeGuardFailed, ticks)
+                        }
+                    } else if qop == QOP_GET_PROP_CHAIN {
+                        let recv0 = self.realm.exec_state.reg_stack.iter_get(base + (q.b as i64))
+                        if recv0.tag == TAG_OBJECT {
+                            let oid0 = recv0.aux as i64
+                            let sh0 = self.realm.objects.as_slice()[oid0].shape_id
+                            let ek0 = self.realm.objects.as_slice()[oid0].exotic_kind
+                            if (sh0 as i32) == q.aux0 && ek0 != EXOTIC_PROXY && ek0 != EXOTIC_MODULE_NAMESPACE {
+                                let mid = self.realm.objects.as_slice()[oid0].slots.iter_get(q.aux1 as i64)
+                                if mid.tag == TAG_OBJECT {
+                                    let oid1 = mid.aux as i64
+                                    let sh1 = self.realm.objects.as_slice()[oid1].shape_id
+                                    let ek1 = self.realm.objects.as_slice()[oid1].exotic_kind
+                                    if (sh1 as i32) == q.aux2 && ek1 != EXOTIC_PROXY && ek1 != EXOTIC_MODULE_NAMESPACE {
+                                        let v = self.realm.objects.as_slice()[oid1].slots.iter_get(q.aux3 as i64)
+                                        if (q.flags & QFLAG_WRITE_TMP) != 0 {
+                                            let _ = self.realm.exec_state.reg_stack.set(base + (q.c as i64), mid)
+                                        }
+                                        let _ = self.realm.exec_state.reg_stack.set(base + (q.a as i64), v)
+                                        hot_ic_hits += 2
+                                        hot_super_hits += 1
+                                        hot_quick_hits += 1
+                                        ticks += 1
+                                        pc += 2
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                        self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_GENERIC)
+                        self.p0_metrics.quickened_despecs += 1
+                        if fb_idx >= 0 {
+                            let _ = self.feedback.vectors.as_mut_slice()[fb_idx].record_deopt(pc, DeoptReason.ShapeGuardFailed, ticks)
+                        }
+                    } else if qop == QOP_GET_PROP_POLY {
+                        let recv = self.realm.exec_state.reg_stack.iter_get(base + (q.b as i64))
+                        if recv.tag == TAG_OBJECT && q.aux0 >= 0 && (q.aux0 as i64) < self.pics.len() {
+                            let oid = recv.aux as i64
+                            let ek = self.realm.objects.as_slice()[oid].exotic_kind
+                            if ek != EXOTIC_PROXY && ek != EXOTIC_MODULE_NAMESPACE {
+                                let sh = self.realm.objects.as_slice()[oid].shape_id
+                                let pslot = self.pics.as_slice()[q.aux0 as i64].lookup_own(sh)
+                                if pslot >= 0 {
+                                    let v = self.realm.objects.as_slice()[oid].slots.iter_get(pslot as i64)
+                                    let _ = self.realm.exec_state.reg_stack.set(base + (q.a as i64), v)
+                                    let cur_h = self.realm.counters.iter_get(CNT_IC_HITS)
+                                    let _ = self.realm.counters.set(CNT_IC_HITS, cur_h + 1)
+                                    self.p0_metrics.pic_poly_hits += 1
+                                    hot_quick_hits += 1
+                                    pc += 1
+                                    continue
+                                }
+                            }
+                        }
+                        self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_GENERIC)
+                        self.p0_metrics.quickened_despecs += 1
+                    } else if qop == QOP_SET_PROP_MONO {
+                        let recv = self.realm.exec_state.reg_stack.iter_get(base + (q.a as i64))
+                        if recv.tag == TAG_OBJECT && self.assumptions.cell_count() == 0 {
+                            let oid = recv.aux as i64
+                            let sh = self.realm.objects.as_slice()[oid].shape_id
+                            let ek = self.realm.objects.as_slice()[oid].exotic_kind
+                            let fl = self.realm.objects.as_slice()[oid].flags
+                            if (sh as i32) == q.aux0 && ek == EXOTIC_ORDINARY && (fl & OBJ_FROZEN) == 0 {
+                                let val = self.realm.exec_state.reg_stack.iter_get(base + (q.b as i64))
+                                let _ = self.realm.objects.as_mut_slice()[oid].slots.set(q.aux1 as i64, val)
+                                hot_ic_hits += 1
+                                hot_quick_hits += 1
+                                pc += 1
+                                continue
+                            }
+                        }
+                        if self.assumptions.cell_count() == 0 {
+                            self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_GENERIC)
+                            self.p0_metrics.quickened_despecs += 1
+                        }
+                    } else if qop == QOP_SET_PROP_POLY {
+                        let recv = self.realm.exec_state.reg_stack.iter_get(base + (q.a as i64))
+                        if recv.tag == TAG_OBJECT && self.assumptions.cell_count() == 0 && q.aux0 >= 0 && (q.aux0 as i64) < self.pics.len() {
+                            let oid = recv.aux as i64
+                            let ek = self.realm.objects.as_slice()[oid].exotic_kind
+                            let fl = self.realm.objects.as_slice()[oid].flags
+                            if ek == EXOTIC_ORDINARY && (fl & OBJ_FROZEN) == 0 {
+                                let sh = self.realm.objects.as_slice()[oid].shape_id
+                                let pslot = self.pics.as_slice()[q.aux0 as i64].lookup_own(sh)
+                                if pslot >= 0 {
+                                    let val = self.realm.exec_state.reg_stack.iter_get(base + (q.b as i64))
+                                    let _ = self.realm.objects.as_mut_slice()[oid].slots.set(pslot as i64, val)
+                                    let cur_h = self.realm.counters.iter_get(CNT_IC_HITS)
+                                    let _ = self.realm.counters.set(CNT_IC_HITS, cur_h + 1)
+                                    self.p0_metrics.pic_poly_hits += 1
+                                    hot_quick_hits += 1
+                                    pc += 1
+                                    continue
+                                }
+                            }
+                        }
+                        if self.assumptions.cell_count() == 0 {
+                            self.quickening.plans.as_mut_slice()[plan_idx].despecialize_pc(pc, QOP_GENERIC)
+                            self.p0_metrics.quickened_despecs += 1
+                        }
+                    }
+                }
+            }
+
+            let ins_pc = pc
+            let ins = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].code.iter_get(ins_pc)
             pc += 1
             let op = ins.op
             let ra = base + (ins.a as i64)
@@ -3416,12 +4294,15 @@ impl RegisterVm {
                                                 continuation: CallContinuation { kind: CONT_ORDINARY, destination: ins.a as i64, receiver: ScriptValue.undefined() },
                                                 pending: Completion.normal(),
                                             })
+                                            let nf_clen = self.realm.modules.as_slice()[cmi].module.funcs.as_slice()[cfi].code.len()
+                                            let nf_unit_idx = self.on_frame_enter_profile(cl_mod, cl_func, nf_clen, nf_ic_base)
                                             self.frame_meta.push(FrameMeta {
                                                 closure_idx: eidx,
                                                 susp_idx: -1,
                                                 susp_token: 0,
                                                 f_rcount: nf_rcount,
                                                 ic_base: nf_ic_base,
+                                                unit_idx: nf_unit_idx,
                                                 is_isolated: nf_isolated,
                                                 has_disposal: false,
                                                 disposal: empty_dispose_work(),
@@ -3441,8 +4322,17 @@ impl RegisterVm {
                                             dispose_base = new_db
                                             f_rcount = nf_rcount
                                             ic_base = nf_ic_base
+                                            unit_idx = nf_unit_idx
+                                            if unit_idx >= 0 && unit_idx < self.feedback.units.len() {
+                                                let u = self.feedback.units.iter_get(unit_idx)
+                                                fb_idx = u.feedback_idx
+                                                plan_idx = if u.plan_idx >= 0 && u.plan_idx < self.quickening.plans.len() && self.quickening.plans.as_slice()[u.plan_idx].valid { u.plan_idx } else { -1 }
+                                            } else {
+                                                fb_idx = -1
+                                                plan_idx = -1
+                                            }
                                             is_isolated = nf_isolated
-                                            code_len = self.realm.modules.as_slice()[cmi].module.funcs.as_slice()[cfi].code.len()
+                                            code_len = nf_clen
                                             continue
                                         }
                                     }
@@ -3477,6 +4367,15 @@ impl RegisterVm {
                             dispose_base = self.realm.exec_state.frames.as_slice()[top_idx].dispose_base
                             f_rcount = self.frame_meta.as_slice()[top_idx].f_rcount
                             ic_base = self.frame_meta.as_slice()[top_idx].ic_base
+                            unit_idx = self.frame_meta.as_slice()[top_idx].unit_idx
+                            if unit_idx >= 0 && unit_idx < self.feedback.units.len() {
+                                let u = self.feedback.units.iter_get(unit_idx)
+                                fb_idx = u.feedback_idx
+                                plan_idx = if u.plan_idx >= 0 && u.plan_idx < self.quickening.plans.len() && self.quickening.plans.as_slice()[u.plan_idx].valid { u.plan_idx } else { -1 }
+                            } else {
+                                fb_idx = -1
+                                plan_idx = -1
+                            }
                             is_isolated = self.frame_meta.as_slice()[top_idx].is_isolated
                             code_len = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].code.len()
                             if self.frame_meta.as_slice()[top_idx].has_disposal || self.frame_meta.as_slice()[top_idx].has_pending_err {
@@ -3487,9 +4386,87 @@ impl RegisterVm {
                     }
                 }
             }
+            if op == OP_GET_PROP_IC {
+                if ins.c != 65535 {
+                    let ic_idx = ic_base + (ins.c as i64)
+                    if ic_idx >= 0 && ic_idx < self.pics.len() {
+                        let recv = self.realm.exec_state.reg_stack.iter_get(rb)
+                        if recv.tag == TAG_OBJECT {
+                            let oid = recv.aux as i64
+                            let ek = self.realm.objects.as_slice()[oid].exotic_kind
+                            if ek != EXOTIC_PROXY && ek != EXOTIC_MODULE_NAMESPACE {
+                                let sh = self.realm.objects.as_slice()[oid].shape_id
+                                let pic = self.pics.iter_get(ic_idx)
+                                if pic.state == PIC_STATE_MONO && pic.e0.shape_id == (sh as i32) && pic.e0.kind == PIC_KIND_OWN_DATA {
+                                    let v = self.realm.objects.as_slice()[oid].slots.iter_get(pic.e0.slot as i64)
+                                    let _ = self.realm.exec_state.reg_stack.set(ra, v)
+                                    hot_ic_hits += 1
+                                    if plan_idx >= 0 {
+                                        self.specialize_plan_get_prop(plan_idx, ins_pc, mi, fi, ic_base, ic_idx as i32, pic)
+                                    }
+                                    continue
+                                } else if pic.state == PIC_STATE_POLY {
+                                    let pslot = pic.lookup_own(sh)
+                                    if pslot >= 0 {
+                                        let v = self.realm.objects.as_slice()[oid].slots.iter_get(pslot as i64)
+                                        let _ = self.realm.exec_state.reg_stack.set(ra, v)
+                                        let cur_h = self.realm.counters.iter_get(CNT_IC_HITS)
+                                        let _ = self.realm.counters.set(CNT_IC_HITS, cur_h + 1)
+                                        self.p0_metrics.pic_poly_hits += 1
+                                        if plan_idx >= 0 {
+                                            self.specialize_plan_get_prop(plan_idx, ins_pc, mi, fi, ic_base, ic_idx as i32, pic)
+                                        }
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if op == OP_SET_PROP_IC {
+                if ins.c != 65535 && self.assumptions.cell_count() == 0 {
+                    let ic_idx = ic_base + (ins.c as i64)
+                    if ic_idx >= 0 && ic_idx < self.pics.len() {
+                        let recv = self.realm.exec_state.reg_stack.iter_get(ra)
+                        if recv.tag == TAG_OBJECT {
+                            let oid = recv.aux as i64
+                            let ek = self.realm.objects.as_slice()[oid].exotic_kind
+                            let fl = self.realm.objects.as_slice()[oid].flags
+                            if ek == EXOTIC_ORDINARY && (fl & OBJ_FROZEN) == 0 {
+                                let sh = self.realm.objects.as_slice()[oid].shape_id
+                                let pic = self.pics.iter_get(ic_idx)
+                                if pic.state == PIC_STATE_MONO && pic.e0.shape_id == (sh as i32) && pic.e0.kind == PIC_KIND_OWN_DATA && (pic.e0.attrs & PROP_WRITABLE) != 0 {
+                                    let val = self.realm.exec_state.reg_stack.iter_get(rb)
+                                    let _ = self.realm.objects.as_mut_slice()[oid].slots.set(pic.e0.slot as i64, val)
+                                    hot_ic_hits += 1
+                                    if plan_idx >= 0 {
+                                        self.quickening.plans.as_mut_slice()[plan_idx].specialize_set_prop(ins_pc, ins, ic_idx as i32, pic)
+                                    }
+                                    continue
+                                } else if pic.state == PIC_STATE_POLY {
+                                    let pslot = pic.lookup_own(sh)
+                                    if pslot >= 0 {
+                                        let val = self.realm.exec_state.reg_stack.iter_get(rb)
+                                        let _ = self.realm.objects.as_mut_slice()[oid].slots.set(pslot as i64, val)
+                                        let cur_h = self.realm.counters.iter_get(CNT_IC_HITS)
+                                        let _ = self.realm.counters.set(CNT_IC_HITS, cur_h + 1)
+                                        self.p0_metrics.pic_poly_hits += 1
+                                        if plan_idx >= 0 {
+                                            self.quickening.plans.as_mut_slice()[plan_idx].specialize_set_prop(ins_pc, ins, ic_idx as i32, pic)
+                                        }
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if op == OP_JUMP_IF_FALSE {
                 let cond = self.realm.exec_state.reg_stack.iter_get(ra)
-                if !lang.is_truthy(self.realm, cond) {
+                let truthy = if cond.tag == TAG_BOOL { cond.payload != 0 } else { lang.is_truthy(self.realm, cond) }
+                if !truthy {
                     if ins.imm < pc {
                         let fuel = self.realm.counters.iter_get(CNT_FUEL)
                         if fuel < 1 {
@@ -3508,7 +4485,8 @@ impl RegisterVm {
             }
             if op == OP_JUMP_IF_TRUE {
                 let cond = self.realm.exec_state.reg_stack.iter_get(ra)
-                if lang.is_truthy(self.realm, cond) {
+                let truthy = if cond.tag == TAG_BOOL { cond.payload != 0 } else { lang.is_truthy(self.realm, cond) }
+                if truthy {
                     if ins.imm < pc {
                         let fuel = self.realm.counters.iter_get(CNT_FUEL)
                         if fuel < 1 {
@@ -3537,6 +4515,15 @@ impl RegisterVm {
                         continue
                     }
                     let _ = self.realm.counters.set(CNT_FUEL, fuel - 1)
+                    hot_backedges += 1
+                    if unit_idx >= 0 && plan_idx < 0 {
+                        if self.feedback.record_backedge(unit_idx, self.tier_policy) {
+                            self.promote_unit_to_profile(unit_idx, mod_idx, fi as u32, ic_base)
+                            let u = self.feedback.units.iter_get(unit_idx)
+                            fb_idx = u.feedback_idx
+                            plan_idx = if u.plan_idx >= 0 && u.plan_idx < self.quickening.plans.len() && self.quickening.plans.as_slice()[u.plan_idx].valid { u.plan_idx } else { -1 }
+                        }
+                    }
                 }
                 pc = ins.imm
                 continue
@@ -3545,6 +4532,15 @@ impl RegisterVm {
                 let fuel = self.realm.counters.iter_get(CNT_FUEL)
                 if fuel >= 1 {
                     let _ = self.realm.counters.set(CNT_FUEL, fuel - 1)
+                    hot_backedges += 1
+                    if unit_idx >= 0 && plan_idx < 0 {
+                        if self.feedback.record_backedge(unit_idx, self.tier_policy) {
+                            self.promote_unit_to_profile(unit_idx, mod_idx, fi as u32, ic_base)
+                            let u = self.feedback.units.iter_get(unit_idx)
+                            fb_idx = u.feedback_idx
+                            plan_idx = if u.plan_idx >= 0 && u.plan_idx < self.quickening.plans.len() && self.quickening.plans.as_slice()[u.plan_idx].valid { u.plan_idx } else { -1 }
+                        }
+                    }
                     pc = ins.imm
                     continue
                 }
@@ -3556,6 +4552,27 @@ impl RegisterVm {
                 }
                 let _ = self.realm.exec_state.reg_stack.set(ra, cv)
                 continue
+            }
+            if op == OP_CLOSE_UPVALS {
+                if self.realm.exec_state.open_upvals.is_empty() {
+                    continue
+                }
+            }
+            if op == OP_UNARY {
+                let uop = ins.imm as u16
+                if uop == UN_POS {
+                    let operand = self.realm.exec_state.reg_stack.iter_get(rb)
+                    if operand.tag == TAG_INT || operand.tag == TAG_FLOAT {
+                        let _ = self.realm.exec_state.reg_stack.set(ra, operand)
+                        continue
+                    }
+                } else if uop == UN_NOT {
+                    let operand = self.realm.exec_state.reg_stack.iter_get(rb)
+                    if operand.tag == TAG_BOOL {
+                        let _ = self.realm.exec_state.reg_stack.set(ra, ScriptValue.from_bool(operand.payload == 0))
+                        continue
+                    }
+                }
             }
             if op == OP_LOAD_UNDEF {
                 let _ = self.realm.exec_state.reg_stack.set(ra, ScriptValue.undefined())
@@ -3574,12 +4591,51 @@ impl RegisterVm {
                 continue
             }
 
-            // Slow path: flush cached pc & ticks and reload frame metadata next step.
+            // Slow path: flush cached pc, ticks, & hot telemetry and reload frame metadata next step.
             self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = pc
             let _ = self.dispatch_ticks.set(0, ticks)
+            if hot_ic_hits > 0 {
+                let cur_h = self.realm.counters.iter_get(CNT_IC_HITS)
+                let _ = self.realm.counters.set(CNT_IC_HITS, cur_h + hot_ic_hits)
+                self.p0_metrics.pic_mono_hits += hot_ic_hits
+                hot_ic_hits = 0
+            }
+            if hot_quick_hits > 0 {
+                self.p0_metrics.quickened_hits += hot_quick_hits
+                hot_quick_hits = 0
+            }
+            if hot_super_hits > 0 {
+                self.p0_metrics.superinstr_hits += hot_super_hits
+                hot_super_hits = 0
+            }
+            if hot_backedges > 0 {
+                self.p0_metrics.loop_backedges += hot_backedges
+                hot_backedges = 0
+            }
             reload_frame = true
             let ef = self.realm.exec_state.frames.iter_get(top_idx)
 
+            if op == OP_CLOSE_UPVALS {
+                if self.realm.exec_state.open_upvals.is_empty() {
+                    continue
+                }
+            }
+            if op == OP_UNARY {
+                let uop = ins.imm as u16
+                if uop == UN_POS {
+                    let operand = self.realm.exec_state.reg_stack.iter_get(rb)
+                    if operand.tag == TAG_INT || operand.tag == TAG_FLOAT {
+                        let _ = self.realm.exec_state.reg_stack.set(ra, operand)
+                        continue
+                    }
+                } else if uop == UN_NOT {
+                    let operand = self.realm.exec_state.reg_stack.iter_get(rb)
+                    if operand.tag == TAG_BOOL {
+                        let _ = self.realm.exec_state.reg_stack.set(ra, ScriptValue.from_bool(operand.payload == 0))
+                        continue
+                    }
+                }
+            }
             if op == OP_LOAD_UNDEF {
                 let _ = self.realm.exec_state.reg_stack.set(ra, ScriptValue.undefined())
             } else if op == OP_LOAD_NULL {
@@ -3679,6 +4735,19 @@ impl RegisterVm {
                         self.set_frame_pending_err(top_idx, ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "Cannot access '" + self.realm.atoms.resolve(gatom) + "' before initialization"))
                     } else {
                         let _ = self.realm.exec_state.reg_stack.set(ra, gv)
+                        if plan_idx >= 0 && !is_isolated && self.realm.lexical_globals.contains(gatom as i64) {
+                            let is_lex_const = (self.realm.lexical_const_globals.get_copy(gatom as i64) ?? 0) != 0
+                            if is_lex_const && (gv.tag == TAG_OBJECT || gv.tag == TAG_INT || gv.tag == TAG_BOOL) {
+                                let cell_id = self.assumptions.get_or_create_global(gatom)
+                                if self.assumptions.register_dependent(cell_id, mod_idx, fi as u32, plan_idx as i32) {
+                                    self.quickening.plans.as_mut_slice()[plan_idx].specialize_get_global_const(
+                                        ins_pc, ins.a, gv.tag, gv.aux, gv.payload, cell_id,
+                                    )
+                                }
+                            } else {
+                                self.quickening.plans.as_mut_slice()[plan_idx].specialize_get_global_lex(ins_pc, ins.a, gatom)
+                            }
+                        }
                     }
                 } else {
                     let goid = self.realm.counter(CNT_GLOBAL_OBJ)
@@ -3731,6 +4800,7 @@ impl RegisterVm {
                 }
             } else if op == OP_DEF_GLOBAL {
                 let gatom = self.realm.remap_atom(mod_idx, ins.imm as u32)
+                self.on_global_assumption_mutated(gatom)
                 let val = self.realm.exec_state.reg_stack.iter_get(ra)
                 if is_isolated {
                     let _ = self.realm.modules.as_mut_slice()[mi].bindings.insert(gatom as i64, val)
@@ -3839,6 +4909,7 @@ impl RegisterVm {
                 }
             } else if op == OP_SET_GLOBAL {
                 let gatom = self.realm.remap_atom(mod_idx, ins.imm as u32)
+                self.on_global_assumption_mutated(gatom)
                 let module_local = is_isolated && self.realm.modules.as_slice()[mi].bindings.contains(gatom as i64)
                 if is_isolated && self.realm.modules.as_slice()[mi].import_links.contains(gatom as i64) {
                     self.set_frame_pending_err(top_idx, ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Assignment to an import binding"))
@@ -3856,6 +4927,9 @@ impl RegisterVm {
                         self.set_frame_pending_err(top_idx, ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Assignment to constant variable"))
                     } else {
                         let _ = self.realm.lexical_globals.insert(gatom as i64, self.realm.exec_state.reg_stack.iter_get(ra))
+                        if plan_idx >= 0 && !is_isolated {
+                            self.quickening.plans.as_mut_slice()[plan_idx].specialize_set_global_lex(ins_pc, ins.a, gatom)
+                        }
                     }
                 } else if !self.realm.globals.contains(gatom as i64) {
                     let goid = self.realm.counter(CNT_GLOBAL_OBJ)
@@ -4000,7 +5074,21 @@ impl RegisterVm {
                 let key = self.realm.remap_atom(mod_idx, ins.imm as u32)
                 let ic_idx = if ins.c == 65535 { -1 } else { ic_base + (ins.c as i64) }
                 match self.get_prop_fast_or_slow(recv, key, ic_idx) {
-                    Ok(v) => { let _ = self.realm.exec_state.reg_stack.set(ra, v) },
+                    Ok(v) => {
+                        let _ = self.realm.exec_state.reg_stack.set(ra, v)
+                        if plan_idx >= 0 && ic_idx >= 0 && ic_idx < self.pics.len() {
+                            let pic = self.pics.iter_get(ic_idx)
+                            if pic.state == PIC_STATE_MONO || pic.state == PIC_STATE_POLY {
+                                self.specialize_plan_get_prop(plan_idx, ins_pc, mi, fi, ic_base, ic_idx as i32, pic)
+                            }
+                            if fb_idx >= 0 && ins_pc < self.feedback.vectors.as_slice()[fb_idx].pc_map.len() {
+                                let pr = self.feedback.vectors.as_slice()[fb_idx].pc_map.iter_get(ins_pc)
+                                if pr.kind == FB_KIND_PROP && pr.slot >= 0 {
+                                    self.feedback.vectors.as_mut_slice()[fb_idx].props.as_mut_slice()[pr.slot as i64].pic = pic
+                                }
+                            }
+                        }
+                    },
                     Err(e) => { self.set_frame_pending_err(top_idx, e.clone()) },
                 }
             } else if op == OP_SET_PROP_IC {
@@ -4009,7 +5097,20 @@ impl RegisterVm {
                 let key = self.realm.remap_atom(mod_idx, ins.imm as u32)
                 let ic_idx = if ins.c == 65535 { -1 } else { ic_base + (ins.c as i64) }
                 match self.set_prop_fast_or_slow(recv, key, val, ic_idx) {
-                    Ok(_) => {},
+                    Ok(_) => {
+                        if plan_idx >= 0 && ic_idx >= 0 && ic_idx < self.pics.len() {
+                            let pic = self.pics.iter_get(ic_idx)
+                            if pic.state == PIC_STATE_MONO || pic.state == PIC_STATE_POLY {
+                                self.quickening.plans.as_mut_slice()[plan_idx].specialize_set_prop(ins_pc, ins, ic_idx as i32, pic)
+                            }
+                            if fb_idx >= 0 && ins_pc < self.feedback.vectors.as_slice()[fb_idx].pc_map.len() {
+                                let pr = self.feedback.vectors.as_slice()[fb_idx].pc_map.iter_get(ins_pc)
+                                if pr.kind == FB_KIND_PROP && pr.slot >= 0 {
+                                    self.feedback.vectors.as_mut_slice()[fb_idx].props.as_mut_slice()[pr.slot as i64].pic = pic
+                                }
+                            }
+                        }
+                    },
                     Err(e) => { self.set_frame_pending_err(top_idx, e.clone()) },
                 }
             } else if op == OP_DEFINE_PROP {
@@ -4020,8 +5121,11 @@ impl RegisterVm {
                 match lang.to_prop_key(mut self, key_v) {
                     Ok(key) => {
                         if recv.is_object() {
-                            if let Err(e) = self.realm.define_own_prop(recv.obj_id(), key, val, attrs) {
+                            let roid = recv.obj_id()
+                            if let Err(e) = self.realm.define_own_prop(roid, key, val, attrs) {
                                 self.set_frame_pending_err(top_idx, e.clone())
+                            } else {
+                                self.on_object_assumption_mutated(roid as i64)
                             }
                         }
                     },
@@ -4035,10 +5139,13 @@ impl RegisterVm {
                 match lang.to_prop_key(mut self, key_v) {
                     Ok(key) => {
                         if recv.is_object() {
+                            let roid = recv.obj_id()
                             let getter = if is_setter { ScriptValue.undefined() } else { fn_v }
                             let setter = if is_setter { fn_v } else { ScriptValue.undefined() }
-                            if let Err(e) = self.realm.define_accessor(recv.obj_id(), key, getter, setter) {
+                            if let Err(e) = self.realm.define_accessor(roid, key, getter, setter) {
                                 self.set_frame_pending_err(top_idx, e.clone())
+                            } else {
+                                self.on_object_assumption_mutated(roid as i64)
                             }
                         }
                     },
@@ -4780,6 +5887,20 @@ impl RegisterVm {
             }
         }
         let _ = self.dispatch_ticks.set(0, ticks)
+        if hot_ic_hits > 0 {
+            let cur_h = self.realm.counters.iter_get(CNT_IC_HITS)
+            let _ = self.realm.counters.set(CNT_IC_HITS, cur_h + hot_ic_hits)
+            self.p0_metrics.pic_mono_hits += hot_ic_hits
+        }
+        if hot_quick_hits > 0 {
+            self.p0_metrics.quickened_hits += hot_quick_hits
+        }
+        if hot_super_hits > 0 {
+            self.p0_metrics.superinstr_hits += hot_super_hits
+        }
+        if hot_backedges > 0 {
+            self.p0_metrics.loop_backedges += hot_backedges
+        }
         return RunExit.Completed(ScriptValue.undefined())
     }
 
@@ -4872,6 +5993,7 @@ impl RegisterVm {
                 let cur_sh = self.realm.objects.as_slice()[poid].shape_id
                 let new_sh = self.realm.shapes.fork_with_proto(cur_sh, -1)
                 self.realm.objects.as_mut_slice()[poid].shape_id = new_sh
+                self.on_proto_assumption_mutated(poid)
             }
             return Ok(void)
         }
@@ -4885,10 +6007,12 @@ impl RegisterVm {
             let cur_sh = self.realm.objects.as_slice()[poid].shape_id
             let new_sh = self.realm.shapes.fork_with_proto(cur_sh, sup_proto_v.obj_id() as i64)
             self.realm.objects.as_mut_slice()[poid].shape_id = new_sh
+            self.on_proto_assumption_mutated(poid)
         }
         let c_sh = self.realm.objects.as_slice()[sub_oid].shape_id
         let new_csh = self.realm.shapes.fork_with_proto(c_sh, sup_oid)
         self.realm.objects.as_mut_slice()[sub_oid].shape_id = new_csh
+        self.on_proto_assumption_mutated(sub_oid)
         if self.realm.objects.as_slice()[sub_oid].exotic_kind == EXOTIC_CLOSURE {
             let cidx = self.realm.objects.as_slice()[sub_oid].exotic_idx as i64
             self.realm.closures.as_mut_slice()[cidx].super_ctor = sup_oid

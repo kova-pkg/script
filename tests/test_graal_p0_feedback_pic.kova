@@ -1,0 +1,509 @@
+//! Track SJ0 (P0) Comprehensive Test Suite:
+//!   1. Execution contract (`TierPolicy`, `NativeExitKind`, `DeoptReason`, `FrameStateDesc`,
+//!      `ExecutionTier`, `UnitExecMetadata`) + cooldown state machine
+//!   2. Cold-eval ZERO FeedbackVector / DispatchPlan / PIC allocation & `InterpreterOnly` bypass
+//!   3. Two-level lazy promotion (backedge + entry thresholds), bounded budget, & immutable KBC
+//!   4. 4-way PIC (`Uninit -> Mono -> Poly(2..4) -> Mega`) + MegamorphicCache + Proxy/Accessor/Proto/Freeze safety
+//!   5. Runtime quickening + superinstructions (`LOAD_CMP_JMP_I32`, `LOAD_ADD_I32`, `GET_PROP_CHAIN`)
+//!      + sound automatic de-specialization on type flip (Int32 -> Overflow/Float -> String -> Generic) & `-0.0`
+//!   6. Graal-style `AssumptionRegistry` & `AssumptionCell` monotonic invalidation on global & prototype edits
+//!   7. Differential parity (`InterpreterOnly` vs `Adaptive`) + strict leak audit (`delta_bytes == 0`)
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import x.script.{
+    ARITH_FB_FLOAT, ARITH_FB_INT32, ARITH_FB_STRING,
+    AssumptionKind, AssumptionRegistry,
+    COOLDOWN_INITIAL_EVENTS, COOLDOWN_MAX_STRIKES,
+    CNT_IC_HITS,
+    DeoptReason, DispatchPlan, ExecutionTier, FeedbackManager, FrameStateDesc,
+    Instr, NativeExitKind,
+    PIC_STATE_MEGA, PIC_STATE_MONO, PIC_STATE_POLY, PIC_STATE_UNINIT,
+    QOP_ADD_F64, QOP_ADD_I32, QOP_ADD_STR, QOP_GENERIC, QOP_GET_PROP_CHAIN,
+    ScriptError, ScriptValue, ShapePic, TierPolicy, UnitExecMetadata,
+    WARM_ENTRY_THRESHOLD,
+}
+import x.script.ts.{TsRuntime}
+
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+fn must_eval(mut rt: TsRuntime, code: String, label: String) -> ScriptValue {
+    return rt.eval(code) catch err {
+        assert_msg(false, label + " failed: " + err.format())
+        ScriptValue.undefined()
+    }
+}
+
+fn must_eval_str(mut rt: TsRuntime, code: String, label: String) -> String {
+    return rt.eval_to_string(code) catch err {
+        assert_msg(false, label + " failed: " + err.format())
+        ""
+    }
+}
+
+fn test_execution_contract_and_cooldown() -> void {
+    // TierPolicy capabilities
+    assert_eq(TierPolicy.InterpreterOnly, TierPolicy.InterpreterOnly)
+    assert_msg(!TierPolicy.InterpreterOnly.allows_profiling(), "InterpreterOnly must forbid profiling")
+    assert_msg(!TierPolicy.InterpreterOnly.allows_quickening(), "InterpreterOnly must forbid quickening")
+    assert_msg(!TierPolicy.InterpreterOnly.allows_dynamic_jit(), "InterpreterOnly must forbid dynamic JIT")
+
+    assert_msg(!TierPolicy.CacheOnly.allows_profiling(), "CacheOnly must forbid dynamic profiling")
+    assert_msg(TierPolicy.CacheOnly.allows_quickening(), "CacheOnly allows quickened/cached execution")
+    assert_msg(TierPolicy.CacheOnly.allows_shared_cache(), "CacheOnly allows shared cache")
+    assert_msg(!TierPolicy.CacheOnly.allows_dynamic_jit(), "CacheOnly forbids dynamic JIT")
+
+    assert_msg(TierPolicy.Adaptive.allows_profiling(), "Adaptive allows profiling")
+    assert_msg(TierPolicy.Adaptive.allows_quickening(), "Adaptive allows quickening")
+    assert_msg(TierPolicy.Adaptive.allows_dynamic_jit(), "Adaptive allows dynamic JIT")
+
+    // NativeExitKind & DeoptReason canonical round-trip
+    assert_eq(NativeExitKind.Deopt, NativeExitKind.Deopt)
+    assert_eq(NativeExitKind.Safepoint, NativeExitKind.Safepoint)
+    assert_eq(NativeExitKind.FuelExhausted, NativeExitKind.FuelExhausted)
+    assert_eq(NativeExitKind.RuntimeFallback, NativeExitKind.RuntimeFallback)
+    assert_eq(DeoptReason.from_u8(DeoptReason.IntOverflow.to_u8()), DeoptReason.IntOverflow)
+    assert_eq(DeoptReason.from_u8(DeoptReason.AssumptionInvalidated.to_u8()), DeoptReason.AssumptionInvalidated)
+
+    let fs = FrameStateDesc.at_kbc(2, 5, 42, 8, 17, false, NativeExitKind.Deopt, DeoptReason.TypeGuardFailed)
+    assert_eq(fs.mod_idx as i64, 2)
+    assert_eq(fs.func_idx as i64, 5)
+    assert_eq(fs.kbc_pc, 42)
+    assert_eq(fs.reason(), DeoptReason.TypeGuardFailed)
+
+    // UnitExecMetadata cooldown exponential backoff & T2 disablement after 3 strikes
+    let mut unit = UnitExecMetadata.create_cold(0, 1, 64, 1)
+    assert_eq(unit.tier(), ExecutionTier.Cold)
+    assert_msg(!unit.has_feedback(), "cold unit has no feedback")
+    assert_msg(!unit.has_dispatch_plan(), "cold unit has no dispatch plan")
+
+    unit.enter_cooldown()
+    assert_eq(unit.tier(), ExecutionTier.Cooldown)
+    assert_eq(unit.cooldown_remaining, COOLDOWN_INITIAL_EVENTS)
+    assert_msg(!unit.t2_disabled, "1 strike should not disable T2")
+
+    unit.enter_cooldown()
+    assert_eq(unit.cooldown_remaining, COOLDOWN_INITIAL_EVENTS * 2)
+    assert_msg(!unit.t2_disabled, "2 strikes should not disable T2")
+
+    unit.enter_cooldown()
+    assert_eq(unit.cooldown_strikes as i64, COOLDOWN_MAX_STRIKES as i64)
+    assert_msg(unit.t2_disabled, "3 strikes must disable T2 for this unit")
+    println("PASS test_execution_contract_and_cooldown")
+}
+
+fn test_cold_eval_zero_feedback_and_interpreter_only() -> void {
+    // 1. Cold sandbox eval (`1 + 2;`) under default Adaptive policy MUST allocate ZERO FeedbackVectors!
+    let mut rt = TsRuntime.create() catch err {
+        assert_msg(false, "TsRuntime.create failed: " + err.format())
+        return
+    }
+    let val = must_eval(mut rt, "1 + 2;", "cold eval")
+    assert_msg(val.is_int() && val.payload == 3, "cold eval result == 3")
+    assert_eq(rt.vm.feedback_vector_count(), 0)
+    assert_eq(rt.vm.dispatch_plan_count(), 0)
+    assert_eq(rt.vm.pics.len(), 0)
+    assert_eq(rt.vm.assumptions.cell_count(), 0)
+    assert_eq(rt.vm.mega_cache.entries.len(), 0)
+    rt.destroy()
+
+    // 2. InterpreterOnly policy MUST bypass ALL profiling, feedback, and quickening even on hot loops!
+    let mut rt2 = TsRuntime.create() catch err {
+        assert_msg(false, "TsRuntime.create 2 failed: " + err.format())
+        return
+    }
+    rt2.vm.set_tier_policy(TierPolicy.InterpreterOnly)
+    let sum = must_eval(
+        mut rt2,
+        "let s = 0; for (let i = 1; i <= 500; i++) s += i; s;",
+        "interpreter_only loop",
+    )
+    assert_msg(sum.is_int() && sum.payload == 125250, "interpreter_only loop sum == 125250")
+    assert_eq(rt2.vm.feedback_vector_count(), 0)
+    assert_eq(rt2.vm.dispatch_plan_count(), 0)
+    assert_eq(rt2.vm.feedback.units.len(), 0)
+    assert_eq(rt2.vm.p0_snapshot().quickened_hits, 0)
+    rt2.destroy()
+    println("PASS test_cold_eval_zero_feedback_and_interpreter_only")
+}
+
+fn test_two_level_lazy_promotion_and_immutable_kbc() -> void {
+    let mut rt = TsRuntime.create() catch err {
+        assert_msg(false, "TsRuntime.create failed: " + err.format())
+        return
+    }
+    defer { rt.destroy() }
+
+    // Define helper function without warming it up yet.
+    let _ = must_eval(
+        mut rt,
+        "function add2(a, b) { return a + b; } function sumTo(n) { let s = 0; for (let i = 1; i <= n; i++) s += i; return s; }",
+        "define helpers",
+    )
+    assert_eq(rt.vm.feedback_vector_count(), 0)
+    assert_eq(rt.vm.dispatch_plan_count(), 0)
+
+    // Call add2 3 times (< WARM_ENTRY_THRESHOLD == 4): still Cold -> 0 FeedbackVectors!
+    let r1 = must_eval(mut rt, "add2(1, 2) + add2(3, 4) + add2(5, 6);", "cold calls")
+    assert_msg(r1.is_int() && r1.payload == 21, "3 cold calls == 21")
+    assert_eq(rt.vm.feedback_vector_count(), 0)
+
+    // Snapshot original KBC of module 0 before any warm promotion.
+    let mut kbc_snapshot = Vec[Instr].new()
+    let m0_funcs = rt.vm.realm.modules.as_slice()[0].module.funcs.len()
+    let mut fi = 0
+    while fi < m0_funcs {
+        let clen = rt.vm.realm.modules.as_slice()[0].module.funcs.as_slice()[fi].code.len()
+        let mut pc = 0
+        while pc < clen {
+            kbc_snapshot.push(rt.vm.realm.modules.as_slice()[0].module.funcs.as_slice()[fi].code.iter_get(pc))
+            pc += 1
+        }
+        fi += 1
+    }
+
+    // 4th call promotes `add2` by entry_count; `sumTo(300)` promotes `sumTo` mid-loop by backedge_count!
+    let r2 = must_eval(mut rt, "add2(10, 20) + sumTo(300);", "warm promotion")
+    assert_msg(r2.is_int() && r2.payload == 30 + 45150, "warm result == 45180")
+    assert_msg(rt.vm.feedback_vector_count() >= 2, "both add2 and sumTo should allocate FeedbackVectors")
+    assert_msg(rt.vm.dispatch_plan_count() >= 2, "both add2 and sumTo should allocate DispatchPlans")
+    let snap = rt.vm.p0_snapshot()
+    assert_msg(snap.quickened_hits > 0, "warm loop must execute quickened ops")
+    assert_msg(snap.superinstr_hits > 0, "warm loop must execute fused superinstructions")
+
+    // Verify Invariant 3: Original KBC in module 0 is 100% bit-for-bit IMMUTABLE!
+    let mut kidx = 0
+    fi = 0
+    while fi < m0_funcs {
+        let clen = rt.vm.realm.modules.as_slice()[0].module.funcs.as_slice()[fi].code.len()
+        let mut pc = 0
+        while pc < clen {
+            let orig = kbc_snapshot.iter_get(kidx)
+            let now = rt.vm.realm.modules.as_slice()[0].module.funcs.as_slice()[fi].code.iter_get(pc)
+            assert_eq(now.op as i64, orig.op as i64)
+            assert_eq(now.a as i64, orig.a as i64)
+            assert_eq(now.b as i64, orig.b as i64)
+            assert_eq(now.c as i64, orig.c as i64)
+            assert_eq(now.imm, orig.imm)
+            kidx += 1
+            pc += 1
+        }
+        fi += 1
+    }
+
+    // Verify FeedbackManager bounded budget fails closed cleanly (Guardrail G8).
+    let mut tiny_fm = FeedbackManager.create(16)
+    let uid = tiny_fm.get_or_create_unit(0, 0, 10, 1)
+    let mut dummy_code = Vec[Instr].new()
+    dummy_code.push(Instr.make(0, 0, 0, 0, 0, 0))
+    let fb_res = tiny_fm.try_promote_unit(uid, dummy_code.as_slice(), 0, TierPolicy.Adaptive)
+    assert_eq(fb_res, -1)
+    assert_eq(tiny_fm.allocated_vector_count(), 0)
+    println("PASS test_two_level_lazy_promotion_and_immutable_kbc")
+}
+
+fn test_4way_pic_transitions_and_exotic_safety() -> void {
+    // Part A: Unit state machine test: Uninit -> Mono -> Poly(2) -> Poly(3) -> Poly(4) -> Mega
+    let mut pic = ShapePic.uninitialized()
+    assert_eq(pic.state as i64, PIC_STATE_UNINIT as i64)
+    assert_eq(pic.record_own_data(10, 0, 7) as i64, PIC_STATE_MONO as i64)
+    assert_eq(pic.count as i64, 1)
+    assert_eq(pic.lookup_own(10) as i64, 0)
+
+    assert_eq(pic.record_own_data(11, 1, 7) as i64, PIC_STATE_POLY as i64)
+    assert_eq(pic.count as i64, 2)
+    assert_eq(pic.record_own_data(12, 2, 7) as i64, PIC_STATE_POLY as i64)
+    assert_eq(pic.count as i64, 3)
+    assert_eq(pic.record_own_data(13, 3, 7) as i64, PIC_STATE_POLY as i64)
+    assert_eq(pic.count as i64, 4)
+    assert_eq(pic.lookup_own(10) as i64, 0)
+    assert_eq(pic.lookup_own(11) as i64, 1)
+    assert_eq(pic.lookup_own(12) as i64, 2)
+    assert_eq(pic.lookup_own(13) as i64, 3)
+    assert_eq(pic.lookup_own(99) as i64, -1)
+
+    // 5th distinct shape -> Megamorphic!
+    assert_eq(pic.record_own_data(14, 4, 7) as i64, PIC_STATE_MEGA as i64)
+    assert_eq(pic.lookup_own(10) as i64, -1)
+
+    // Part B: Live VM 4-way PIC transitions + Megamorphic + Chained GET_PROP_CHAIN
+    let mut rt = TsRuntime.create() catch err {
+        assert_msg(false, "TsRuntime.create failed: " + err.format())
+        return
+    }
+    defer { rt.destroy() }
+
+    let _ = must_eval(
+        mut rt,
+        "function readX(o) { return o.x; }\n" +
+        "const s1 = { x: 1 };\n" +
+        "const s2 = { a: 0, x: 2 };\n" +
+        "const s3 = { a: 0, b: 0, x: 3 };\n" +
+        "const s4 = { a: 0, b: 0, c: 0, x: 4 };\n" +
+        "const s5 = { a: 0, b: 0, c: 0, d: 0, x: 5 };\n",
+        "pic setup",
+    )
+
+    // Stage 1: Monomorphic
+    let v1 = must_eval(mut rt, "let t = 0; for (let i = 0; i < 100; i++) t += readX(s1); t;", "pic mono")
+    assert_msg(v1.is_int() && v1.payload == 100, "mono sum == 100")
+    assert_msg(rt.vm.p0_snapshot().pic_mono_hits > 0, "must record mono PIC hits")
+    assert_msg(rt.vm.realm.counter(CNT_IC_HITS) > 0, "CNT_IC_HITS must stay updated")
+
+    // Stage 2: Polymorphic (2..4 distinct shapes)
+    let v2 = must_eval(
+        mut rt,
+        "let t = 0; const arr = [s1, s2, s3, s4]; for (let i = 0; i < 120; i++) t += readX(arr[i & 3]); t;",
+        "pic poly 4",
+    )
+    assert_msg(v2.is_int() && v2.payload == 300, "poly 4 sum == 300")
+    assert_msg(rt.vm.p0_snapshot().pic_poly_hits > 0, "must record 4-way polymorphic PIC hits")
+
+    // Verify at least one live PIC reached PIC_STATE_POLY with count == 4
+    let mut saw_poly4 = false
+    let mut pi = 0
+    while pi < rt.vm.pics.len() {
+        let p = rt.vm.pics.iter_get(pi)
+        if p.state == PIC_STATE_POLY && p.count == 4 {
+            saw_poly4 = true
+            break
+        }
+        pi += 1
+    }
+    assert_msg(saw_poly4, "live IC site must reach 4-way polymorphic state")
+
+    // Stage 3: 5th distinct shape -> Megamorphic + MegamorphicPropCache hit!
+    let v3 = must_eval(
+        mut rt,
+        "let t = 0; const all5 = [s1, s2, s3, s4, s5]; for (let i = 0; i < 150; i++) t += readX(all5[i % 5]); t;",
+        "pic mega 5",
+    )
+    assert_msg(v3.is_int() && v3.payload == 450, "mega 5 sum == 450")
+    let mut saw_mega = false
+    pi = 0
+    while pi < rt.vm.pics.len() {
+        if rt.vm.pics.iter_get(pi).state == PIC_STATE_MEGA {
+            saw_mega = true
+            break
+        }
+        pi += 1
+    }
+    assert_msg(saw_mega, "5th distinct shape must promote IC site to Megamorphic")
+    assert_msg(rt.vm.p0_snapshot().pic_mega_hits > 0, "MegamorphicPropCache must serve hits")
+
+    // Part C: Proxy, Getter/Setter Accessor, Prototype inheritance, Object.freeze, & Chained Props!
+    let exotic_res = must_eval(
+        mut rt,
+        "const base = { x: 77 };\n" +
+        "const child = Object.create(base);\n" +
+        "const accObj = { _v: 50, get x() { return this._v + 1; }, set x(v) { this._v = v * 2; } };\n" +
+        "const prox = new Proxy({ x: 10 }, { get(t, k) { return k === 'x' ? 999 : t[k]; } });\n" +
+        "const frozen = Object.freeze({ x: 12 });\n" +
+        "function readHot(o) { return o.x; }\n" +
+        "let total = 0;\n" +
+        "for (let i = 0; i < 20; i++) total += readHot({ x: 1 });\n" +
+        "total += readHot(child) + readHot(accObj) + readHot(prox) + readHot(frozen);\n" +
+        "accObj.x = 15;\n" +
+        "total += readHot(accObj);\n" +
+        "let threwFreeze = 0;\n" +
+        "try { frozen.x = 99; } catch (e) { threwFreeze = 1; }\n" +
+        "total + threwFreeze * 10000;",
+        "exotic pic safety",
+    )
+    // 20*1 + 77 + 51 + 999 + 12 + 31 + 10000 = 11190
+    assert_msg(exotic_res.is_int() && exotic_res.payload == 11190, "exotic PIC safety exact sum == 11190")
+
+    // Part D: Chained property load (`QOP_GET_PROP_CHAIN`) + shape change de-spec!
+    let chain_res = must_eval(
+        mut rt,
+        "function deep(o) { return o.inner.val; }\n" +
+        "const c1 = { inner: { val: 7 } };\n" +
+        "const c2 = { pad: 1, inner: { pad2: 2, val: 13 } };\n" +
+        "let acc = 0;\n" +
+        "for (let i = 0; i < 100; i++) acc += deep(c1);\n" +
+        "acc += deep(c2);\n" +
+        "acc;",
+        "chained prop load",
+    )
+    assert_msg(chain_res.is_int() && chain_res.payload == 713, "chained prop load == 713")
+    println("PASS test_4way_pic_transitions_and_exotic_safety")
+}
+
+fn test_quickening_despec_soundness_type_flip() -> void {
+    let mut rt = TsRuntime.create() catch err {
+        assert_msg(false, "TsRuntime.create failed: " + err.format())
+        return
+    }
+    defer { rt.destroy() }
+
+    // 1. Int32 -> Overflow -> Float -> String+String -> String+Number de-specialization chain!
+    let _ = must_eval(
+        mut rt,
+        "function polyAdd(a, b) { return a + b; }\n" +
+        "let s = 0;\n" +
+        "for (let i = 0; i < 20; i++) s += polyAdd(i, 1);\n",
+        "warm polyAdd int",
+    )
+    let r_int = must_eval(mut rt, "polyAdd(10, 32);", "polyAdd int")
+    assert_msg(r_int.is_int() && r_int.payload == 42, "polyAdd int == 42")
+
+    // Int32 overflow -> F64
+    let r_ovf = must_eval(mut rt, "polyAdd(2147483647, 1);", "polyAdd overflow")
+    assert_msg(r_ovf.is_float() && r_ovf.as_f64() == 2147483648.0, "polyAdd i32 overflow exact f64")
+
+    // Float + Float
+    let r_flt = must_eval(mut rt, "polyAdd(1.5, 2.25);", "polyAdd float")
+    assert_msg(r_flt.is_float() && r_flt.as_f64() == 3.75, "polyAdd float == 3.75")
+
+    // String + String -> QOP_ADD_STR
+    let r_str = must_eval_str(mut rt, "polyAdd('graal', '-p0');", "polyAdd str")
+    assert_msg(r_str == "graal-p0", "polyAdd str == graal-p0")
+    let r_str2 = must_eval_str(mut rt, "polyAdd('fast', '-path');", "polyAdd str2")
+    assert_msg(r_str2 == "fast-path", "polyAdd str2 == fast-path")
+
+    // Mixed String + Number -> QOP_GENERIC fallback!
+    let r_mix = must_eval_str(mut rt, "polyAdd('n=', 42);", "polyAdd mixed")
+    assert_msg(r_mix == "n=42", "polyAdd mixed == n=42")
+
+    assert_msg(rt.vm.p0_snapshot().quickened_despecs > 0, "type flips must record quickened de-specializations")
+
+    // 2. IEEE-754 negative zero preservation in quickened QOP_MUL_I32 (`0 * -1 === -0`)!
+    let neg_zero = must_eval(
+        mut rt,
+        "function mul(a, b) { return a * b; }\n" +
+        "for (let i = 0; i < 20; i++) mul(i, 2);\n" +
+        "Object.is(mul(0, -1), -0) ? 1 : 0;",
+        "mul -0 preservation",
+    )
+    assert_msg(neg_zero.is_int() && neg_zero.payload == 1, "QOP_MUL_I32 must preserve -0.0 via de-spec!")
+
+    // 3. Superinstruction de-spec mid-loop when loop variable flips Int -> Float!
+    let flip_loop = must_eval(
+        mut rt,
+        "let x = 0;\n" +
+        "let sum = 0;\n" +
+        "for (let i = 0; i < 200; i++) {\n" +
+        "  if (i === 120) x = 0.5;\n" +
+        "  x = x + 1;\n" +
+        "  sum += x;\n" +
+        "}\n" +
+        "Math.round(sum * 10);",
+        "mid-loop int->float flip",
+    )
+    // i=0..119: x goes 1..120 (sum = 7260); i=120..199 (80 steps): x starts 0.5 -> 1.5..80.5 (sum = 80 * 41 = 3280) -> total 10540 -> *10 = 105400
+    assert_msg(flip_loop.is_int() && flip_loop.payload == 105400, "mid-loop superinstruction type flip exact")
+    println("PASS test_quickening_despec_soundness_type_flip")
+}
+
+fn test_assumption_registry_invalidation() -> void {
+    let mut rt = TsRuntime.create() catch err {
+        assert_msg(false, "TsRuntime.create failed: " + err.format())
+        return
+    }
+    defer { rt.destroy() }
+
+    // Warm up a function so it has a real live DispatchPlan we can attach as dependent!
+    let _ = must_eval(
+        mut rt,
+        "var gToken = 10;\n" +
+        "const protoA = { tag: 1 };\n" +
+        "const protoB = { tag: 2 };\n" +
+        "const inst = Object.create(protoA);\n" +
+        "function work() { let s = 0; for (let i = 0; i < 100; i++) s += i; return s + gToken + inst.tag; }\n" +
+        "work();",
+        "assumption setup",
+    )
+    assert_msg(rt.vm.dispatch_plan_count() >= 1, "work() must have an active DispatchPlan")
+    let plan_idx = (rt.vm.dispatch_plan_count() - 1) as i32
+    assert_msg(rt.vm.quickening.plans.as_slice()[plan_idx as i64].valid, "plan starts valid")
+
+    // Register GlobalBindingStable assumption for `gToken`
+    let gatom = rt.vm.realm.atoms.intern("gToken")
+    let gcell = rt.vm.assumptions.get_or_create_global(gatom)
+    let g_epoch0 = rt.vm.assumptions.category_epoch(AssumptionKind.GlobalBindingStable)
+    assert_msg(rt.vm.assumptions.is_valid(gcell), "global assumption starts valid")
+    assert_msg(rt.vm.assumptions.is_epoch_valid(AssumptionKind.GlobalBindingStable, g_epoch0), "global epoch valid")
+    assert_msg(rt.vm.assumptions.register_dependent(gcell, 0, 0, plan_idx), "register dependent on global cell")
+
+    // Mutate `gToken` from JS -> MUST invalidate gcell + bump global epoch + invalidate dependent plan!
+    let _ = must_eval(mut rt, "gToken = 42;", "mutate global")
+    assert_msg(!rt.vm.assumptions.is_valid(gcell), "mutating gToken must monotonically invalidate global AssumptionCell")
+    assert_msg(!rt.vm.assumptions.is_epoch_valid(AssumptionKind.GlobalBindingStable, g_epoch0), "global epoch must advance")
+    assert_msg(!rt.vm.quickening.plans.as_slice()[plan_idx as i64].valid, "dependent DispatchPlan must be invalidated")
+    assert_msg(!rt.vm.assumptions.register_dependent(gcell, 0, 0, plan_idx), "cannot register dependent on invalidated cell")
+
+    // Register PrototypeChainStable assumption & verify invalidation on `Object.setPrototypeOf`!
+    let proto_cell = rt.vm.assumptions.get_or_create_prototype(-1)
+    let p_epoch0 = rt.vm.realm.shapes.proto_epoch()
+    assert_msg(rt.vm.assumptions.is_valid(proto_cell), "prototype assumption starts valid")
+    let v_after = must_eval(mut rt, "Object.setPrototypeOf(inst, protoB); work();", "mutate prototype")
+    let _ = rt.vm.sync_assumptions()
+    assert_msg(rt.vm.realm.shapes.proto_epoch() > p_epoch0, "ShapeTable.proto_epoch must advance on setPrototypeOf")
+    assert_msg(!rt.vm.assumptions.is_valid(proto_cell), "prototype mutation must invalidate PrototypeChainStable cell")
+    // work() result = sum(0..99)=4950 + gToken(42) + inst.tag(2) = 4994
+    assert_msg(v_after.is_int() && v_after.payload == 4994, "work() after global + proto mutation == 4994")
+    println("PASS test_assumption_registry_invalidation")
+}
+
+fn check_diff_case(src: String, label: String) -> void {
+    let mut rt_interp = TsRuntime.create() catch err {
+        assert_msg(false, "interp create failed: " + err.format())
+        return
+    }
+    rt_interp.vm.set_tier_policy(TierPolicy.InterpreterOnly)
+    let s_interp = must_eval_str(mut rt_interp, src, "interp " + label)
+    rt_interp.destroy()
+
+    let mut rt_adapt = TsRuntime.create() catch err {
+        assert_msg(false, "adapt create failed: " + err.format())
+        return
+    }
+    rt_adapt.vm.set_tier_policy(TierPolicy.Adaptive)
+    let s_adapt = must_eval_str(mut rt_adapt, src, "adapt " + label)
+    rt_adapt.destroy()
+
+    assert_msg(s_interp == s_adapt, "differential parity mismatch on " + label + ": " + s_interp + " vs " + s_adapt)
+}
+
+fn test_differential_parity_interpreter_only_vs_adaptive() -> void {
+    check_diff_case("let s = 0; for (let i = 1; i <= 300; i++) s += i; s;", "arith_loop")
+    check_diff_case("const o = { x: 3, y: 4, z: 5 }; let s = 0; for (let i = 0; i < 200; i++) s += o.x + o.y + o.z; s;", "shape_mono")
+    check_diff_case("let a = 1; for (let i = 0; i < 150; i++) { a = (i < 100) ? (a + 2) : (a + 0.25); } a;", "type_flip_loop")
+    check_diff_case("function f(x) { return (x < 50) && (x + 1); } let c = 0; for (let i = 0; i < 100; i++) { const r = f(i); if (r) c += r; } c;", "short_circuit_cmp")
+    check_diff_case("const objs = [{k:1},{a:1,k:2},{a:1,b:2,k:3},{a:1,b:2,c:3,k:4},{a:1,b:2,c:3,d:4,k:5}]; let s = 0; for (let i = 0; i < 100; i++) s += objs[i % 5].k; s;", "mega_pic")
+    println("PASS test_differential_parity_interpreter_only_vs_adaptive (5 cases)")
+}
+
+fn run_all_tests() -> void {
+    test_execution_contract_and_cooldown()
+    test_cold_eval_zero_feedback_and_interpreter_only()
+    test_two_level_lazy_promotion_and_immutable_kbc()
+    test_4way_pic_transitions_and_exotic_safety()
+    test_quickening_despec_soundness_type_flip()
+    test_assumption_registry_invalidation()
+    test_differential_parity_interpreter_only_vs_adaptive()
+}
+
+fn main() -> i64 {
+    // Warm up one-time runtime statics before leak audit baseline.
+    let mut warm = TsRuntime.create() catch err {
+        println("warmup failed: " + err.format())
+        return 1
+    }
+    let _ = warm.eval("1 + 1;")
+    warm.destroy()
+
+    let b0 = unsafe { keel_rt_audit_live_bytes() }
+    let h0 = unsafe { keel_rt_audit_live_handles() }
+    run_all_tests()
+    let b1 = unsafe { keel_rt_audit_live_bytes() }
+    let h1 = unsafe { keel_rt_audit_live_handles() }
+    let delta_bytes = b1 - b0
+    let delta_handles = h1 - h0
+    println("AUDIT delta_bytes=" + fmt_i64(delta_bytes) + " delta_handles=" + fmt_i64(delta_handles))
+    assert_eq(delta_bytes, 0)
+    assert_eq(delta_handles, 0)
+    println("GRAAL P0 FEEDBACK + PIC + QUICKENING + ASSUMPTIONS SUITE PASS")
+    return 0
+}
