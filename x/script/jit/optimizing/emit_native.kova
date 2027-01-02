@@ -47,7 +47,7 @@ import x.script.{
     CODE_CACHE_ABI_VER_V1, CODE_CACHE_KBC_VER_V1, CodeCacheKey, CodeImage,
     CompiledFunc, DeoptExitDesc, DeoptReason, DeoptValueSource, EXOTIC_ARRAY,
     PcMap, ResumeMode, SafepointStackMap, ScriptValue, StackMapTable,
-    TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NULL, TAG_OBJECT, TAG_UNDEFINED,
+    TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NULL, TAG_OBJECT, TAG_UNDEFINED, TAG_UNINITIALIZED,
     compute_code_digest, compute_func_unit_hash,
 }
 import x.script.jit.{
@@ -422,6 +422,15 @@ pub fn can_emit_t2_native(func: CompiledFunc, unit: T2CompiledUnit) -> bool {
             }
             if op == SSA_PHI && nv.ty == TY_ANY {
                 return false
+            }
+            if op == SSA_CONST_TAGGED {
+                // R2-P0-1: Only allow Realm-independent scalar tags (reject module-local
+                // un-remapped TAG_STRING atoms and heap/symbol/object/bigint/external tags!).
+                let ctag = nv.aux_u32 as u8
+                if ctag != TAG_UNDEFINED && ctag != TAG_NULL && ctag != TAG_BOOL &&
+                   ctag != TAG_INT && ctag != TAG_FLOAT && ctag != TAG_UNINITIALIZED {
+                    return false
+                }
             }
             if op == SSA_CONST_I32 && (nv.imm_i64 < -2147483648 || nv.imm_i64 > 2147483647) {
                 return false

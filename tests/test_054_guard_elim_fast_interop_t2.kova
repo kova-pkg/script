@@ -690,7 +690,24 @@ fn test_r1_all_p0_p1_regressions() -> void {
     }
     assert_msg(saw_push_rdi && saw_push_rsi, "P0-14 Win64 prologue must save callee-saved RDI and RSI")
 
-    println("PASS test_r1_all_p0_p1_regressions (P0-1..P0-14 + P1-7 + P2-3 verified)")
+    // R2-P0-1: Un-remapped module-local TAG_STRING in SSA_CONST_TAGGED must NOT be baked
+    // into T2 native machine code (verified across separate eval modules where module atom ID != Realm atom ID!).
+    let _ = must_eval(
+        mut rt_t2,
+        "const __padA = 'pad_atom_alpha'; const __padB = 'pad_atom_beta'; const __padC = 'pad_atom_gamma';",
+        "R2-P0-1 seed realm atoms",
+    )
+    let r2_res = must_eval_str(
+        mut rt_t2,
+        "function classify(x) { if (x > 0) return 'positive'; return 'non-positive'; }\n" +
+        "let lastPos = ''; let lastNon = '';\n" +
+        "for (let k = 0; k < 650; k++) { lastPos = classify(k + 1); lastNon = classify(-k); }\n" +
+        "lastPos + '|' + lastNon + '|' + classify(1) + '|' + classify(0);",
+        "R2-P0-1 classify string constants across modules",
+    )
+    assert_msg(r2_res == "positive|non-positive|positive|non-positive", "R2-P0-1 string constant mismatch: " + r2_res)
+
+    println("PASS test_r1_all_p0_p1_regressions (P0-1..P0-14 + R2-P0-1 + P1-7 + P2-3 verified)")
 }
 
 fn run_all() -> void {
