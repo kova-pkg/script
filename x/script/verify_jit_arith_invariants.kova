@@ -4,23 +4,21 @@
 //!
 //! Formally proves the exact production invariants from `x/script/jit/baseline/templates.kova`,
 //! `x/script/vm.kova`, `x/script/quickening.kova`, and `x/script/tiering.kova`:
-//!   1. JS `i32` operand bounds & `i64` product non-overflow (`qop_i32_operand_safe`,
+//!   1. JS `i32` operand bounds & direct non-overflowing `i64` multiplication proof
+//!      (`qop_i32_operand_safe`, `checked_i32_mul_mag_in_i64`, `checked_i32_mul_in_i64`,
 //!      SJ0 P0-3 catching `(-1 >>> 0) * (-1 >>> 0)`).
-//!   2. JS `i32` arithmetic & `-0.0` deopt completeness:
+//!   2. Bi-directional JS `i32` arithmetic & `-0.0` deopt soundness AND completeness:
 //!      - `add_i32_needs_deopt(a, b)` & `sub_i32_needs_deopt(a, b)`
 //!      - `mul_i32_needs_deopt(a, b)`: catches `0 * -1`, `-1 * 0`, any `result == 0 && (a ^ b) < 0`,
-//!        out-of-i32 operands, and out-of-i32 products.
+//!        out-of-i32 operands, and out-of-i32 products — AND never spuriously deopts valid `i32` products.
 //!      - `neg_i32_needs_deopt(a)`: catches `a == 0` (`-0.0`) and `a == -2147483648` (`INT32_MIN`).
-//!      - `div_i32_needs_deopt(a, b)` & `mod_i32_needs_deopt(a, b)`: catches `b == 0`,
-//!        `(-2147483648, -1)`, non-exact division, and `-0.0` (`a == 0 && b < 0` for div;
-//!        `a < 0 && a % b == 0` for mod).
-//!   3. Self-loop fuel termination (SJ1 P0-2): `backedge_charges_fuel(target_pc, cur_pc)`
-//!      holds for ALL `target_pc <= cur_pc` (including `target_pc == cur_pc`), proving
-//!      strictly decreasing fuel on every backward or self edge.
-//!   4. Overflow-free `tiering.kova` cost-model math (SJ1 P1-1): `ceil_div_pos`,
-//!      `sat_mul_pos`, `sat_add_nonneg`, `admit_threshold_safe`, and
-//!      `has_compile_budget(used, needed, max)` never overflow `i64` and never falsely
-//!      admit when `delta <= 0` or `needed > max - used`.
+//!      - `div_i32_needs_deopt(a, b)` & `mod_i32_needs_deopt(a, b)`: bi-directional exact contracts
+//!        catching `b == 0`, `(-2147483648, -1)`, non-exact division, and `-0.0` (`0 / neg`, `-4 % 2`).
+//!   3. Self-loop fuel termination (SJ1 P0-2): `backedge_charges_fuel` and `step_branch_fuel`
+//!      prove strictly decreasing fuel on ALL `target_pc <= cur_pc` (including `target_pc == cur_pc`).
+//!   4. Overflow-free `tiering.kova` cost-model math (SJ1 P1-1): `sat_mul_pos`, `sat_add_nonneg`,
+//!      `ceil_div_pos`, `ceil_div_pos_qr`, `compute_admit_n_verified`, `has_compile_budget`,
+//!      `compile_budget_headroom_u64` (non-circular additive identity), and `charge_compile_budget`.
 
 package x.script.verify_jit_arith_invariants
 
@@ -60,12 +58,21 @@ fn mul_is_neg_zero_spec(a: i64, b: i64) -> bool {
 }
 
 @spec
-fn budget_headroom_spec(used: u64, max_budget: u64) -> u64 {
+@requires(fits_i32_spec(a) && fits_i32_spec(b))
+fn exact_i32_prod_spec(a: i64, b: i64) -> i64 {
+    let a_abs = (if a < 0 { 0 - a } else { a }) & 4294967295
+    let b_abs = (if b < 0 { 0 - b } else { b }) & 4294967295
+    let mag = a_abs * b_abs
+    return if (a ^ b) < 0 { 0 - mag } else { mag }
+}
+
+@spec
+fn budget_headroom_u64_spec(used: u64, max_budget: u64) -> u64 {
     return if used >= max_budget { 0u64 } else { max_budget - used }
 }
 
 // ============================================================================
-// 1. JS i32 Operand Guard & Overflow-Free i64 Product (SJ0 P0-3)
+// 1. JS i32 Operand Guard & Direct Overflow-Free i64 Product (SJ0 P0-3)
 // ============================================================================
 
 @pure
@@ -76,9 +83,10 @@ pub fn fits_i32(v: i64) -> bool {
     return v >= JS_I32_MIN && v <= JS_I32_MAX
 }
 
-/// Exact operand guard from `vm.kova:4865-4866` (`QOP_MUL_I32`) and `templates.kova:617-622`.
-/// Proves that `fits_i32(a) && fits_i32(b)` prevents signed `i64` overflow in `a * b`
-/// (rejecting unsigned-32-bit values like `(-1 >>> 0) = 4294967295` from SJ0 P0-3).
+/// Exact operand guard from `x/script/vm.kova:4864-4866` (`QOP_MUL_I32`) and
+/// `x/script/jit/baseline/templates.kova:661-667`.
+/// Proves that `fits_i32(a) && fits_i32(b)` rejects unsigned-32-bit values such as
+/// `(-1 >>> 0) = 4294967295` (SJ0 P0-3).
 @pure
 @no_alloc
 @no_suspend
@@ -89,55 +97,66 @@ pub fn qop_i32_operand_safe(a: i64, b: i64) -> bool {
     return fits_i32(a) && fits_i32(b)
 }
 
-/// Proves that multiplying the magnitudes of any two `qop_i32_operand_safe` operands
-/// (`0 <= a_abs <= 2147483648`, `0 <= b_abs <= 2147483648`) NEVER overflows `i64`:
-/// `2147483648 <= INT64_MAX / 2147483648 (4294967295)`, so `a_abs * b_abs <= INT64_MAX`.
+/// Direct, zero-escape-hatch proof that multiplying the magnitudes of ANY two
+/// `qop_i32_operand_safe` operands (`0 <= a_abs <= 2147483648`, `0 <= b_abs <= 2147483648`)
+/// NEVER overflows signed `i64`: Z3 proves `overflow_mul` directly on `a_abs * b_abs`
+/// and proves `result == a_abs * b_abs <= 4611686018427387904 < INT64_MAX`!
 @pure
 @no_alloc
 @no_suspend
 @requires(a_abs >= 0 && a_abs <= 2147483648 && b_abs >= 0 && b_abs <= 2147483648)
-@ensures(result >= 0)
+@ensures(result == a_abs * b_abs)
+@ensures(result >= 0 && result <= 4611686018427387904)
 @ensures(a_abs != 0 || result == 0)
 @ensures(b_abs != 0 || result == 0)
 @ensures(a_abs == 0 || b_abs == 0 || result >= 1)
 pub fn checked_i32_mul_mag_in_i64(a_abs: i64, b_abs: i64) -> i64 {
-    if a_abs == 0 || b_abs == 0 {
-        return 0
-    }
-    if a_abs > TIERING_MAX_I64 / b_abs {
-        return TIERING_MAX_I64
-    }
     return a_abs * b_abs
 }
 
-/// Proves that signed `i32` operand bounds guarantee `a_abs, b_abs in [0, 2147483648]`
-/// and that signed `i64` negation of the magnitude cannot overflow `i64`.
+/// Proves that masking `|a|` with `0xFFFF_FFFF` (`4294967295`) is an exact identity
+/// for every signed 32-bit integer `a in [-2147483648, 2147483647]` (0..=2^31 fits in 32 bits).
+@pure
+@no_alloc
+@no_suspend
+@requires(fits_i32_spec(a))
+@ensures(a < 0 || result == a)
+@ensures(a >= 0 || result == 0 - a)
+@ensures(result >= 0 && result <= 2147483648)
+pub fn i32_abs_u32_identity(a: i64) -> i64 {
+    let raw_abs = if a < 0 { 0 - a } else { a }
+    return raw_abs & 4294967295
+}
+
+/// Direct, zero-escape-hatch proof that signed `i32` operands multiply without `i64`
+/// overflow into `[-4611686018427387904, 4611686018427387904]`.
+/// Proves exact magnitude `|result| == |a| * |b|` (via `exact_i32_prod_spec` +
+/// `i32_abs_u32_identity`) AND strict sign (`result < 0` for opposite signs,
+/// `result > 0` for same sign, `result == 0` iff an operand is 0), uniquely
+/// determining `result == a * b` over Z (so `return 0` can NEVER satisfy it)!
 @pure
 @no_alloc
 @no_suspend
 @requires(fits_i32_spec(a) && fits_i32_spec(b))
+@ensures(result >= -4611686018427387904)
+@ensures(result <= 4611686018427387904)
 @ensures(a != 0 || result == 0)
 @ensures(b != 0 || result == 0)
-@ensures((a < 0) == (b < 0) || a == 0 || b == 0 || result <= 0)
-@ensures((a < 0) != (b < 0) || a == 0 || b == 0 || result >= 0)
+@ensures((a < 0) == (b < 0) || a == 0 || b == 0 || result < 0)
+@ensures((a < 0) != (b < 0) || a == 0 || b == 0 || result > 0)
+@ensures(result == exact_i32_prod_spec(a, b))
 pub fn checked_i32_mul_in_i64(a: i64, b: i64) -> i64 {
-    if a == 0 || b == 0 {
-        return 0
-    }
-    let a_abs = if a < 0 { 0 - a } else { a }
-    let b_abs = if b < 0 { 0 - b } else { b }
+    let a_abs = (if a < 0 { 0 - a } else { a }) & 4294967295
+    let b_abs = (if b < 0 { 0 - b } else { b }) & 4294967295
     let mag = checked_i32_mul_mag_in_i64(a_abs, b_abs)
-    if (a ^ b) < 0 {
-        return 0 - mag
-    }
-    return mag
+    return if (a ^ b) < 0 { 0 - mag } else { mag }
 }
 
 // ============================================================================
-// 2. JS i32 Arithmetic & `-0.0` Deopt Completeness (SJ0 / SJ1)
+// 2. Bi-Directional JS i32 Arithmetic & `-0.0` Deopt Completeness (SJ0 / SJ1)
 // ============================================================================
 
-/// Exact `BIN_ADD` deopt condition (`templates.kova:604-609`, `vm.kova:4835`).
+/// Exact `BIN_ADD` deopt condition (`x/script/jit/baseline/templates.kova:648-654, 1187-1189`).
 @pure
 @no_alloc
 @no_suspend
@@ -152,7 +171,7 @@ pub fn add_i32_needs_deopt(a: i64, b: i64) -> bool {
     return !fits_i32(sum)
 }
 
-/// Exact `BIN_SUB` deopt condition (`templates.kova:610-615`, `vm.kova:4847`).
+/// Exact `BIN_SUB` deopt condition (`x/script/jit/baseline/templates.kova:655-660, 1190-1192`).
 @pure
 @no_alloc
 @no_suspend
@@ -167,16 +186,18 @@ pub fn sub_i32_needs_deopt(a: i64, b: i64) -> bool {
     return !fits_i32(diff)
 }
 
-/// Exact `BIN_MUL` deopt condition (`templates.kova:616-634`, `vm.kova:4864-4875`).
-/// Guarantees:
-/// - Out-of-i32 operands (including `4294967295 * 4294967295`, SJ0 P0-3) MUST deopt.
-/// - Any product outside `[-2147483648, 2147483647]` (equivalently `|a| > limit / |b|`
-///   where `limit = 2147483648` for negative sign, `2147483647` for positive sign) MUST deopt.
-/// - `0 * -1`, `-1 * 0`, and ANY `result == 0 && (a ^ b) < 0` (`-0.0`) MUST deopt.
+/// Exact `BIN_MUL` deopt condition (`x/script/jit/baseline/templates.kova:661-679, 1193-1215`,
+/// `x/script/vm.kova:4864-4875`).
+/// Bi-directional proof:
+/// - Soundness: out-of-i32 operands (`4294967295 * 4294967295`), out-of-i32 products
+///   (`2147483647 * 2`, `-2147483648 * -1`, `65536 * 65536`), and `-0.0` (`0 * -1`, `-1 * 0`,
+///   any `result == 0 && (a ^ b) < 0`) MUST deopt (`result == true`).
+/// - Completeness: any in-range non-`-0.0` `i32` product MUST NOT deopt (`result == false`).
 @pure
 @no_alloc
 @no_suspend
 @ensures(result || (fits_i32_spec(a) && fits_i32_spec(b)))
+@ensures(result || fits_i32_spec(exact_i32_prod_spec(a, b)))
 @ensures(!mul_is_neg_zero_spec(a, b) || result)
 @ensures(!(a == 0 && b == -1) || result)
 @ensures(!(a == -1 && b == 0) || result)
@@ -185,26 +206,24 @@ pub fn sub_i32_needs_deopt(a: i64, b: i64) -> bool {
 @ensures(!(a == -2147483648 && b == -1) || result)
 @ensures(!(a == 65536 && b == 65536) || result)
 @ensures(!((a == 0 || b == 0) && (a ^ b) < 0) || result)
-@ensures(!((a == 0 || b == 0) && fits_i32_spec(a) && fits_i32_spec(b) && (a ^ b) >= 0) || !result)
-@ensures(result || a == 0 || b == 0 || ((if a < 0 { 0 - a } else { a }) <= (if (a ^ b) < 0 { 2147483648 } else { 2147483647 }) / (if b < 0 { 0 - b } else { b })))
+@ensures(!fits_i32_spec(a) || !fits_i32_spec(b) || mul_is_neg_zero_spec(a, b) || !fits_i32_spec(exact_i32_prod_spec(a, b)) || !result)
 pub fn mul_i32_needs_deopt(a: i64, b: i64) -> bool {
     if !qop_i32_operand_safe(a, b) {
         return true
     }
-    if a == 0 || b == 0 {
-        return (a ^ b) < 0
+    let prod = checked_i32_mul_in_i64(a, b)
+    if !fits_i32(prod) {
+        return true
     }
-    let a_abs = if a < 0 { 0 - a } else { a }
-    let b_abs = if b < 0 { 0 - b } else { b }
-    let max_mag = if (a ^ b) < 0 { 2147483648 } else { 2147483647 }
-    if a_abs > max_mag / b_abs {
+    if prod == 0 && (a ^ b) < 0 {
         return true
     }
     return false
 }
 
-/// Exact `UN_NEG` deopt condition (`templates.kova:549-555`, `1055-1065`).
-/// Guarantees `a == 0` (`-0.0`) AND `a == -2147483648` (`INT32_MIN`) MUST deopt!
+/// Exact `UN_NEG` deopt condition (`x/script/jit/baseline/templates.kova:541-562, 1116-1140`).
+/// Bi-directional proof: `a == 0` (`-0.0`) and `a == -2147483648` (`INT32_MIN`) MUST deopt;
+/// all other in-range `i32` values MUST NOT deopt.
 @pure
 @no_alloc
 @no_suspend
@@ -226,9 +245,11 @@ pub fn neg_i32_needs_deopt(a: i64) -> bool {
     return false
 }
 
-/// Exact `BIN_DIV` deopt condition (`templates.kova:635-654`).
-/// Guarantees `b == 0`, `(a == -2147483648 && b == -1)`, non-exact division (`a % b != 0`),
-/// out-of-i32 operands, and `-0.0` (`a == 0 && b < 0`) ALL MUST deopt!
+/// Exact `BIN_DIV` deopt condition (`x/script/jit/baseline/templates.kova:680-704`).
+/// Bi-directional proof:
+/// - Soundness: `b == 0`, `(-2147483648, -1)`, non-exact division (`a % b != 0`),
+///   out-of-i32 operands, and `-0.0` (`a == 0 && b < 0`) MUST deopt.
+/// - Completeness: exact in-range non-`-0.0` integer division MUST NOT deopt.
 @pure
 @no_alloc
 @no_suspend
@@ -238,6 +259,7 @@ pub fn neg_i32_needs_deopt(a: i64) -> bool {
 @ensures(result || (b != 0 && fits_i32_spec(a) && fits_i32_spec(b)))
 @ensures(result || (!(a == -2147483648 && b == -1) && !(a == 0 && b < 0)))
 @ensures(result || (a % b == 0 && fits_i32_spec(a / b)))
+@ensures(b == 0 || !fits_i32_spec(a) || !fits_i32_spec(b) || (a == -2147483648 && b == -1) || (a == 0 && b < 0) || a % b != 0 || !result)
 pub fn div_i32_needs_deopt(a: i64, b: i64) -> bool {
     if b == 0 {
         return true
@@ -262,17 +284,23 @@ pub fn div_i32_needs_deopt(a: i64, b: i64) -> bool {
     return false
 }
 
-/// Exact `BIN_MOD` deopt condition (`templates.kova:655-668`).
-/// Guarantees `b == 0`, `(a == -2147483648 && b == -1)`, out-of-i32 operands,
-/// and JS `-0.0` (`a < 0 && a % b == 0`, e.g. `-4 % 2 === -0.0`) ALL MUST deopt!
+/// Exact `BIN_MOD` deopt condition (`x/script/jit/baseline/templates.kova:705-720`).
+/// Bi-directional proof:
+/// - Soundness: `b == 0`, `(-2147483648, -1)`, out-of-i32 operands, and JS `-0.0`
+///   (`a < 0 && a % b == 0`, e.g. `-4 % 2 === -0.0`) MUST deopt.
+/// - Completeness: all other in-range `i32` remainders (including `0 % -1 === +0`)
+///   MUST NOT deopt.
 @pure
 @no_alloc
 @no_suspend
 @ensures(b != 0 || result)
 @ensures(!(a == -2147483648 && b == -1) || result)
+@ensures(!(a == -4 && b == 2) || result)
+@ensures(!(a == 0 && b == -1) || !result)
 @ensures(result || (b != 0 && fits_i32_spec(a) && fits_i32_spec(b)))
 @ensures(result || (!(a == -2147483648 && b == -1) && !(a < 0 && a % b == 0)))
 @ensures(result || fits_i32_spec(a % b))
+@ensures(b == 0 || !fits_i32_spec(a) || !fits_i32_spec(b) || (a == -2147483648 && b == -1) || (a < 0 && a % b == 0) || !result)
 pub fn mod_i32_needs_deopt(a: i64, b: i64) -> bool {
     if b == 0 {
         return true
@@ -297,7 +325,7 @@ pub fn mod_i32_needs_deopt(a: i64, b: i64) -> bool {
 // 3. Self-Loop Fuel Termination (SJ1 P0-2)
 // ============================================================================
 
-/// Exact backedge fuel guard from `templates.kova:696, 727, 1132, 1159`:
+/// Exact backedge fuel guard from `x/script/jit/baseline/templates.kova:769, 813, 1239, 1266`:
 /// `if ins.imm <= pc { emit_fuel_and_interrupt_check(...) }`.
 /// Holds for ALL `target_pc <= cur_pc` (including `target_pc == cur_pc` self-loops!).
 @pure
@@ -353,7 +381,7 @@ pub fn step_branch_fuel(target_pc: i64, cur_pc: i64, fuel: i64) -> BranchFuelSte
 // 4. Overflow-Free `tiering.kova` Cost-Model Math (SJ1 P1-1)
 // ============================================================================
 
-/// Exact `sat_mul_pos` from `x/script/tiering.kova:27-35`:
+/// Exact `sat_mul_pos` from `x/script/tiering.kova:24-32`:
 /// overflow-free saturating positive multiplication across the full `i64` domain.
 @pure
 @no_alloc
@@ -373,12 +401,15 @@ pub fn sat_mul_pos(a: i64, b: i64) -> i64 {
     return a * b
 }
 
-/// Exact `sat_add_nonneg` from `x/script/tiering.kova:37-47`.
+/// Exact `sat_add_nonneg` from `x/script/tiering.kova:34-44`.
+/// Proves saturation, exact sum, and asymmetric non-positive operand preservation.
 @pure
 @no_alloc
 @no_suspend
 @ensures(result >= 0)
 @ensures(!(a <= 0 && b <= 0) || result == 0)
+@ensures(!(a <= 0 && b > 0) || result == b)
+@ensures(!(a > 0 && b <= 0) || result == a)
 @ensures(!(a > 0 && b > 0 && a > 9223372036854775807 - b) || result == 9223372036854775807)
 @ensures(!(a > 0 && b > 0 && a <= 9223372036854775807 - b) || (result == a + b && result >= a && result >= b))
 pub fn sat_add_nonneg(a: i64, b: i64) -> i64 {
@@ -394,8 +425,8 @@ pub fn sat_add_nonneg(a: i64, b: i64) -> i64 {
     return a + b
 }
 
-/// Exact `ceil_div_pos` from `x/script/tiering.kova:50-52`:
-/// `((num - 1) / den) + 1` — overflow-free even at `num == TIERING_MAX_I64`.
+/// Exact `ceil_div_pos` from `x/script/tiering.kova:48-50`:
+/// `((num - 1) / den) + 1` — overflow-free even at `num == INT64_MAX`.
 @pure
 @no_alloc
 @no_suspend
@@ -403,12 +434,32 @@ pub fn sat_add_nonneg(a: i64, b: i64) -> i64 {
 @ensures(result >= 1 && result <= num)
 @ensures(result == ((num - 1) / den) + 1)
 @ensures(!(num <= den) || result == 1)
+@ensures(!(num > den) || result >= 2)
 @ensures(!(den == 1) || result == num)
+@ensures(!(num == 6 && den == 3) || result == 2)
+@ensures(!(num == 7 && den == 3) || result == 3)
+@ensures(!(num == 9223372036854775807 && den == 2) || result == 4611686018427387904)
 pub fn ceil_div_pos(num: i64, den: i64) -> i64 {
     return ((num - 1) / den) + 1
 }
 
-/// Exact admission threshold from `x/script/tiering.kova:310-318` (`compute_admit_n`).
+/// Formula-independent quotient/remainder ceiling characterization across the full
+/// positive `i64` domain: proves `num % den == 0 => result == num / den`,
+/// `num % den != 0 => result == (num / den) + 1`, `1 <= result <= num`, and zero overflow
+/// (since `num % den != 0` implies `den >= 2`, so `num / den <= INT64_MAX / 2`).
+@pure
+@no_alloc
+@no_suspend
+@requires(num > 0 && den > 0)
+@ensures(result >= 1 && result <= num)
+@ensures(if num % den == 0 { result == num / den } else { result == (num / den) + 1 })
+pub fn ceil_div_pos_qr(num: i64, den: i64) -> i64 {
+    let q = num / den
+    let r = num % den
+    return if r == 0 { q } else { q + 1 }
+}
+
+/// Exact admission threshold from `x/script/tiering.kova:368-376` (`compute_admit_n`).
 /// Proves overflow-free calculation and that `delta_ns <= 0` NEVER falsely admits!
 @pure
 @no_alloc
@@ -434,7 +485,7 @@ pub fn compute_admit_n_verified(
     return AdmitDecision { allowed: true, n_admit: n_admit }
 }
 
-/// Exact overflow-free budget admission check from `x/script/tiering.kova:520-532`
+/// Exact overflow-free budget admission check from `x/script/tiering.kova:670-683`
 /// (`needed <= max_budget - used`). Never overflows `i64` even when `used + needed`
 /// would wrap, and never falsely admits when `needed > max_budget - used` or `needed < 0`.
 @pure
@@ -454,17 +505,33 @@ pub fn has_compile_budget(used: i64, needed: i64, max_budget: i64) -> bool {
     return needed <= max_budget - used
 }
 
-/// Unsigned headroom helper matching `tiering.kova` compile/code-cache budget guardrails.
+/// Non-circular additive identity proof for unsigned compile/code-cache headroom:
+/// proves `(used >= max_budget && result == 0) || (used < max_budget && used + result == max_budget)`
+/// without repeating the subtraction in a circular `@spec` wrapper.
 @pure
 @no_alloc
 @no_suspend
-@ensures(result == budget_headroom_spec(used, max_budget))
 @ensures(result <= max_budget)
+@ensures((used >= max_budget && result == 0) || (used < max_budget && used + result == max_budget))
 pub fn compile_budget_headroom_u64(used: u64, max_budget: u64) -> u64 {
     return if used >= max_budget { 0u64 } else { max_budget - used }
 }
 
-/// Exact budget charge transition (`x/script/tiering.kova:535-544`).
+/// Unsigned code-cache / metadata budget check backed by `budget_headroom_u64_spec`:
+/// proves overflow-free `u64` admission (`used + needed <= max_budget` without wraparound).
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == (used <= max_budget && needed <= budget_headroom_u64_spec(used, max_budget)))
+@ensures(!result || (used + needed <= max_budget && used + needed >= used && used + needed >= needed))
+pub fn has_compile_budget_u64(used: u64, needed: u64, max_budget: u64) -> bool {
+    if used > max_budget {
+        return false
+    }
+    return needed <= max_budget - used
+}
+
+/// Exact budget charge transition (`x/script/tiering.kova:686-695`).
 /// Proves admitted charges preserve `0 <= next_used <= max_budget` without `i64` overflow.
 @pure
 @no_alloc

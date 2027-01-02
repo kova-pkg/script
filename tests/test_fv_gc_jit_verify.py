@@ -3,6 +3,8 @@
 Nursery GC & `x.script` T1/T2 JIT Arithmetic / Self-Loop Fuel / Tiering Invariants.
 
 Verifies:
+  0. Fail-closed `find_kova_bin()` resolution (explicit invalid `KOVA_BIN` raises
+     `FileNotFoundError`, zero hardcoded scratch paths).
   1. Real `kova verify --json --emit-facts` on `x/gc/verify_nursery_invariants.kova`
      and `x/script/verify_jit_arith_invariants.kova`:
      - exit code 0, verdict PROVED, trust_mode mode_a
@@ -10,7 +12,8 @@ Verifies:
        0 infra_error, 0 skipped, 0 trusted premises, 0 builtin.assume, 0 Mode-B)
      - valid `kova.verify.facts.v1` JSON with `mode_a_only: true` and PCO fact counts
   2. 10 Negative Counterexample Tests mutating temp copies to re-introduce real
-     SJ0/SJ1/SJ3 R1 bugs and asserting Z3 catches EVERY SINGLE ONE (`returncode != 0`).
+     SJ0/SJ1/SJ3 R1 bugs (including full transition models `eval_write_barrier` and
+     `step_branch_fuel`) and asserting Z3 catches EVERY SINGLE ONE (`returncode != 0`).
   3. Full `bash scripts/test_053_suite.sh` regression check (zero E0891 shared-cache
      regressions).
 """
@@ -22,7 +25,6 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 
@@ -30,21 +32,33 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 NURSERY_KERNEL = REPO_ROOT / "x" / "gc" / "verify_nursery_invariants.kova"
 JIT_ARITH_KERNEL = REPO_ROOT / "x" / "script" / "verify_jit_arith_invariants.kova"
 SUITE_053_SCRIPT = REPO_ROOT / "scripts" / "test_053_suite.sh"
+EXE_SUFFIX = ".exe" if os.name == "nt" else ""
 
 
 def find_kova_bin() -> Path:
     env_bin = os.environ.get("KOVA_BIN")
-    candidates: list[Path] = []
-    if env_bin:
-        candidates.append(Path(env_bin))
-    candidates.append(Path("/tmp/bld-053-final/kova"))
+    if env_bin is not None and env_bin != "":
+        cand = Path(env_bin)
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand.resolve()
+        raise FileNotFoundError(
+            f"KOVA_BIN={env_bin!r} is not an executable file (fail-closed, no fallback)"
+        )
+
+    candidates: list[Path] = [
+        REPO_ROOT / "build" / f"kova{EXE_SUFFIX}",
+        REPO_ROOT / "build" / "Release" / f"kova{EXE_SUFFIX}",
+        REPO_ROOT / "build" / "Debug" / f"kova{EXE_SUFFIX}",
+    ]
     which = shutil.which("kova")
     if which:
         candidates.append(Path(which))
     for cand in candidates:
         if cand.is_file() and os.access(cand, os.X_OK):
             return cand.resolve()
-    raise FileNotFoundError(f"kova binary not found (tried {candidates})")
+    raise FileNotFoundError(
+        f"kova binary not found (set KOVA_BIN or build in {REPO_ROOT / 'build'}; tried {candidates})"
+    )
 
 
 def run_kova_verify(
@@ -79,6 +93,18 @@ class TestFvGcJitVerify(unittest.TestCase):
         cls.kova = find_kova_bin()
         assert NURSERY_KERNEL.is_file(), f"missing {NURSERY_KERNEL}"
         assert JIT_ARITH_KERNEL.is_file(), f"missing {JIT_ARITH_KERNEL}"
+
+    def test_00_find_kova_bin_fail_closed(self) -> None:
+        prev = os.environ.get("KOVA_BIN")
+        try:
+            os.environ["KOVA_BIN"] = "/nonexistent/kova"
+            with self.assertRaises(FileNotFoundError):
+                find_kova_bin()
+        finally:
+            if prev is None:
+                os.environ.pop("KOVA_BIN", None)
+            else:
+                os.environ["KOVA_BIN"] = prev
 
     def _assert_mode_a_proved(self, label: str, kernel_path: Path) -> None:
         with tempfile.TemporaryDirectory(prefix="fv3_verify_") as td:
@@ -180,13 +206,26 @@ class TestFvGcJitVerify(unittest.TestCase):
             )
 
     def test_03_negative_bug_catches_gc_and_jit(self) -> None:
-        # 1. SJ3: Write barrier drops Old -> Young edge.
+        # 1. SJ3: Full write-barrier state transition drops Old -> Young recording!
         self._assert_z3_catches_mutation(
-            "SJ3_write_barrier_drop",
+            "SJ3_eval_write_barrier_drop",
             NURSERY_KERNEL,
-            "barrier_records_remset",
-            "    if !parent_old || !child_young {\n        return false\n    }\n    return true",
-            "    if !parent_old || !child_young {\n        return false\n    }\n    return false",
+            "eval_write_barrier",
+            "    let next_st = parent_st | SLOT_REMEMBERED\n"
+            "    return BarrierOutcome {\n"
+            "        code: BARRIER_RECORDED,\n"
+            "        next_parent_st: next_st,\n"
+            "        next_remset_len: remset_len + 1,\n"
+            "        parent_remembered: true,\n"
+            "        overflow_forces_major: overflowed,\n"
+            "    }",
+            "    return BarrierOutcome {\n"
+            "        code: BARRIER_NOOP,\n"
+            "        next_parent_st: parent_st,\n"
+            "        next_remset_len: remset_len,\n"
+            "        parent_remembered: false,\n"
+            "        overflow_forces_major: overflowed,\n"
+            "    }",
         )
 
         # 2. SJ3 P0-1: Forgetting Young(age 1) -> Young(age 0) RemSet insert on promotion!
@@ -230,8 +269,8 @@ class TestFvGcJitVerify(unittest.TestCase):
             "SJ1_mul_i32_missing_neg_zero_guard",
             JIT_ARITH_KERNEL,
             "mul_i32_needs_deopt",
-            "    if a == 0 || b == 0 {\n        return (a ^ b) < 0\n    }",
-            "    if a == 0 || b == 0 {\n        return false\n    }",
+            "    if prod == 0 && (a ^ b) < 0 {\n        return true\n    }",
+            "    if false {\n        return true\n    }",
         )
 
         # 7. SJ0 P0-3: qop_i32_operand_safe allows unsigned 32-bit (-1 >>> 0 = 4294967295)!
@@ -243,13 +282,13 @@ class TestFvGcJitVerify(unittest.TestCase):
             "    return a >= -2147483648 && a <= 4294967295 && b >= -2147483648 && b <= 4294967295",
         )
 
-        # 8. SJ1 P0-2: Self-loop fuel bypass (changing target_pc <= cur_pc back to <)!
+        # 8. SJ1 P0-2: Full branch fuel step bypasses self-loop (`target_pc < cur_pc`)!
         self._assert_z3_catches_mutation(
-            "SJ1_P0_2_self_loop_fuel_bypass",
+            "SJ1_P0_2_step_branch_self_loop_bypass",
             JIT_ARITH_KERNEL,
-            "backedge_charges_fuel",
-            "    return target_pc <= cur_pc",
-            "    return target_pc < cur_pc",
+            "step_branch_fuel",
+            "    if !backedge_charges_fuel(target_pc, cur_pc) {",
+            "    if !(target_pc < cur_pc) {",
         )
 
         # 9. SJ1 P1-1: has_compile_budget re-introduces `used + needed <= max_budget` i64 overflow!
