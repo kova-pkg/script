@@ -5,6 +5,7 @@ package x.script.fuel
 import x.script.{
     INTERRUPT_POLL_INTERVAL as CORE_INTERRUPT_POLL_INTERVAL,
     InterruptHandle as CoreInterruptHandle,
+    cooperative_safepoint as core_cooperative_safepoint,
     interrupted_error as core_interrupted_error,
     is_interrupted as core_is_interrupted,
     is_uncatchable as core_is_uncatchable,
@@ -17,6 +18,10 @@ pub type InterruptHandle = CoreInterruptHandle
 
 pub fn poll_interrupt(handle: Option[InterruptHandle]) -> Result[void, ScriptError] {
     return core_poll_interrupt(handle)
+}
+
+pub fn cooperative_safepoint(handle: Option[InterruptHandle]) -> Result[void, ScriptError] {
+    return core_cooperative_safepoint(handle)
 }
 
 pub fn interrupted_error() -> ScriptError {

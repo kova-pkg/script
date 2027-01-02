@@ -1415,7 +1415,12 @@ fn check_closure_capture(
     while index < child_uv_len {
         let descriptor = module.functions.as_slice()[child_index].upvals.as_slice()[index]
         if descriptor.is_local {
-            check_register(module.functions.as_slice()[parent_index], parent_index, instruction, descriptor.index)?
+            check_register(
+                module.functions.as_slice()[parent_index],
+                parent_index,
+                instruction,
+                descriptor.index,
+            )?
 
         } else if descriptor.index < 0 || descriptor.index >= parent_uv_len {
             return Err(verify_error(
@@ -1981,7 +1986,7 @@ struct CfgState {
     dispose_depth: i64,
 }
 
-@derive(BitwiseCopy, PartialEq, Eq)
+@derive(BitwiseCopy)
 pub struct CfgHandlerKey {
     parent: i64,
     dispose_base: i64,
@@ -1992,6 +1997,22 @@ pub struct CfgHandlerKey {
     iterator_reg: i64,
     iterator_async_reg: u16,
 }
+
+impl PartialEq for CfgHandlerKey {
+    @no_suspend
+    pub fn eq(self, other: CfgHandlerKey) -> bool {
+        return self.parent == other.parent
+        && self.dispose_base == other.dispose_base
+        && self.finally_handler == other.finally_handler
+        && self.pending_finally_pc == other.pending_finally_pc
+        && self.catch_pc == other.catch_pc
+        && self.catch_reg == other.catch_reg
+        && self.iterator_reg == other.iterator_reg
+        && self.iterator_async_reg == other.iterator_async_reg
+    }
+}
+
+impl Eq for CfgHandlerKey {}
 
 impl Hash for CfgHandlerKey {
     pub fn hash_into[H: Hasher](self, mut state: H) -> void {
@@ -2075,7 +2096,10 @@ impl Cfg {
                     ))
                 }
                 let normalized = if dispose_depth < previous.dispose_depth { dispose_depth } else { previous.dispose_depth }
-                let _ = self.states.set(target, CfgState { handler: handler, dispose_depth: normalized })
+                let _ = self.states.set(
+                    target,
+                    CfgState { handler: handler, dispose_depth: normalized },
+                )
             } else {
                 return Err(self.error(
                     VerifyErrorKind.StackMismatch,
@@ -2112,7 +2136,13 @@ impl Cfg {
         return id
     }
 
-    fn enter_finally(mut self, code: []CheckInstruction, id: i64, origin: i64, source: i64) -> Result[void, VerifyError] {
+    fn enter_finally(
+        mut self,
+        code: []CheckInstruction,
+        id: i64,
+        origin: i64,
+        source: i64,
+    ) -> Result[void, VerifyError] {
         let mut handler = self.handlers.as_slice()[id]
         self.queue_state(
             code,
@@ -2255,7 +2285,6 @@ fn check_cfg(
     }
     cfg.queue_state(code, 0, -1, 0, -1)?
 
-
     let mut cursor = 0
     // Bound repeated handler walks and the number of queued continuations.
     let mut unwind_budget = HARD_MAX_INSTRUCTIONS
@@ -2345,7 +2374,13 @@ fn check_cfg(
                 key.finally_handler = finally_handler
                 // A throw through the finally has no local continuation at
                 // END_FINALLY. An outer handler has its own exceptional edge.
-                cfg.queue_state(code, instruction.c as i64, finally_handler, state.dispose_depth, pc)?
+                cfg.queue_state(
+                    code,
+                    instruction.c as i64,
+                    finally_handler,
+                    state.dispose_depth,
+                    pc,
+                )?
 
             }
             if opcode == OP_PUSH_TRY && instruction.b != NO_REGISTER {
@@ -2597,7 +2632,6 @@ fn check_module(
     }
 
     check_closure_graph(module, edges, limits)?
-
 
     function_index = 0
     while function_index < module.functions.len() {

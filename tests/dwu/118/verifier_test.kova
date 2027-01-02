@@ -1159,10 +1159,19 @@ fn test_handler_joins() -> void {
     let _ = module.funcs.as_mut_slice()[0].code.set(5, Instr.make(O_PUSH_TRY, 1, 9, 11, 0))
     expect_runtime_error(module, "stack_mismatch", "different catch registers at join")
 
-    let _ = module.funcs.as_mut_slice()[0].code.set(2, Instr.make(O_PUSH_ITER_CLOSE, 0, 65535, 0, 0))
-    let _ = module.funcs.as_mut_slice()[0].code.set(5, Instr.make(O_PUSH_ITER_CLOSE, 0, 65535, 0, 0))
+    let _ = module.funcs.as_mut_slice()[0].code.set(
+        2,
+        Instr.make(O_PUSH_ITER_CLOSE, 0, 65535, 0, 0),
+    )
+    let _ = module.funcs.as_mut_slice()[0].code.set(
+        5,
+        Instr.make(O_PUSH_ITER_CLOSE, 0, 65535, 0, 0),
+    )
     expect_runtime_ok(module, "equivalent iterator handlers reach a shared pop")
-    let _ = module.funcs.as_mut_slice()[0].code.set(5, Instr.make(O_PUSH_ITER_CLOSE, 1, 65535, 0, 0))
+    let _ = module.funcs.as_mut_slice()[0].code.set(
+        5,
+        Instr.make(O_PUSH_ITER_CLOSE, 1, 65535, 0, 0),
+    )
     expect_runtime_error(module, "stack_mismatch", "different iterator registers at join")
     let _ = module.funcs.as_mut_slice()[0].code.set(5, Instr.make(O_PUSH_TRY, 0, 65535, 65535, 0))
     expect_runtime_error(module, "stack_mismatch", "different handler types at join")

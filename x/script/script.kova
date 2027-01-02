@@ -14,6 +14,7 @@ import m1_execution_types
 import m1_memory_types
 import m1_module_types
 import m1_contract
+import suite_053
 import vm
 
 import std.collections.{HashMap, Vec}

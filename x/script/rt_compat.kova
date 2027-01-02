@@ -1,4 +1,4 @@
-//! Internal runtime compatibility shims for x.script under Kova 0.5.2.
+//! Internal runtime compatibility shims for x.script under Kova 0.5.3.
 
 package x.script
 

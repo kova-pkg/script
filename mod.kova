@@ -3,7 +3,7 @@
 pub const mod_info = Mod {
     name: "kova_script",
     version: "0.2.0",
-    kova: "0.5.2",
+    kova: "0.5.3",
     paths: ["x", "src", "frontends", "tools", "tests", "examples", "mod.kova"],
     capabilities: [],
 }

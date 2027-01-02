@@ -50,7 +50,7 @@ struct AsyncIteratorSource {
 
 // Per-frame non-GC-owning metadata kept 1:1 with `Realm.exec_state.frames`.
 // All GC references for the frame live directly in `Realm.exec_state` so
-// `Realm.collect_gc_inner` traces 100% of live roots without borrowing `RegisterVm`.
+// `x.gc` (`Realm.collect_gc_via_x_gc`) traces 100% of live roots without borrowing `RegisterVm`.
 struct FrameMeta {
     closure_idx: i64,
     susp_idx: i64,
@@ -439,7 +439,7 @@ impl RegisterVm {
     }
 
     // Execution state lives directly in `self.realm.exec_state`, which
-    // `Realm.collect_gc_inner` traces natively. Keep these helpers as O(1)
+    // `x.gc` (`Realm.collect_gc_via_x_gc`) traces natively. Keep these helpers as O(1)
     // no-ops for call-site clarity.
     @no_suspend
     fn pin_reg_stack(self) -> i64 {
@@ -3002,7 +3002,7 @@ impl RegisterVm {
                 if !reload_frame {
                     self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = pc
                 }
-                if let Err(intr_err) = poll_interrupt(self.current_interrupt()) {
+                if let Err(intr_err) = cooperative_safepoint(self.current_interrupt()) {
                     let popped = self.pop_and_cleanup_top_frame(true)
                     match self.deliver_throw(popped, intr_err, floor) {
                         Ok(Some(exit)) => { return exit },

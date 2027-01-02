@@ -7,7 +7,6 @@ import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.text.{starts_with}
 
-@derive(PartialEq, Eq)
 pub enum ScriptErrKind {
     SyntaxError,
     TypeError,
@@ -19,12 +18,52 @@ pub enum ScriptErrKind {
     HostError,
 }
 
-@derive(PartialEq, Eq)
+@no_suspend
+fn script_err_kind_ord(kind: ScriptErrKind) -> i64 {
+    return match kind {
+        ScriptErrKind.SyntaxError => 0,
+        ScriptErrKind.TypeError => 1,
+        ScriptErrKind.ReferenceError => 2,
+        ScriptErrKind.RangeError => 3,
+        ScriptErrKind.FuelExhausted => 4,
+        ScriptErrKind.MemoryQuotaExceeded => 5,
+        ScriptErrKind.ThrownValue => 6,
+        ScriptErrKind.HostError => 7,
+    }
+}
+
+impl PartialEq for ScriptErrKind {
+    @no_suspend
+    pub fn eq(self, other: ScriptErrKind) -> bool {
+        return script_err_kind_ord(self) == script_err_kind_ord(other)
+    }
+}
+
+impl Eq for ScriptErrKind {}
+
 pub enum ScriptErrPhase {
     Parse,
     Resolution,
     Runtime,
 }
+
+@no_suspend
+fn script_err_phase_ord(phase: ScriptErrPhase) -> i64 {
+    return match phase {
+        ScriptErrPhase.Parse => 0,
+        ScriptErrPhase.Resolution => 1,
+        ScriptErrPhase.Runtime => 2,
+    }
+}
+
+impl PartialEq for ScriptErrPhase {
+    @no_suspend
+    pub fn eq(self, other: ScriptErrPhase) -> bool {
+        return script_err_phase_ord(self) == script_err_phase_ord(other)
+    }
+}
+
+impl Eq for ScriptErrPhase {}
 
 pub struct SourceLoc {
     pub line: i64,

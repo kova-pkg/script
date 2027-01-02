@@ -1,7 +1,7 @@
 {
   "schema": "kova.script.dwu_manifest.v2",
   "baseCommit": "5572736",
-  "targetCompiler": "kova 0.5.2 (stage1 self-hosted, KOVA_SOURCE_ROOT=/private/tmp/wt-kova-052/052-preview)",
+  "targetCompiler": "kova 0.5.3 (stage1 self-hosted)",
   "notes": "Executes every DWU wrapper directly (preserving fmt, skip-rejection, and --sanitize=mem contracts). Only failures with exit code 1 or 2 matching expectedDiagnosticRegex are classified as blocked_kova_052_port; timeouts, crashes, missing files, traps, and unexpected diagnostics are hard FAIL.",
   "suites": [
     {
@@ -167,10 +167,8 @@
       "id": "dwu_118_verifier",
       "kind": "wrapper",
       "command": ["bash", "tests/dwu/118/run_tests.sh"],
-      "expectedStatus": "blocked_kova_052_port",
-      "errorCategory": "E0201_unresolved_ByteBuffer",
-      "expectedDiagnosticRegex": "error\\[E0201\\]: unresolved type `ByteBuffer`",
-      "reason": "src/bytecode/verifier/verifier.kova:2658:19 unresolved type ByteBuffer under Kova 0.5.2"
+      "expectedStatus": "pass",
+      "sourceScope": "src/bytecode/verifier/**"
     },
     {
       "id": "dwu_125_atomics",
@@ -199,10 +197,8 @@
         "tests/fuel/interrupt.kova"
       ],
       "requireSanitizeMem": true,
-      "expectedStatus": "blocked_kova_052_port",
-      "errorCategory": "E0925_internal_import",
-      "expectedDiagnosticRegex": "\\[E0925\\] cannot import internal module `std\\.internal\\.rt`",
-      "reason": "x/script/diagnostic.kova:8:1 imports std.internal.rt (being ported by Script-M0A)"
+      "expectedStatus": "pass",
+      "sourceScope": "x/script/fuel/**, x/script/interrupt.kova"
     }
   ]
 }

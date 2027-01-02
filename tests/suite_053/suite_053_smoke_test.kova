@@ -1,0 +1,263 @@
+//! Kova 0.5.3 Suite Migration Smoke Test for `kova_script` (`x.script` / `x.script.ts` / `x.gc`).
+//!
+//! Verifies all 0.5.3 standalone platform-reuse integrations without requiring external paths:
+//!   1. `std.task.{should_yield, yield_now}` + `x.script.cooperative_safepoint` in the VM loop
+//!   2. `std.mem.BoundedArena` (`ScriptScratchArena`) quota enforcement, aligned alloc, zero-scrub reset & drop
+//!   3. `std.mem.GenHandle` / `GenHandleTable` (`ScriptGenHandleRegistry`) + `ScriptValue` ABA-safe round-trip
+//!   4. `x.gc` (R3-sealed `5c065a1`) pull-driven collection + KBC1 verified publication under Kova 0.5.3
+//!   5. Explicit `PartialEq`/`Eq` impls on `ScriptErrKind`, `ScriptErrPhase`, `KbcCfgHandlerKey` (zero E0891)
+//!   6. Strict leak audit (`delta_bytes == 0`, `delta_handles == 0`)
+
+import std.mem.{GenHandle}
+import std.task.{should_yield, yield_now}
+
+import x.script.{
+    InterruptHandle,
+    KbcCfgHandlerKey,
+    SandboxLimits,
+    ScriptErrKind,
+    ScriptErrPhase,
+    ScriptError,
+    ScriptGenHandleRegistry,
+    ScriptScratchArena,
+    ScriptValue,
+    collect_garbage,
+    cooperative_safepoint,
+    encode_kbc1,
+    m1_decode_verify_and_install_kbc1,
+    m1_verify_and_encode_kbc1,
+    validate_script_gen_handle,
+}
+import x.script.ts.{TsRuntime, compile_ts_module}
+
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+fn test_053_cooperative_safepoint() -> void {
+    // Uncanceled task must not request yield and cooperative_safepoint succeeds.
+    assert_msg(!should_yield(), "uncanceled task should not report should_yield")
+    yield_now()
+
+    match cooperative_safepoint(None) {
+        Ok(_) => {},
+        Err(err) => assert_msg(false, "cooperative_safepoint(None) failed: " + err.format()),
+    }
+
+    let handle = match InterruptHandle.create() {
+        Ok(h) => h,
+        Err(err) => {
+            assert_msg(false, "InterruptHandle.create failed: " + err.format())
+            return
+        },
+    }
+    match cooperative_safepoint(Some(handle)) {
+        Ok(_) => {},
+        Err(err) => assert_msg(false, "cooperative_safepoint(fresh) failed: " + err.format()),
+    }
+    let _ = handle.request()
+    match cooperative_safepoint(Some(handle)) {
+        Ok(_) => assert_msg(false, "requested interrupt must fail cooperative_safepoint"),
+        Err(err) => {
+            assert_eq(err.kind, ScriptErrKind.HostError)
+            assert_msg(err.name == "Interrupted", "expected Interrupted error name")
+        },
+    }
+    let _ = handle.destroy()
+    println("PASS test_053_cooperative_safepoint")
+}
+
+fn test_053_bounded_scratch_arena() -> void {
+    let mut arena = match ScriptScratchArena.try_new(256) {
+        Ok(a) => a,
+        Err(err) => {
+            assert_msg(false, "ScriptScratchArena.try_new failed: " + err.format())
+            return
+        },
+    }
+    assert_msg(arena.is_alive(), "arena must be alive")
+    assert_eq(arena.capacity_bytes(), 256)
+    assert_eq(arena.used_bytes(), 0)
+    let gen0 = arena.generation_id()
+
+    let off1 = match arena.try_alloc_offset(24, 8) {
+        Ok(o) => o,
+        Err(err) => {
+            assert_msg(false, "alloc 24B failed: " + err.format())
+            arena.drop()
+            return
+        },
+    }
+    assert_eq(off1, 0)
+    assert_msg(arena.is_allocated_range(0, 24), "range [0,24) must be allocated")
+
+    let addr2 = match arena.try_alloc_bytes(64, 16) {
+        Ok(a) => a,
+        Err(err) => {
+            assert_msg(false, "alloc 64B failed: " + err.format())
+            arena.drop()
+            return
+        },
+    }
+    assert_msg(addr2 != 0 && (addr2 % 16) == 0, "16-byte aligned allocation required")
+
+    // Exceeding byte quota fails closed with MemoryQuotaExceeded.
+    match arena.try_alloc_offset(512, 8) {
+        Ok(_) => assert_msg(false, "over-quota allocation must fail"),
+        Err(err) => assert_eq(err.kind, ScriptErrKind.MemoryQuotaExceeded),
+    }
+
+    // O(1) zero-scrub reset advances generation and restores full capacity.
+    arena.reset(true)
+    assert_eq(arena.used_bytes(), 0)
+    assert_eq(arena.remaining_bytes(), 256)
+    assert_msg(arena.generation_id() != gen0, "reset must advance generation_id")
+
+    // O(1) drop releases slab and rejects subsequent allocations.
+    arena.drop()
+    assert_msg(!arena.is_alive(), "dropped arena must not be alive")
+    match arena.try_alloc_offset(8, 8) {
+        Ok(_) => assert_msg(false, "alloc after drop must fail"),
+        Err(err) => assert_eq(err.kind, ScriptErrKind.HostError),
+    }
+    println("PASS test_053_bounded_scratch_arena")
+}
+
+fn test_053_gen_handle_registry() -> void {
+    let realm_id: u64 = 0x112233445566
+    let other_realm_id: u64 = 0x998877665544
+    let mut reg = ScriptGenHandleRegistry.new(realm_id)
+    defer reg.drop()
+
+    let v1 = match reg.try_register(4242) {
+        Ok(v) => v,
+        Err(err) => {
+            assert_msg(false, "try_register 1 failed: " + err.format())
+            return
+        },
+    }
+    assert_msg(v1.is_external(), "handle value must have TAG_EXTERNAL")
+    assert_eq(reg.len(), 1)
+    assert_msg(reg.is_valid(v1), "fresh handle must be valid")
+    assert_eq(reg.resolve(v1) ?? -1, 4242)
+
+    // Verify canonical 8-byte `std.mem.GenHandle` round-trip.
+    let gh1 = match v1.external_gen_handle() {
+        Some(h) => h,
+        None => {
+            assert_msg(false, "external_gen_handle returned None")
+            return
+        },
+    }
+    assert_msg(validate_script_gen_handle(gh1, gh1.gen, true), "gen_handle_validate must accept live handle")
+    assert_msg(!validate_script_gen_handle(gh1, gh1.gen + 1, true), "gen_handle_validate must reject stale gen")
+    let rebuilt = ScriptValue.from_gen_handle(gh1, realm_id)
+    assert_eq(reg.resolve(rebuilt) ?? -1, 4242)
+
+    // Cross-realm handle with identical slot/gen MUST be rejected.
+    let foreign = ScriptValue.from_gen_handle(gh1, other_realm_id)
+    assert_msg(!reg.is_valid(foreign), "cross-realm handle must be rejected")
+    assert_msg(reg.resolve(foreign) == None, "cross-realm resolve must return None")
+
+    // Release and reallocate same slot -> ABA-safe rejection of stale v1.
+    assert_eq(reg.release(v1) ?? -1, 4242)
+    assert_eq(reg.len(), 0)
+    assert_msg(!reg.is_valid(v1), "released handle must be invalid")
+    assert_msg(reg.resolve(v1) == None, "released handle resolve must return None")
+
+    let v2 = match reg.try_register(9999) {
+        Ok(v) => v,
+        Err(err) => {
+            assert_msg(false, "try_register 2 failed: " + err.format())
+            return
+        },
+    }
+    let gh2 = match v2.external_gen_handle() {
+        Some(h) => h,
+        None => {
+            assert_msg(false, "external_gen_handle v2 returned None")
+            return
+        },
+    }
+    assert_eq(gh2.slot, gh1.slot)
+    assert_msg(gh2.gen != gh1.gen, "recycled slot must bump generation")
+    assert_msg(!reg.is_valid(v1), "stale handle v1 must remain invalid after slot reuse (ABA-safe)")
+    assert_eq(reg.resolve(v2) ?? -1, 9999)
+    reg.clear()
+    assert_msg(reg.is_empty(), "registry must be empty after clear")
+    println("PASS test_053_gen_handle_registry")
+}
+
+fn test_053_vm_gc_kbc1_and_eq_coherence() -> void {
+    // Explicit PartialEq/Eq checks (no @derive coherence collision with x.gc).
+    assert_eq(ScriptErrKind.FuelExhausted, ScriptErrKind.FuelExhausted)
+    assert_msg(ScriptErrKind.FuelExhausted != ScriptErrKind.RangeError, "ScriptErrKind neq")
+    assert_eq(ScriptErrPhase.Runtime, ScriptErrPhase.Runtime)
+    assert_msg(ScriptErrPhase.Parse != ScriptErrPhase.Runtime, "ScriptErrPhase neq")
+
+    // Run TS7 script exercising loop safepoints (cooperative_safepoint + gc_safepoint),
+    // heap strings, objects, and explicit x.gc collection.
+    let mut rt = match TsRuntime.with_limits(SandboxLimits.default_limits(), 16 * 1024 * 1024) {
+        Ok(move r) => move r,
+        Err(err) => {
+            assert_msg(false, "TsRuntime.with_limits failed: " + err.format())
+            return
+        },
+    }
+    defer rt.destroy()
+    let src = "let sum = 0; for (let i = 0; i < 600; i = i + 1) { let o = { v: i, s: 'k' + i }; sum = sum + o.v; } sum;"
+    let res = match rt.eval_named("smoke_053.ts", src) {
+        Ok(v) => v,
+        Err(err) => {
+            assert_msg(false, "eval_named failed: " + err.format())
+            return
+        },
+    }
+    assert_eq(res.payload, 179700)
+    let gc_stats = collect_garbage(mut rt.vm.realm)
+    assert_msg(gc_stats.reclaimed_objects > 0, "x.gc must reclaim transient loop objects")
+
+    // Verify KBC1 v1.0 compile -> verify -> encode -> decode_verify_install -> eval parity.
+    let kbc_src = "((19 + 23) * 2) - 42;"
+    let compiled = match compile_ts_module("kbc_053.ts", kbc_src) {
+        Ok(move m) => move m,
+        Err(err) => {
+            assert_msg(false, "compile_ts_module failed: " + err.format())
+            return
+        },
+    }
+    let wire = match m1_verify_and_encode_kbc1(move compiled) {
+        Ok(b) => b,
+        Err(err) => {
+            assert_msg(false, "m1_verify_and_encode_kbc1 failed: " + err.code + ": " + err.message)
+            return
+        },
+    }
+    let kbc_val = match rt.eval_kbc1(wire) {
+        Ok(v) => v,
+        Err(err) => {
+            assert_msg(false, "eval_kbc1 failed: " + err.format())
+            return
+        },
+    }
+    assert_eq(kbc_val.payload, 42)
+    println("PASS test_053_vm_gc_kbc1_and_eq_coherence")
+}
+
+fn run_all() -> void {
+    test_053_cooperative_safepoint()
+    test_053_bounded_scratch_arena()
+    test_053_gen_handle_registry()
+    test_053_vm_gc_kbc1_and_eq_coherence()
+}
+
+pub fn main() -> void {
+    let b0 = unsafe { keel_rt_audit_live_bytes() }
+    let h0 = unsafe { keel_rt_audit_live_handles() }
+    run_all()
+    let b1 = unsafe { keel_rt_audit_live_bytes() }
+    let h1 = unsafe { keel_rt_audit_live_handles() }
+    assert_eq(b1 - b0, 0)
+    assert_eq(h1 - h0, 0)
+    println("AUDIT delta_bytes=0 delta_handles=0")
+    println("KOVA 0.5.3 SUITE MIGRATION SMOKE PASS")
+}

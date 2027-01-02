@@ -4,6 +4,7 @@ package x.script
 
 import std.fmt.{fmt_i64}
 import std.math.{is_inf, is_nan}
+import std.mem.{GenHandle}
 
 extern "C" fn strtod(text: String, endptr: usize) -> f64
 extern "C" fn snprintf(buf: i64, size: usize, fmt: String, val: f64) -> i32
@@ -209,6 +210,22 @@ impl ScriptValue {
     pub fn external_realm_tag(self) -> u64 {
         let hi = (builtin.bitcast[u64](self.payload) >> 32) & 0xffffffff
         return (self.flags as u64) | ((self.extra as u64) << 8) | (hi << 24)
+    }
+
+    /// Encode a canonical 8-byte `std.mem.GenHandle` `(slot: u32, gen: u32)` as a
+    /// realm-tagged `TAG_EXTERNAL` `ScriptValue`.
+    pub fn from_gen_handle(handle: GenHandle, realm_id: u64) -> ScriptValue {
+        return ScriptValue.from_external(handle.slot, handle.gen, realm_id)
+    }
+
+    /// Decode a `TAG_EXTERNAL` `ScriptValue` into a canonical `std.mem.GenHandle`.
+    /// Returns `None` for non-external values or null/retired generation (`gen == 0`).
+    pub fn external_gen_handle(self) -> Option[GenHandle] {
+        if !self.is_external() || self.aux == 0 {
+            return None
+        }
+        let slot = (builtin.bitcast[u64](self.payload) & 0xffffffff) as u32
+        return Some(GenHandle.new(slot, self.aux))
     }
 
     pub fn is_undefined(self) -> bool { return self.tag == TAG_UNDEFINED }

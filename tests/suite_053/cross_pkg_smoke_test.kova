@@ -1,0 +1,252 @@
+//! Cross-Package Kova 0.5.3 Suite Integration Smoke Test.
+//!
+//! Staged and executed by `scripts/test_053_suite.sh` when `KOVA_SUITE_PACKAGES_DIR`
+//! (containing `kova_isa` and `kova_sandbox`) is supplied.
+//!
+//! Links and exercises ALL FOUR 0.5.3 platform layers in a single compiled binary:
+//!   1. `x.script` + `x.script.ts` + `x.gc` (R3-sealed `5c065a1`) + 0.5.3 `std.mem`/`std.task`
+//!   2. `kova_sandbox` (`SandboxPolicy.script_worker()`, host probe, backend selection,
+//!      framing codec, and `SandboxWatchdog`)
+//!   3. `x.isa` L1/L2/L3 (zero-alloc L1 encoding, L2 emitter, L3 `ExecArena`/`ExecSlab` W^X,
+//!      `ExecImage` v1 + `RelocLinker` + `SymbolAllowlist` + `PublishedCodeLease` live RX execution & drain)
+
+import std.collections.{Vec}
+import std.mem.{GenHandle}
+
+import kova_sandbox.{
+    SandboxBackend,
+    SandboxPolicy,
+    SandboxWatchdog,
+    decode_frame,
+    encode_frame,
+    policy_validate,
+    sandbox_probe_host,
+    sandbox_select_backend,
+}
+
+import x.isa.{
+    ExecArena,
+    ExecImage,
+    ExecSlab,
+    ImageRelocTarget,
+    ImageSection,
+    ImportKind,
+    LinkError,
+    RelocLinker,
+    RelocationKind,
+    RetireOutcome,
+    SymbolAllowlist,
+    host_target,
+}
+
+@cfg(target_arch: "aarch64")
+import x.isa.{
+    A64Emitter, SP, X0, X29, X30,
+    a64_enc_add_imm, a64_enc_ldp_post, a64_enc_ret, a64_enc_stp_pre,
+}
+
+@cfg(target_arch: "x86_64")
+import x.isa.{
+    RAX, RDI, X64Emitter,
+}
+
+import x.script.{
+    SandboxLimits,
+    ScriptGenHandleRegistry,
+    ScriptScratchArena,
+    collect_garbage,
+    cooperative_safepoint,
+}
+import x.script.ts.{TsRuntime}
+
+fn test_kova_sandbox_script_worker() -> void {
+    let policy = SandboxPolicy.script_worker()
+    assert_msg(policy_validate(policy).is_ok(), "SandboxPolicy.script_worker must validate")
+    assert_msg(policy.deny_fs_read && policy.deny_fs_write && policy.deny_network && policy.deny_exec,
+        "script_worker policy must deny FS/net/exec")
+
+    let caps = sandbox_probe_host()
+    assert_msg(caps.host_os != "", "sandbox_probe_host must report host_os")
+
+    let backend = sandbox_select_backend(policy, caps, false) catch {
+        assert_msg(false, "sandbox_select_backend failed for script_worker")
+        return
+    }
+    match backend {
+        SandboxBackend.MacosSeatbelt => println("  [ok] kova_sandbox backend: MacosSeatbelt"),
+        SandboxBackend.LinuxSeccomp => println("  [ok] kova_sandbox backend: LinuxSeccomp"),
+        SandboxBackend.LinuxPrctlRlimit => println("  [ok] kova_sandbox backend: LinuxPrctlRlimit"),
+        SandboxBackend.WindowsJobObject => println("  [ok] kova_sandbox backend: WindowsJobObject"),
+        SandboxBackend.None => println("  [ok] kova_sandbox backend: None (unconfined fallback)"),
+    }
+
+    // Exercise KSBX framed IPC channel codec and monotonic watchdog.
+    let mut payload = Vec[u8].new()
+    payload.push(0x4b)
+    payload.push(0x53)
+    payload.push(0x30)
+    let encoded = encode_frame(1, payload, policy.max_frame_bytes) catch {
+        assert_msg(false, "encode_frame failed")
+        return
+    }
+    let decoded = decode_frame(encoded, policy.max_frame_bytes) catch {
+        assert_msg(false, "decode_frame failed")
+        return
+    }
+    assert_eq(decoded.kind, 1)
+    assert_eq(decoded.payload.len(), 3)
+
+    let mut wd = SandboxWatchdog.start(policy.wall_timeout_ms, policy.cpu_limit_ms)
+    wd.mark_heartbeat()
+    assert_msg(!wd.is_expired(), "fresh SandboxWatchdog must not be expired")
+    assert_msg(wd.check_or_violation().is_ok(), "fresh SandboxWatchdog must report Ok")
+    println("PASS test_kova_sandbox_script_worker")
+}
+
+@cfg(target_arch: "aarch64")
+fn test_kova_isa_l1_l2_l3_live() -> void {
+    // L1 + L2: emit `fn(x: i64) -> i64 { return x + 7 }` using AArch64 L1 encoders.
+    let mut e = A64Emitter.with_capacity(64) catch {
+        assert_msg(false, "A64Emitter alloc failed")
+        return
+    }
+    assert_msg(e.emit_word(a64_enc_stp_pre(X29, X30, SP, -16) catch { assert_msg(false, "stp"); return }).is_ok(), "emit stp")
+    assert_msg(e.emit_word(a64_enc_add_imm(X29, SP, 0) catch { assert_msg(false, "fp"); return }).is_ok(), "emit fp")
+    assert_msg(e.emit_word(a64_enc_add_imm(X0, X0, 7) catch { assert_msg(false, "add7"); return }).is_ok(), "emit add7")
+    assert_msg(e.emit_word(a64_enc_ldp_post(X29, X30, SP, 16) catch { assert_msg(false, "ldp"); return }).is_ok(), "emit ldp")
+    assert_msg(e.emit_word(a64_enc_ret()).is_ok(), "emit ret")
+
+    // L3: publish via ExecImage v1 + RelocLinker into W^X ExecArena/ExecSlab.
+    let arena = ExecArena.new(65536) catch {
+        assert_msg(false, "ExecArena.new failed")
+        return
+    }
+    let mut slab = arena.alloc_slab(65536) catch {
+        assert_msg(false, "ExecArena.alloc_slab failed")
+        return
+    }
+    let mut image = ExecImage.new(host_target(), 0, 0x05300001)
+    assert_msg(image.set_text(e.as_slice()).is_ok(), "set_text")
+    assert_msg(image.add_export("script_jit_add7", 0, 0x101).is_ok(), "add_export")
+    let digest = image.seal_digest()
+    assert_msg(digest != 0, "seal_digest must be non-zero")
+
+    let allowlist = SymbolAllowlist.new()
+    let linker = RelocLinker.default()
+    let mut lease = linker.link_and_publish(mut slab, image, allowlist) catch {
+        assert_msg(false, "RelocLinker.link_and_publish failed")
+        return
+    }
+    assert_eq(lease.digest(), digest)
+    assert_eq(lease.call1_i64(35), 42)
+    assert_eq(lease.call1_i64(-7), 0)
+
+    let outcome = lease.retire(mut slab) catch {
+        assert_msg(false, "lease.retire failed")
+        return
+    }
+    assert_msg(outcome == RetireOutcome.Deferred, "active lease must defer reclamation")
+    lease.drain()
+    assert_eq(slab.used_bytes(), 0)
+    println("PASS test_kova_isa_l1_l2_l3_live (aarch64)")
+}
+
+@cfg(target_arch: "x86_64")
+fn test_kova_isa_l1_l2_l3_live() -> void {
+    // L1 + L2: emit `fn(x: i64) -> i64 { return x + 7 }` using x86_64 emitter.
+    let mut e = X64Emitter.with_capacity(64) catch {
+        assert_msg(false, "X64Emitter alloc failed")
+        return
+    }
+    assert_msg(e.mov_rr(RAX, RDI).is_ok(), "mov rax, rdi")
+    assert_msg(e.add_ri32(RAX, 7).is_ok(), "add rax, 7")
+    assert_msg(e.ret().is_ok(), "ret")
+    let finished = e.finish() catch {
+        assert_msg(false, "X64Emitter.finish failed")
+        return
+    }
+
+    let arena = ExecArena.new(65536) catch {
+        assert_msg(false, "ExecArena.new failed")
+        return
+    }
+    let mut slab = arena.alloc_slab(65536) catch {
+        assert_msg(false, "ExecArena.alloc_slab failed")
+        return
+    }
+    let mut image = ExecImage.new(host_target(), 0, 0x05300001)
+    assert_msg(image.set_text(finished.bytes()).is_ok(), "set_text")
+    assert_msg(image.add_export("script_jit_add7", 0, 0x101).is_ok(), "add_export")
+    let digest = image.seal_digest()
+    assert_msg(digest != 0, "seal_digest must be non-zero")
+
+    let allowlist = SymbolAllowlist.new()
+    let linker = RelocLinker.default()
+    let mut lease = linker.link_and_publish(mut slab, image, allowlist) catch {
+        assert_msg(false, "RelocLinker.link_and_publish failed")
+        return
+    }
+    assert_eq(lease.digest(), digest)
+    assert_eq(lease.call1_i64(35), 42)
+    let outcome = lease.retire(mut slab) catch {
+        assert_msg(false, "lease.retire failed")
+        return
+    }
+    assert_msg(outcome == RetireOutcome.Deferred, "active lease must defer reclamation")
+    lease.drain()
+    assert_eq(slab.used_bytes(), 0)
+    println("PASS test_kova_isa_l1_l2_l3_live (x86_64)")
+}
+
+fn test_script_under_053_suite() -> void {
+    let mut wd = SandboxWatchdog.start(SandboxPolicy.script_worker().wall_timeout_ms, 1000)
+    let mut scratch = match ScriptScratchArena.try_new(1024) {
+        Ok(a) => a,
+        Err(err) => {
+            assert_msg(false, "ScriptScratchArena failed: " + err.format())
+            return
+        },
+    }
+    defer scratch.drop()
+    assert_msg(scratch.try_alloc_offset(64, 16).is_ok(), "scratch alloc")
+
+    let mut rt = match TsRuntime.with_limits(SandboxLimits.default_limits(), 16 * 1024 * 1024) {
+        Ok(move r) => move r,
+        Err(err) => {
+            assert_msg(false, "TsRuntime failed: " + err.format())
+            return
+        },
+    }
+    defer rt.destroy()
+    let mut handles = ScriptGenHandleRegistry.new(rt.vm.realm.realm_id)
+    defer handles.drop()
+    let hv = match handles.try_register(777) {
+        Ok(v) => v,
+        Err(err) => {
+            assert_msg(false, "handle register failed: " + err.format())
+            return
+        },
+    }
+    assert_eq(handles.resolve(hv) ?? -1, 777)
+    let _ = cooperative_safepoint(None)
+
+    let res = match rt.eval_named("cross_pkg_053.ts", "const xs = [10, 20, 12]; xs.reduce((a, b) => a + b, 0);") {
+        Ok(v) => v,
+        Err(err) => {
+            assert_msg(false, "eval_named failed: " + err.format())
+            return
+        },
+    }
+    assert_eq(res.payload, 42)
+    let _ = collect_garbage(mut rt.vm.realm)
+    wd.mark_heartbeat()
+    assert_msg(wd.check_or_violation().is_ok(), "watchdog ok after script execution")
+    println("PASS test_script_under_053_suite")
+}
+
+pub fn main() -> void {
+    test_kova_sandbox_script_worker()
+    test_kova_isa_l1_l2_l3_live()
+    test_script_under_053_suite()
+    println("CROSS-PACKAGE KOVA 0.5.3 SUITE INTEGRATION PASS")
+}

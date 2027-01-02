@@ -1,0 +1,189 @@
+//! Kova 0.5.3 unified platform reuse adapters for `x.script`.
+//!
+//! Bridges `x.script` directly to the shared 0.5.3 standard-library primitives
+//! defined in the Unified Platform Reuse Blueprint:
+//! - `std.mem.BoundedArena` (`ScriptScratchArena`) for byte-quota transient slabs
+//!   with O(1) optional zero-scrub reset and O(1) release.
+//! - `std.mem.GenHandle` / `std.mem.GenHandleTable` (`ScriptGenHandleRegistry`)
+//!   for ABA-safe canonical 8-byte `@repr(.c)` host resource handles.
+
+package x.script
+
+import diagnostic
+import value
+
+import std.mem.{
+    BoundedArena, BoundedArenaErr, GenHandle, GenHandleErr, GenHandleTable,
+    gen_handle_validate,
+}
+
+fn bounded_arena_err_to_script_err(err: BoundedArenaErr) -> ScriptError {
+    return match err {
+        BoundedArenaErr.OutOfMemory => ScriptError.runtime(
+            ScriptErrKind.MemoryQuotaExceeded,
+            "RangeError",
+            "script scratch arena out of memory",
+        ),
+        BoundedArenaErr.QuotaExceeded => ScriptError.runtime(
+            ScriptErrKind.MemoryQuotaExceeded,
+            "RangeError",
+            "script scratch arena byte quota exceeded",
+        ),
+        BoundedArenaErr.InvalidLayout => ScriptError.runtime(
+            ScriptErrKind.RangeError,
+            "RangeError",
+            "invalid script scratch arena allocation layout",
+        ),
+        BoundedArenaErr.StaleHandle => ScriptError.runtime(
+            ScriptErrKind.HostError,
+            "InvalidHandle",
+            "script scratch arena has already been dropped",
+        ),
+        BoundedArenaErr.OutOfBounds => ScriptError.runtime(
+            ScriptErrKind.RangeError,
+            "RangeError",
+            "script scratch arena range out of bounds",
+        ),
+    }
+}
+
+fn gen_handle_err_to_script_err(err: GenHandleErr) -> ScriptError {
+    return match err {
+        GenHandleErr.OutOfMemory => ScriptError.runtime(
+            ScriptErrKind.MemoryQuotaExceeded,
+            "RangeError",
+            "script host handle table out of memory",
+        ),
+        GenHandleErr.CapacityExhausted => ScriptError.runtime(
+            ScriptErrKind.MemoryQuotaExceeded,
+            "RangeError",
+            "script host handle table capacity exhausted",
+        ),
+    }
+}
+
+/// Byte-quota transient scratch arena for host bindings and script worker turns,
+/// backed directly by Kova 0.5.3 `std.mem.BoundedArena`.
+///
+/// Callers must call `drop()` (e.g. via `defer arena.drop()`) when finished.
+pub struct ScriptScratchArena {
+    arena: BoundedArena,
+}
+
+impl ScriptScratchArena {
+    pub fn try_new(capacity_bytes: i64) -> Result[ScriptScratchArena, ScriptError] {
+        let arena = match BoundedArena.try_new(capacity_bytes) {
+            Ok(a) => a,
+            Err(e) => { return Err(bounded_arena_err_to_script_err(e)) },
+        }
+        return Ok(ScriptScratchArena { arena: arena })
+    }
+
+    pub fn try_alloc_offset(mut self, size: i64, align: i64) -> Result[i64, ScriptError] {
+        return match self.arena.try_alloc_offset(size, align) {
+            Ok(off) => Ok(off),
+            Err(e) => Err(bounded_arena_err_to_script_err(e)),
+        }
+    }
+
+    pub fn try_alloc_bytes(mut self, size: i64, align: i64) -> Result[i64, ScriptError] {
+        return match self.arena.try_alloc_bytes(size, align) {
+            Ok(addr) => Ok(addr),
+            Err(e) => Err(bounded_arena_err_to_script_err(e)),
+        }
+    }
+
+    pub fn reset(mut self, zero_scrub: bool) -> void {
+        self.arena.reset(zero_scrub)
+    }
+
+    pub fn drop(mut self) -> void {
+        self.arena.drop()
+    }
+
+    pub fn base_addr(self) -> i64 { return self.arena.base_addr() }
+    pub fn capacity_bytes(self) -> i64 { return self.arena.capacity_bytes() }
+    pub fn used_bytes(self) -> i64 { return self.arena.used_bytes() }
+    pub fn remaining_bytes(self) -> i64 { return self.arena.remaining_bytes() }
+    pub fn peak_bytes(self) -> i64 { return self.arena.peak_bytes() }
+    pub fn generation_id(self) -> u64 { return self.arena.generation_id() }
+    pub fn is_alive(self) -> bool { return self.arena.is_alive() }
+    pub fn is_allocated_range(self, offset: i64, length: i64) -> bool {
+        return self.arena.is_allocated_range(offset, length)
+    }
+}
+
+/// Realm-isolated host external handle registry backed directly by Kova 0.5.3
+/// `std.mem.GenHandleTable[i64]` and canonical 8-byte `@repr(.c)` `GenHandle`.
+///
+/// Callers must call `drop()` (e.g. via `defer reg.drop()`) when finished.
+pub struct ScriptGenHandleRegistry {
+    realm_id: u64,
+    table: GenHandleTable[i64],
+}
+
+impl ScriptGenHandleRegistry {
+    pub fn new(realm_id: u64) -> ScriptGenHandleRegistry {
+        return ScriptGenHandleRegistry {
+            realm_id: realm_id,
+            table: GenHandleTable[i64].new(),
+        }
+    }
+
+    pub fn len(self) -> i64 { return self.table.len() }
+    pub fn is_empty(self) -> bool { return self.table.is_empty() }
+
+    pub fn try_register(mut self, raw_word: i64) -> Result[ScriptValue, ScriptError] {
+        let handle = match self.table.try_insert(raw_word) {
+            Ok(h) => h,
+            Err(e) => { return Err(gen_handle_err_to_script_err(e)) },
+        }
+        return Ok(ScriptValue.from_gen_handle(handle, self.realm_id))
+    }
+
+    pub fn resolve(self, val: ScriptValue) -> Option[i64] {
+        let expected_tag = self.realm_id & 0x00ffffffffffffff
+        if expected_tag == 0 || !val.is_external() || val.external_realm_tag() != expected_tag {
+            return None
+        }
+        let Some(handle) = val.external_gen_handle() else {
+            return None
+        }
+        return self.table.get(handle)
+    }
+
+    pub fn is_valid(self, val: ScriptValue) -> bool {
+        let expected_tag = self.realm_id & 0x00ffffffffffffff
+        if expected_tag == 0 || !val.is_external() || val.external_realm_tag() != expected_tag {
+            return false
+        }
+        let Some(handle) = val.external_gen_handle() else {
+            return false
+        }
+        return self.table.is_valid(handle)
+    }
+
+    pub fn release(mut self, val: ScriptValue) -> Option[i64] {
+        let expected_tag = self.realm_id & 0x00ffffffffffffff
+        if expected_tag == 0 || !val.is_external() || val.external_realm_tag() != expected_tag {
+            return None
+        }
+        let Some(handle) = val.external_gen_handle() else {
+            return None
+        }
+        return self.table.remove(handle)
+    }
+
+    pub fn clear(mut self) -> void {
+        self.table.clear()
+    }
+
+    pub fn drop(mut self) -> void {
+        self.table.drop()
+    }
+}
+
+/// Re-export canonical ABA-safe handle validation helper from `std.mem`.
+pub fn validate_script_gen_handle(handle: GenHandle, current_gen: u32, occupied: bool) -> bool {
+    return gen_handle_validate(handle, current_gen, occupied)
+}

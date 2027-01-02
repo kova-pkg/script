@@ -17,7 +17,7 @@
 
 package x.script
 
-import std.task.{is_canceled}
+import std.task.{is_canceled, should_yield, yield_now}
 
 import diagnostic
 
@@ -101,6 +101,17 @@ pub fn poll_interrupt(handle: Option[InterruptHandle]) -> Result[void, ScriptErr
         if token.is_requested()? {
             return Err(interrupted_error())
         }
+    }
+    return Ok(void)
+}
+
+// Cooperative 0.5.3 VM safepoint: polls cancellation/external interruption and
+// yields to Kova's fair virtual-thread scheduler whenever `std.task.should_yield()`
+// requests preemption.
+pub fn cooperative_safepoint(handle: Option[InterruptHandle]) -> Result[void, ScriptError] {
+    poll_interrupt(handle)?
+    if should_yield() {
+        yield_now()
     }
     return Ok(void)
 }

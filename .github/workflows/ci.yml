@@ -24,8 +24,8 @@ jobs:
         with:
           node-version: '22'
 
-      # Targets Kova 0.5.2+ nightly channel (aligned with feat/port-kova-052).
-      - name: Install Kova nightly toolchain (0.5.2+)
+      # Targets Kova 0.5.3+ nightly channel (aligned with 0.5.3 suite migration).
+      - name: Install Kova nightly toolchain (0.5.3+)
         id: setup-kova
         uses: kova-pl/setup-kova@2bf334b35569735509fa4dd5aec65193d5d4ee77 # v0.4.5
         with:

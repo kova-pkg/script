@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Unified DWU, v2, v4, fuel, and Test262-runner suite executor (Kova 0.5.2+).
+// Unified DWU, v2, v4, fuel, and Test262-runner suite executor (Kova 0.5.3+).
 // Runs existing DWU wrapper scripts verbatim (preserving fmt, skip-rejection, and
 // --sanitize=mem contracts). Only exit-1/2 failures matching a suite's declared
 // expectedDiagnosticRegex are classified as blocked_kova_052_port; timeouts,

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0 OR MIT
-# Unified M0 local & CI suite runner targeting Kova 0.5.2+:
+# Unified M0 local & CI suite runner targeting Kova 0.5.3+:
 #   1. All DWU, v2, v4, fuel, and Test262 runner unit suites (via tests/dwu_manifest.json)
 #   2. x.script & x.script.ts acceptance binaries (normal + --sanitize=mem)
 #   3. onlyStrict prelude ordering + live Test262 gate (--strict --manifest --min-pass 300)
@@ -67,6 +67,7 @@ RUN_FILES=(
   tests/fixtures/x_script_demo.kova
   tests/fixtures/x_script_conformance_test.kova
   tests/fixtures/x_script_security_stress.kova
+  tests/suite_053/suite_053_smoke_test.kova
   examples/rule_engine_host/main.kova
 )
 

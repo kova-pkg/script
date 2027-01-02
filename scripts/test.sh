@@ -47,6 +47,7 @@ RUN_FILES=(
   tests/fixtures/x_script_demo.kova
   tests/fixtures/x_script_conformance_test.kova
   tests/fixtures/x_script_security_stress.kova
+  tests/suite_053/suite_053_smoke_test.kova
   examples/rule_engine_host/main.kova
 )
 

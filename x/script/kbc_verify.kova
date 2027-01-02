@@ -292,7 +292,7 @@ struct KbcCfgState {
     dispose_depth: i64,
 }
 
-@derive(BitwiseCopy, PartialEq, Eq)
+@derive(BitwiseCopy)
 pub struct KbcCfgHandlerKey {
     parent: i64,
     dispose_base: i64,
@@ -303,6 +303,22 @@ pub struct KbcCfgHandlerKey {
     iterator_reg: i64,
     iterator_async_reg: u16,
 }
+
+impl PartialEq for KbcCfgHandlerKey {
+    @no_suspend
+    pub fn eq(self, other: KbcCfgHandlerKey) -> bool {
+        return self.parent == other.parent
+            && self.dispose_base == other.dispose_base
+            && self.finally_handler == other.finally_handler
+            && self.pending_finally_pc == other.pending_finally_pc
+            && self.catch_pc == other.catch_pc
+            && self.catch_reg == other.catch_reg
+            && self.iterator_reg == other.iterator_reg
+            && self.iterator_async_reg == other.iterator_async_reg
+    }
+}
+
+impl Eq for KbcCfgHandlerKey {}
 
 impl Hash for KbcCfgHandlerKey {
     pub fn hash_into[H: Hasher](self, mut state: H) -> void {
