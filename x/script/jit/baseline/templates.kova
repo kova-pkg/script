@@ -7,46 +7,69 @@ package x.script.jit.baseline
 import reg_cache
 import std.collections.{Vec}
 import x.script.{
-    BIN_ADD, BIN_DIV, BIN_EQ_LOOSE, BIN_EQ_STRICT, BIN_GE, BIN_GT, BIN_LE, BIN_LT,
-    BIN_MOD, BIN_MUL, BIN_NE_LOOSE, BIN_NE_STRICT, BIN_SUB,
-    CompiledFunc, DeoptExitDesc, DeoptReason, DeoptValueSource, Instr, NO_REG_U16,
-    OP_BINARY, OP_CHECK_TDZ, OP_CLOSE_UPVALS, OP_JUMP, OP_JUMP_IF_FALSE,
-    OP_JUMP_IF_NOT_UNDEF, OP_JUMP_IF_NULLISH,
+    BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ_LOOSE,
+    BIN_EQ_STRICT, BIN_GE, BIN_GT, BIN_LE, BIN_LT, BIN_MOD, BIN_MUL,
+    BIN_NE_LOOSE, BIN_NE_STRICT, BIN_SAR, BIN_SHL, BIN_SHR, BIN_SUB,
+    CompiledFunc, DeoptExitDesc, DeoptReason, DeoptValueSource,
+    EXOTIC_ARRAY, EXOTIC_ORDINARY, Instr, NO_REG_U16, OBJ_FROZEN,
+    OP_BINARY, OP_CHECK_TDZ, OP_CLOSE_UPVALS, OP_GET_PROP_IC, OP_JUMP,
+    OP_JUMP_IF_FALSE, OP_JUMP_IF_NOT_UNDEF, OP_JUMP_IF_NULLISH,
     OP_JUMP_IF_TRUE, OP_JUMP_UNWIND, OP_LOAD_BOOL, OP_LOAD_CONST, OP_LOAD_INT,
-    OP_LOAD_NULL, OP_LOAD_UNDEF, OP_LOAD_UNINIT, OP_LOOP_BACKEDGE, OP_MOVE, OP_NOP,
-    OP_PUSH_TRY, OP_RETURN, OP_UNARY,
+    OP_LOAD_NULL, OP_LOAD_UNDEF, OP_LOAD_UNINIT, OP_LOOP_BACKEDGE, OP_MOVE,
+    OP_NOP, OP_PUSH_TRY, OP_RETURN, OP_SET_PROP_IC, OP_UNARY,
+    PIC_KIND_OWN_DATA, PIC_STATE_MONO, PIC_STATE_POLY, PROP_WRITABLE,
     PcMap, ResumeMode, SafepointStackMap, StackMapTable,
-    TAG_BOOL, TAG_INT, TAG_NULL, TAG_STRING, TAG_UNDEFINED, TAG_UNINITIALIZED,
-    UN_NEG, UN_NOT, UN_POS,
+    TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NULL, TAG_OBJECT, TAG_STRING,
+    TAG_UNDEFINED, TAG_UNINITIALIZED,
+    UN_BIT_NOT, UN_NEG, UN_NOT, UN_POS,
 }
 import x.script.jit.{
-    ABI_DEOPT_DIV_NON_EXACT, ABI_DEOPT_FUEL_DEPLETED, ABI_DEOPT_INT32_OVERFLOW,
-    ABI_DEOPT_INTERRUPT, ABI_DEOPT_NONE, ABI_DEOPT_TYPE_GUARD, ABI_DEOPT_UNSUPPORTED_OP,
+    ABI_DEOPT_DIV_NON_EXACT, ABI_DEOPT_FUEL_DEPLETED, ABI_DEOPT_IC_MISS,
+    ABI_DEOPT_INT32_OVERFLOW, ABI_DEOPT_INTERRUPT, ABI_DEOPT_NONE,
+    ABI_DEOPT_TYPE_GUARD, ABI_DEOPT_UNSUPPORTED_OP,
     ABI_EXIT_DEOPT, ABI_EXIT_FUEL_EXHAUSTED, ABI_EXIT_INTERRUPT, ABI_EXIT_RETURN,
     ABI_EXIT_RUNTIME_FALLBACK,
-    CTX_OFF_CONSTS_PTR, CTX_OFF_EXIT_OUT_PTR, CTX_OFF_FUEL_PTR, CTX_OFF_INTERRUPT_PTR,
-    CTX_OFF_REGS_PTR,
+    CTX_OFF_CONSTS_PTR, CTX_OFF_EXIT_OUT_PTR, CTX_OFF_FUEL_PTR, CTX_OFF_IC_PTR,
+    CTX_OFF_INTERRUPT_PTR, CTX_OFF_REALM_PTR, CTX_OFF_REGS_PTR,
     EXIT_OUT_OFF_DEOPT_REASON, EXIT_OUT_OFF_EXIT_ID, EXIT_OUT_OFF_KIND, EXIT_OUT_OFF_PC,
     EXIT_OUT_OFF_RET_HEADER, EXIT_OUT_OFF_RET_PAYLOAD,
-    IsaCodeBuf, IsaLabel, SV_OFF_TAG, SV_SIZE, sv_scalar_meta_word,
+    HDESC_OFF_IC_LEN, HDESC_OFF_OBJECTS_LEN, HDESC_OFF_OBJECTS_PTR, HDESC_OFF_OBJ_STRIDE,
+    HDESC_OFF_OFF_ALIVE, HDESC_OFF_OFF_EXOTIC_KIND, HDESC_OFF_OFF_FLAGS,
+    HDESC_OFF_OFF_SHAPE_ID, HDESC_OFF_OFF_SLOTS_LEN, HDESC_OFF_OFF_SLOTS_PTR,
+    HDESC_OFF_STORE_GUARD_FLAGS,
+    IsaCodeBuf, IsaLabel,
+    PIC_ENTRY_OFF_ATTRS, PIC_ENTRY_OFF_KIND, PIC_ENTRY_OFF_SHAPE_ID, PIC_ENTRY_OFF_SLOT,
+    SHAPE_PIC_OFF_COUNT, SHAPE_PIC_OFF_E0, SHAPE_PIC_OFF_E1, SHAPE_PIC_OFF_E2,
+    SHAPE_PIC_OFF_E3, SHAPE_PIC_OFF_STATE, SHAPE_PIC_SIZE,
+    SV_OFF_TAG, SV_SIZE, sv_scalar_meta_word,
 }
 
 import x.isa.{
-    Cond, Gpr64, IsaError, Mem, R10, R11, R12, R13, R14, R15, R8, R9, RAX, RBP, RBX,
-    RCX, RDI, RDX, RSI, RSP, RelocationKind, SP, Target, W9, X0, X10, X11, X12, X13,
-    X14, X15, X19, X20, X21, X22, X23, X24, X25, X26, X27, X28, X29, X30, X64Cond, X9,
-    XReg, XZR,
-    a64_enc_add, a64_enc_add_imm, a64_enc_adds, a64_enc_and_imm, a64_enc_b_cond_placeholder,
-    a64_enc_b_placeholder, a64_enc_cbnz_placeholder, a64_enc_cbz_placeholder,
-    a64_enc_cmp, a64_enc_cmp_imm, a64_enc_cset, a64_enc_eor, a64_enc_ldp,
-    a64_enc_ldp_post, a64_enc_ldr, a64_enc_ldrb, a64_enc_lsr_imm, a64_enc_mov_imm64_plan,
-    a64_enc_mov_reg, a64_enc_msub, a64_enc_mul, a64_enc_ret, a64_enc_sdiv, a64_enc_stp,
-    a64_enc_stp_pre, a64_enc_str, a64_enc_sub_imm, a64_enc_subs, a64_enc_sxtw,
-    x64_enc_add, x64_enc_add_imm, x64_enc_cmp, x64_enc_cmp_imm, x64_enc_imul,
+    Cond, ECX, Gpr32, Gpr64, IsaError, Mem, R10, R11, R12, R13, R14, R15, R8, R8D,
+    R9, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP, RelocationKind, SP, Target, V0, V1,
+    VReg, W10, W11, W12, W13, W14, W15, W9, X0, X10, X11, X12, X13, X14, X15, X19,
+    X20, X21, X22, X23, X24, X25, X26, X27, X28, X29, X30, X64Cond, X9, XMM0, XMM1,
+    XReg, XZR, Xmm,
+    a64_enc_add, a64_enc_add_imm, a64_enc_adds, a64_enc_and, a64_enc_and_imm,
+    a64_enc_asr, a64_enc_b_cond_placeholder, a64_enc_b_placeholder,
+    a64_enc_cbnz_placeholder, a64_enc_cbz_placeholder, a64_enc_cmp, a64_enc_cmp_imm,
+    a64_enc_cset, a64_enc_eor, a64_enc_fadd, a64_enc_fcmp, a64_enc_fcmp_zero,
+    a64_enc_fdiv, a64_enc_fmov_fp_to_gp, a64_enc_fmov_gp_to_fp, a64_enc_fmul,
+    a64_enc_fneg, a64_enc_fsub, a64_enc_ldp, a64_enc_ldp_post, a64_enc_ldr,
+    a64_enc_ldrb, a64_enc_ldrh, a64_enc_lsl, a64_enc_lsl_imm, a64_enc_lsr,
+    a64_enc_lsr_imm, a64_enc_mov_imm64_plan, a64_enc_mov_reg, a64_enc_msub,
+    a64_enc_mul, a64_enc_mvn, a64_enc_orr, a64_enc_ret, a64_enc_scvtf, a64_enc_sdiv,
+    a64_enc_stp, a64_enc_stp_pre, a64_enc_str, a64_enc_sub_imm, a64_enc_subs,
+    a64_enc_sxtw, a64_enc_uxtw,
+    x64_enc_add, x64_enc_add_imm, x64_enc_addsd, x64_enc_and, x64_enc_and_imm,
+    x64_enc_cmp, x64_enc_cmp_imm, x64_enc_cvtsi2sd, x64_enc_divsd, x64_enc_imul,
     x64_enc_jcc_rel32_placeholder, x64_enc_jmp_rel32_placeholder, x64_enc_load_mem,
-    x64_enc_mov_mr, x64_enc_mov_ri64, x64_enc_mov_rm, x64_enc_mov_rr, x64_enc_pop,
-    x64_enc_push, x64_enc_ret, x64_enc_setcc, x64_enc_store_mem, x64_enc_sub,
-    x64_enc_sub_imm, x64_enc_test, x64_enc_xor,
+    x64_enc_mov_mr, x64_enc_mov_ri64, x64_enc_mov_rm, x64_enc_mov_rr,
+    x64_enc_movq_r64_xmm, x64_enc_movq_xmm_r64, x64_enc_mulsd, x64_enc_not,
+    x64_enc_or, x64_enc_pop, x64_enc_push, x64_enc_ret, x64_enc_sar, x64_enc_sar_cl,
+    x64_enc_setcc, x64_enc_shl, x64_enc_shl_cl, x64_enc_shr_cl, x64_enc_store_mem,
+    x64_enc_sub, x64_enc_sub_imm, x64_enc_subsd, x64_enc_test, x64_enc_test_imm,
+    x64_enc_ucomisd, x64_enc_xor,
 }
 
 // Deferred cold exit stub emitted after the function body so hot loops stay dense.
@@ -168,6 +191,244 @@ fn a64_emit_spill_ops(mut buf: IsaCodeBuf, spills: []CacheSpillOp) -> Result[voi
 fn a64_emit_spill_single(mut buf: IsaCodeBuf, slot_idx: i64, vreg: u16, tag: u8) -> Result[void, IsaError] {
     a64_emit_mov_imm64(mut buf, X14, sv_scalar_meta_word(tag))?
     return a64_emit_store_sv_pair(mut buf, X20, vreg as i64, X14, a64_cache_reg(slot_idx))
+}
+
+/// Load a numeric (`TAG_INT` or `TAG_FLOAT`) operand from `vreg` (respecting `LocalRegCache`)
+/// into AArch64 FP register `dst_fp` (`V0` or `V1`), branching to `type_deopt` on non-number.
+fn a64_emit_load_num_to_fp(
+    mut buf: IsaCodeBuf,
+    mut cache: LocalRegCache,
+    vreg: u16,
+    dst_fp: VReg,
+    type_deopt: IsaLabel,
+) -> Result[void, IsaError] {
+    if let Some(slot) = cache.find_int(vreg) {
+        return buf.emit_a64(a64_enc_scvtf(dst_fp, a64_cache_reg(slot)))
+    }
+    a64_emit_load_sv_pair(mut buf, X20, vreg as i64, X9, X10)?
+    a64_emit_extract_tag(mut buf, X12, X9)?
+    let is_f64_lbl = buf.new_label()
+    let done_lbl = buf.new_label()
+    buf.emit_a64(a64_enc_cmp_imm(X12, TAG_FLOAT as i64))?
+    a64_emit_b_cond(mut buf, Cond.Eq, is_f64_lbl)?
+    buf.emit_a64(a64_enc_cmp_imm(X12, TAG_INT as i64))?
+    a64_emit_b_cond(mut buf, Cond.Ne, type_deopt)?
+    buf.emit_a64(a64_enc_scvtf(dst_fp, X10))?
+    a64_emit_b(mut buf, done_lbl)?
+    buf.bind_label(is_f64_lbl)?
+    buf.emit_a64(a64_enc_fmov_gp_to_fp(dst_fp, X10, true))?
+    buf.bind_label(done_lbl)?
+    return Ok(void)
+}
+
+/// Emit AArch64 `f64` arithmetic (`+`, `-`, `*`, `/`) or IEEE-754 comparison
+/// (`<`, `<=`, `>`, `>=`, `===`, `!==`) into canonical `regs[dst_reg]`.
+fn a64_emit_f64_binary(
+    mut buf: IsaCodeBuf,
+    mut cache: LocalRegCache,
+    bop: u16,
+    dst_reg: u16,
+    lhs_reg: u16,
+    rhs_reg: u16,
+    type_deopt: IsaLabel,
+) -> Result[void, IsaError] {
+    a64_emit_load_num_to_fp(mut buf, mut cache, lhs_reg, V0, type_deopt)?
+    a64_emit_load_num_to_fp(mut buf, mut cache, rhs_reg, V1, type_deopt)?
+    if bop == BIN_ADD || bop == BIN_SUB || bop == BIN_MUL || bop == BIN_DIV {
+        if bop == BIN_ADD {
+            buf.emit_a64(a64_enc_fadd(V0, V0, V1))?
+        } else if bop == BIN_SUB {
+            buf.emit_a64(a64_enc_fsub(V0, V0, V1))?
+        } else if bop == BIN_MUL {
+            buf.emit_a64(a64_enc_fmul(V0, V0, V1))?
+        } else {
+            buf.emit_a64(a64_enc_fdiv(V0, V0, V1))?
+        }
+        buf.emit_a64(a64_enc_fmov_fp_to_gp(X10, V0, true))?
+        a64_emit_mov_imm64(mut buf, X9, sv_scalar_meta_word(TAG_FLOAT))?
+        return a64_emit_store_sv_pair(mut buf, X20, dst_reg as i64, X9, X10)
+    }
+    // IEEE-754 comparison: ARM64 FCMP sets NZCV=0011 on NaN so Mi/Ls/Gt/Ge/Eq/Ne
+    // match exact JS NaN semantics (`NaN !== x` is true; `< <= > >= ===` are false)!
+    buf.emit_a64(a64_enc_fcmp(V0, V1))?
+    let fcond = if bop == BIN_LT {
+        Cond.Mi
+    } else if bop == BIN_LE {
+        Cond.Ls
+    } else if bop == BIN_GT {
+        Cond.Gt
+    } else if bop == BIN_GE {
+        Cond.Ge
+    } else if bop == BIN_EQ_STRICT || bop == BIN_EQ_LOOSE {
+        Cond.Eq
+    } else {
+        Cond.Ne
+    }
+    buf.emit_a64(a64_enc_cset(X10, fcond))?
+    a64_emit_mov_imm64(mut buf, X9, sv_scalar_meta_word(TAG_BOOL))?
+    return a64_emit_store_sv_pair(mut buf, X20, dst_reg as i64, X9, X10)
+}
+
+/// Emit AArch64 fast inline 4-way PIC property load (`OP_GET_PROP_IC`) or store
+/// (`OP_SET_PROP_IC`) with runtime-verified `JitHeapDesc` & `ShapePic` offsets,
+/// bailing out cleanly to `miss_lbl` (`ABI_DEOPT_IC_MISS`) on any miss/guard failure.
+fn a64_emit_pic_prop_access(
+    mut buf: IsaCodeBuf,
+    mut cache: LocalRegCache,
+    is_store: bool,
+    ins: Instr,
+    miss_lbl: IsaLabel,
+) -> Result[void, IsaError] {
+    if ins.c == 65535 {
+        return a64_emit_b(mut buf, miss_lbl)
+    }
+    // Load ic_ptr (X15) and JitHeapDesc* (X0) from JitFrameCtx (X19).
+    buf.emit_a64(a64_enc_ldr(X15, X19, CTX_OFF_IC_PTR))?
+    a64_emit_cbz(mut buf, X15, miss_lbl)?
+    buf.emit_a64(a64_enc_ldr(X0, X19, CTX_OFF_REALM_PTR))?
+    a64_emit_cbz(mut buf, X0, miss_lbl)?
+
+    // Bounds check ins.c < hdesc.ic_len.
+    buf.emit_a64(a64_enc_ldr(X14, X0, HDESC_OFF_IC_LEN))?
+    a64_emit_mov_imm64(mut buf, X13, ins.c as i64)?
+    buf.emit_a64(a64_enc_cmp(X13, X14))?
+    a64_emit_b_cond(mut buf, Cond.Ge, miss_lbl)?
+
+    // Load receiver ScriptValue: ins.b for GET, ins.a for SET.
+    let recv_reg = if is_store { ins.a } else { ins.b }
+    a64_emit_load_sv_pair(mut buf, X20, recv_reg as i64, X9, X10)?
+    // Reload X15 in case recv_reg * 16 > 504 clobbered X15.
+    if (recv_reg as i64) * SV_SIZE > 504 {
+        buf.emit_a64(a64_enc_ldr(X15, X19, CTX_OFF_IC_PTR))?
+    }
+    a64_emit_extract_tag(mut buf, X12, X9)?
+    buf.emit_a64(a64_enc_cmp_imm(X12, TAG_OBJECT as i64))?
+    a64_emit_b_cond(mut buf, Cond.Ne, miss_lbl)?
+
+    // Extract oid (u32 in low 32 bits of meta word X9) into X11 & bounds check.
+    buf.emit_a64(a64_enc_uxtw(W11, W9))?
+    buf.emit_a64(a64_enc_ldr(X12, X0, HDESC_OFF_OBJECTS_LEN))?
+    buf.emit_a64(a64_enc_cmp(X11, X12))?
+    a64_emit_b_cond(mut buf, Cond.Cs, miss_lbl)?
+
+    // obj_ptr (X11) = objects_ptr + oid * obj_stride.
+    buf.emit_a64(a64_enc_ldr(X13, X0, HDESC_OFF_OBJ_STRIDE))?
+    buf.emit_a64(a64_enc_ldr(X10, X0, HDESC_OFF_OBJECTS_PTR))?
+    buf.emit_a64(a64_enc_mul(X11, X11, X13))?
+    buf.emit_a64(a64_enc_add(X11, X10, X11))?
+
+    // Guard obj.alive != 0.
+    buf.emit_a64(a64_enc_ldr(X13, X0, HDESC_OFF_OFF_ALIVE))?
+    buf.emit_a64(a64_enc_add(X14, X11, X13))?
+    buf.emit_a64(a64_enc_ldrb(W12, X14, 0))?
+    a64_emit_cbz(mut buf, X12, miss_lbl)?
+
+    // Guard exotic_kind (and flags/assumptions for stores).
+    buf.emit_a64(a64_enc_ldr(X13, X0, HDESC_OFF_OFF_EXOTIC_KIND))?
+    buf.emit_a64(a64_enc_add(X14, X11, X13))?
+    buf.emit_a64(a64_enc_ldrh(W12, X14, 0))?
+    if is_store {
+        a64_emit_cbnz(mut buf, X12, miss_lbl)?
+        buf.emit_a64(a64_enc_ldr(X13, X0, HDESC_OFF_OFF_FLAGS))?
+        buf.emit_a64(a64_enc_add(X14, X11, X13))?
+        buf.emit_a64(a64_enc_ldrh(W12, X14, 0))?
+        buf.emit_a64(a64_enc_and_imm(X12, X12, OBJ_FROZEN as i64))?
+        a64_emit_cbnz(mut buf, X12, miss_lbl)?
+        // Bail if assumption cells are active (bit 1 of store_guard_flags).
+        buf.emit_a64(a64_enc_ldr(X12, X0, HDESC_OFF_STORE_GUARD_FLAGS))?
+        buf.emit_a64(a64_enc_and_imm(X13, X12, 2))?
+        a64_emit_cbnz(mut buf, X13, miss_lbl)?
+    } else {
+        buf.emit_a64(a64_enc_cmp_imm(X12, EXOTIC_ARRAY as i64))?
+        a64_emit_b_cond(mut buf, Cond.Gt, miss_lbl)?
+    }
+
+    // Load obj.shape_id (u32) into W12.
+    buf.emit_a64(a64_enc_ldr(X13, X0, HDESC_OFF_OFF_SHAPE_ID))?
+    buf.emit_a64(a64_enc_add(X14, X11, X13))?
+    buf.emit_a64(a64_enc_ldr(W12, X14, 0))?
+
+    // pic_ptr (X15) = ic_ptr + ins.c * SHAPE_PIC_SIZE.
+    let pic_off = (ins.c as i64) * SHAPE_PIC_SIZE
+    if pic_off > 0 {
+        a64_emit_mov_imm64(mut buf, X14, pic_off)?
+        buf.emit_a64(a64_enc_add(X15, X15, X14))?
+    }
+
+    // Check pic.state is MONO(1) or POLY(2) and pic.count >= 1.
+    buf.emit_a64(a64_enc_ldrb(W13, X15, SHAPE_PIC_OFF_STATE))?
+    buf.emit_a64(a64_enc_cmp_imm(X13, PIC_STATE_MONO as i64))?
+    a64_emit_b_cond(mut buf, Cond.Lt, miss_lbl)?
+    buf.emit_a64(a64_enc_cmp_imm(X13, PIC_STATE_POLY as i64))?
+    a64_emit_b_cond(mut buf, Cond.Gt, miss_lbl)?
+    buf.emit_a64(a64_enc_ldrb(W9, X15, SHAPE_PIC_OFF_COUNT))?
+    a64_emit_cbz(mut buf, X9, miss_lbl)?
+
+    // Inline 4-way PIC probe (e0..e3); on hit, X13 holds slot index.
+    let hit_lbl = buf.new_label()
+    let entry_offs = [SHAPE_PIC_OFF_E0, SHAPE_PIC_OFF_E1, SHAPE_PIC_OFF_E2, SHAPE_PIC_OFF_E3]
+    let mut k: i64 = 0
+    while k < 4 {
+        let eoff = entry_offs[k]
+        let next_lbl = if k == 3 { miss_lbl } else { buf.new_label() }
+        if k > 0 {
+            buf.emit_a64(a64_enc_cmp_imm(X9, k + 1))?
+            a64_emit_b_cond(mut buf, Cond.Lt, miss_lbl)?
+        }
+        buf.emit_a64(a64_enc_ldr(W13, X15, eoff + PIC_ENTRY_OFF_SHAPE_ID))?
+        buf.emit_a64(a64_enc_cmp(W12, W13))?
+        a64_emit_b_cond(mut buf, Cond.Ne, next_lbl)?
+        buf.emit_a64(a64_enc_ldrb(W14, X15, eoff + PIC_ENTRY_OFF_KIND))?
+        a64_emit_cbnz(mut buf, X14, next_lbl)?
+        if is_store {
+            buf.emit_a64(a64_enc_ldrb(W14, X15, eoff + PIC_ENTRY_OFF_ATTRS))?
+            buf.emit_a64(a64_enc_and_imm(X14, X14, PROP_WRITABLE as i64))?
+            a64_emit_cbz(mut buf, X14, miss_lbl)?
+        }
+        buf.emit_a64(a64_enc_ldr(W13, X15, eoff + PIC_ENTRY_OFF_SLOT))?
+        a64_emit_b(mut buf, hit_lbl)?
+        if k < 3 {
+            buf.bind_label(next_lbl)?
+        }
+        k += 1
+    }
+
+    // PIC hit! Bounds check slot < obj.slots.len and access slots.data[slot].
+    buf.bind_label(hit_lbl)?
+    buf.emit_a64(a64_enc_ldr(X14, X0, HDESC_OFF_OFF_SLOTS_LEN))?
+    buf.emit_a64(a64_enc_add(X14, X11, X14))?
+    buf.emit_a64(a64_enc_ldr(X14, X14, 0))?
+    buf.emit_a64(a64_enc_cmp(X13, X14))?
+    a64_emit_b_cond(mut buf, Cond.Cs, miss_lbl)?
+
+    buf.emit_a64(a64_enc_ldr(X15, X0, HDESC_OFF_OFF_SLOTS_PTR))?
+    buf.emit_a64(a64_enc_add(X15, X11, X15))?
+    buf.emit_a64(a64_enc_ldr(X15, X15, 0))?
+    buf.emit_a64(a64_enc_lsl_imm(X13, X13, 4))?
+    buf.emit_a64(a64_enc_add(X14, X15, X13))?
+
+    if !is_store {
+        buf.emit_a64(a64_enc_ldp(X10, X9, X14, 0))?
+        return a64_emit_store_sv_pair(mut buf, X20, ins.a as i64, X9, X10)
+    }
+
+    // Store: load val (ins.b) respecting LocalRegCache, checking minor-GC write barrier guard.
+    if let Some(vslot) = cache.find_int(ins.b) {
+        a64_emit_mov_imm64(mut buf, X9, sv_scalar_meta_word(TAG_INT))?
+        buf.emit_a64(a64_enc_mov_reg(X10, a64_cache_reg(vslot)))?
+    } else {
+        a64_emit_load_sv_pair(mut buf, X20, ins.b as i64, X9, X10)?
+        // If minor GC is enabled (store_guard_flags bit 0) and val is non-primitive (> TAG_FLOAT), bail!
+        let do_store_lbl = buf.new_label()
+        buf.emit_a64(a64_enc_ldr(X12, X0, HDESC_OFF_STORE_GUARD_FLAGS))?
+        buf.emit_a64(a64_enc_and_imm(X12, X12, 1))?
+        a64_emit_cbz(mut buf, X12, do_store_lbl)?
+        a64_emit_extract_tag(mut buf, X12, X9)?
+        buf.emit_a64(a64_enc_cmp_imm(X12, TAG_FLOAT as i64))?
+        a64_emit_b_cond(mut buf, Cond.Gt, miss_lbl)?
+        buf.bind_label(do_store_lbl)?
+    }
+    return buf.emit_a64(a64_enc_stp(X10, X9, X14, 0))
 }
 
 // Load an integer operand from `vreg` into a machine register (using LocalRegCache when available).
@@ -312,7 +573,7 @@ fn validate_baseline_func(func: CompiledFunc, consts_len: i64) -> Result[void, I
             if (ins.a as i64) >= rcount || ins.imm < 0 || ins.imm >= consts_len {
                 return Err(IsaError.InvalidOperand)
             }
-        } else if ins.op == OP_MOVE || ins.op == OP_UNARY {
+        } else if ins.op == OP_MOVE || ins.op == OP_UNARY || ins.op == OP_GET_PROP_IC || ins.op == OP_SET_PROP_IC {
             if (ins.a as i64) >= rcount || (ins.b as i64) >= rcount {
                 return Err(IsaError.InvalidOperand)
             }
@@ -530,36 +791,107 @@ pub fn emit_baseline_aarch64(
                     mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
                     ABI_EXIT_DEOPT, ABI_DEOPT_TYPE_GUARD, false, cache.snapshot_dirty_spills(),
                 )
-                let src_slot = a64_load_int_operand(mut buf, mut cache, ins.b, -1, type_deopt)?
-                let dst_acq = cache.acquire_slot(ins.a, TAG_INT, true, src_slot, -1)
-                if dst_acq.has_evict_spill {
-                    a64_emit_spill_single(mut buf, dst_acq.slot_idx, dst_acq.evict_vreg, dst_acq.evict_tag)?
-                }
-                if dst_acq.slot_idx != src_slot {
-                    buf.emit_a64(a64_enc_mov_reg(a64_cache_reg(dst_acq.slot_idx), a64_cache_reg(src_slot)))?
+                if let Some(src_slot) = cache.find_int(ins.b) {
+                    let dst_acq = cache.acquire_slot(ins.a, TAG_INT, true, src_slot, -1)
+                    if dst_acq.has_evict_spill {
+                        a64_emit_spill_single(mut buf, dst_acq.slot_idx, dst_acq.evict_vreg, dst_acq.evict_tag)?
+                    }
+                    if dst_acq.slot_idx != src_slot {
+                        buf.emit_a64(a64_enc_mov_reg(a64_cache_reg(dst_acq.slot_idx), a64_cache_reg(src_slot)))?
+                    }
+                } else {
+                    cache.invalidate_vreg(ins.a)
+                    a64_emit_load_sv_pair(mut buf, X20, ins.b as i64, X9, X10)?
+                    a64_emit_extract_tag(mut buf, X12, X9)?
+                    let ok_num = buf.new_label()
+                    buf.emit_a64(a64_enc_cmp_imm(X12, TAG_INT as i64))?
+                    a64_emit_b_cond(mut buf, Cond.Eq, ok_num)?
+                    buf.emit_a64(a64_enc_cmp_imm(X12, TAG_FLOAT as i64))?
+                    a64_emit_b_cond(mut buf, Cond.Ne, type_deopt)?
+                    buf.bind_label(ok_num)?
+                    a64_emit_store_sv_pair(mut buf, X20, ins.a as i64, X9, X10)?
                 }
             } else if uop == UN_NEG {
                 let type_deopt = a64_register_deopt_stub(
                     mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
                     ABI_EXIT_DEOPT, ABI_DEOPT_TYPE_GUARD, false, cache.snapshot_dirty_spills(),
                 )
-                let src_slot = a64_load_int_operand(mut buf, mut cache, ins.b, -1, type_deopt)?
-                let r_src = a64_cache_reg(src_slot)
-                let ovf_deopt = a64_register_deopt_stub(
+                if let Some(src_slot) = cache.find_int(ins.b) {
+                    let r_src = a64_cache_reg(src_slot)
+                    let ovf_deopt = a64_register_deopt_stub(
+                        mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
+                        ABI_EXIT_DEOPT, ABI_DEOPT_INT32_OVERFLOW, false, cache.snapshot_dirty_spills(),
+                    )
+                    a64_emit_cbz(mut buf, r_src, ovf_deopt)?
+                    buf.emit_a64(a64_enc_subs(X9, XZR, r_src))?
+                    a64_emit_b_cond(mut buf, Cond.Vs, ovf_deopt)?
+                    buf.emit_a64(a64_enc_sxtw(X12, X9))?
+                    buf.emit_a64(a64_enc_cmp(X9, X12))?
+                    a64_emit_b_cond(mut buf, Cond.Ne, ovf_deopt)?
+                    let dst_acq = cache.acquire_slot(ins.a, TAG_INT, true, -1, -1)
+                    if dst_acq.has_evict_spill {
+                        a64_emit_spill_single(mut buf, dst_acq.slot_idx, dst_acq.evict_vreg, dst_acq.evict_tag)?
+                    }
+                    buf.emit_a64(a64_enc_mov_reg(a64_cache_reg(dst_acq.slot_idx), X9))?
+                } else {
+                    let ovf_deopt = a64_register_deopt_stub(
+                        mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
+                        ABI_EXIT_DEOPT, ABI_DEOPT_INT32_OVERFLOW, false, cache.snapshot_dirty_spills(),
+                    )
+                    let fneg_lbl = buf.new_label()
+                    let done_lbl = buf.new_label()
+                    a64_emit_load_sv_pair(mut buf, X20, ins.b as i64, X9, X10)?
+                    a64_emit_extract_tag(mut buf, X12, X9)?
+                    buf.emit_a64(a64_enc_cmp_imm(X12, TAG_FLOAT as i64))?
+                    a64_emit_b_cond(mut buf, Cond.Eq, fneg_lbl)?
+                    buf.emit_a64(a64_enc_cmp_imm(X12, TAG_INT as i64))?
+                    a64_emit_b_cond(mut buf, Cond.Ne, type_deopt)?
+                    a64_emit_cbz(mut buf, X10, ovf_deopt)?
+                    buf.emit_a64(a64_enc_subs(X10, XZR, X10))?
+                    a64_emit_b_cond(mut buf, Cond.Vs, ovf_deopt)?
+                    buf.emit_a64(a64_enc_sxtw(X12, X10))?
+                    buf.emit_a64(a64_enc_cmp(X10, X12))?
+                    a64_emit_b_cond(mut buf, Cond.Ne, ovf_deopt)?
+                    a64_emit_mov_imm64(mut buf, X9, sv_scalar_meta_word(TAG_INT))?
+                    a64_emit_store_sv_pair(mut buf, X20, ins.a as i64, X9, X10)?
+                    a64_emit_b(mut buf, done_lbl)?
+                    buf.bind_label(fneg_lbl)?
+                    buf.emit_a64(a64_enc_fmov_gp_to_fp(V0, X10, true))?
+                    buf.emit_a64(a64_enc_fneg(V0, V0, true))?
+                    buf.emit_a64(a64_enc_fmov_fp_to_gp(X10, V0, true))?
+                    a64_emit_mov_imm64(mut buf, X9, sv_scalar_meta_word(TAG_FLOAT))?
+                    a64_emit_store_sv_pair(mut buf, X20, ins.a as i64, X9, X10)?
+                    buf.bind_label(done_lbl)?
+                    cache.invalidate_vreg(ins.a)
+                }
+            } else if uop == UN_BIT_NOT {
+                let type_deopt = a64_register_deopt_stub(
                     mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
-                    ABI_EXIT_DEOPT, ABI_DEOPT_INT32_OVERFLOW, false, cache.snapshot_dirty_spills(),
+                    ABI_EXIT_DEOPT, ABI_DEOPT_TYPE_GUARD, false, cache.snapshot_dirty_spills(),
                 )
-                a64_emit_cbz(mut buf, r_src, ovf_deopt)?
-                buf.emit_a64(a64_enc_subs(X9, XZR, r_src))?
-                a64_emit_b_cond(mut buf, Cond.Vs, ovf_deopt)?
-                buf.emit_a64(a64_enc_sxtw(X12, X9))?
-                buf.emit_a64(a64_enc_cmp(X9, X12))?
-                a64_emit_b_cond(mut buf, Cond.Ne, ovf_deopt)?
+                let src_slot = a64_load_int_operand(mut buf, mut cache, ins.b, -1, type_deopt)?
+                buf.emit_a64(a64_enc_mov_reg(X10, a64_cache_reg(src_slot)))?
+                buf.emit_a64(a64_enc_mvn(W9, W10))?
+                buf.emit_a64(a64_enc_sxtw(X9, X9))?
                 let dst_acq = cache.acquire_slot(ins.a, TAG_INT, true, -1, -1)
                 if dst_acq.has_evict_spill {
                     a64_emit_spill_single(mut buf, dst_acq.slot_idx, dst_acq.evict_vreg, dst_acq.evict_tag)?
                 }
                 buf.emit_a64(a64_enc_mov_reg(a64_cache_reg(dst_acq.slot_idx), X9))?
+            } else if uop == UN_BIT_NOT {
+                let type_deopt = a64_register_deopt_stub(
+                    mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
+                    ABI_EXIT_DEOPT, ABI_DEOPT_TYPE_GUARD, false, Vec[CacheSpillOp].new(),
+                )
+                buf.emit_x64(x64_enc_load_mem(R10, Mem.at(RBX, (ins.b as i64) * SV_SIZE + SV_OFF_TAG), 1, false))?
+                buf.emit_x64(x64_enc_cmp_imm(R10, TAG_INT as i64))?
+                x64_emit_jcc(mut buf, X64Cond.Ne, type_deopt)?
+                buf.emit_x64(x64_enc_mov_rm(R8, Mem.at(RBX, (ins.b as i64) * SV_SIZE)))?
+                buf.emit_x64(x64_enc_not(R8, 32))?
+                buf.emit_x64(x64_enc_shl(R8, 32))?
+                buf.emit_x64(x64_enc_sar(R8, 32))?
+                buf.emit_x64(x64_enc_mov_ri64(R10, sv_scalar_meta_word(TAG_INT)))?
+                x64_emit_store_sv(mut buf, RBX, ins.a as i64, R10, R8)?
             } else if uop == UN_NOT {
                 if let Some(src_slot) = cache.find_int(ins.b) {
                     buf.emit_a64(a64_enc_cmp_imm(a64_cache_reg(src_slot), 0))?
@@ -588,13 +920,174 @@ pub fn emit_baseline_aarch64(
                 )
                 a64_emit_b(mut buf, fb_lbl)?
             }
+        } else if ins.op == OP_GET_PROP_IC {
+            let miss_lbl = a64_register_deopt_stub(
+                mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
+                ABI_EXIT_DEOPT, ABI_DEOPT_IC_MISS, false, cache.snapshot_dirty_spills(),
+            )
+            a64_emit_pic_prop_access(mut buf, mut cache, false, ins, miss_lbl)?
+            cache.invalidate_vreg(ins.a)
+        } else if ins.op == OP_SET_PROP_IC {
+            let miss_lbl = a64_register_deopt_stub(
+                mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
+                ABI_EXIT_DEOPT, ABI_DEOPT_IC_MISS, false, cache.snapshot_dirty_spills(),
+            )
+            a64_emit_pic_prop_access(mut buf, mut cache, true, ins, miss_lbl)?
         } else if ins.op == OP_BINARY {
             let bop = ins.imm as u16
+            let is_bitop = bop == BIN_BIT_AND || bop == BIN_BIT_OR || bop == BIN_BIT_XOR ||
+                bop == BIN_SHL || bop == BIN_SAR || bop == BIN_SHR
             let is_arith = bop == BIN_ADD || bop == BIN_SUB || bop == BIN_MUL || bop == BIN_DIV || bop == BIN_MOD
             let is_cmp = bop == BIN_LT || bop == BIN_LE || bop == BIN_GT || bop == BIN_GE ||
                 bop == BIN_EQ_STRICT || bop == BIN_NE_STRICT || bop == BIN_EQ_LOOSE || bop == BIN_NE_LOOSE
+            let supports_f64 = bop == BIN_ADD || bop == BIN_SUB || bop == BIN_MUL || bop == BIN_DIV ||
+                bop == BIN_LT || bop == BIN_LE || bop == BIN_GT || bop == BIN_GE ||
+                bop == BIN_EQ_STRICT || bop == BIN_NE_STRICT
 
-            if is_arith || is_cmp {
+            if is_bitop {
+                let type_deopt_lhs = a64_register_deopt_stub(
+                    mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
+                    ABI_EXIT_DEOPT, ABI_DEOPT_TYPE_GUARD, false, cache.snapshot_dirty_spills(),
+                )
+                let lhs_slot = a64_load_int_operand(mut buf, mut cache, ins.b, -1, type_deopt_lhs)?
+                let type_deopt_rhs = a64_register_deopt_stub(
+                    mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
+                    ABI_EXIT_DEOPT, ABI_DEOPT_TYPE_GUARD, false, cache.snapshot_dirty_spills(),
+                )
+                let rhs_slot = a64_load_int_operand(mut buf, mut cache, ins.c, lhs_slot, type_deopt_rhs)?
+                buf.emit_a64(a64_enc_mov_reg(X9, a64_cache_reg(lhs_slot)))?
+                buf.emit_a64(a64_enc_mov_reg(X10, a64_cache_reg(rhs_slot)))?
+                // 32-bit W-register ops enforce exact JS ToInt32 and `& 31` shift masking!
+                if bop == BIN_BIT_AND {
+                    buf.emit_a64(a64_enc_and(W9, W9, W10))?
+                    buf.emit_a64(a64_enc_sxtw(X9, X9))?
+                } else if bop == BIN_BIT_OR {
+                    buf.emit_a64(a64_enc_orr(W9, W9, W10))?
+                    buf.emit_a64(a64_enc_sxtw(X9, X9))?
+                } else if bop == BIN_BIT_XOR {
+                    buf.emit_a64(a64_enc_eor(W9, W9, W10))?
+                    buf.emit_a64(a64_enc_sxtw(X9, X9))?
+                } else if bop == BIN_SHL {
+                    buf.emit_a64(a64_enc_lsl(W9, W9, W10))?
+                    buf.emit_a64(a64_enc_sxtw(X9, X9))?
+                } else if bop == BIN_SAR {
+                    buf.emit_a64(a64_enc_asr(W9, W9, W10))?
+                    buf.emit_a64(a64_enc_sxtw(X9, X9))?
+                } else {
+                    // BIN_SHR (`>>>`): unsigned 32-bit right shift, zero-extended to i64 (0..=4294967295)!
+                    buf.emit_a64(a64_enc_lsr(W9, W9, W10))?
+                }
+                let dst_acq = cache.acquire_slot(ins.a, TAG_INT, true, -1, -1)
+                if dst_acq.has_evict_spill {
+                    a64_emit_spill_single(mut buf, dst_acq.slot_idx, dst_acq.evict_vreg, dst_acq.evict_tag)?
+                }
+                buf.emit_a64(a64_enc_mov_reg(a64_cache_reg(dst_acq.slot_idx), X9))?
+            } else if supports_f64 && (cache.find_int(ins.b) == None || cache.find_int(ins.c) == None) {
+                // Dual i32-fastpath + inline hardware f64 path (zero LocalRegCache divergence!).
+                let type_deopt = a64_register_deopt_stub(
+                    mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
+                    ABI_EXIT_DEOPT, ABI_DEOPT_TYPE_GUARD, false, cache.snapshot_dirty_spills(),
+                )
+                let f64_lbl = buf.new_label()
+                let done_lbl = buf.new_label()
+
+                // Load lhs into X10 (branching to f64_lbl if not TAG_INT).
+                if let Some(ls) = cache.find_int(ins.b) {
+                    buf.emit_a64(a64_enc_mov_reg(X10, a64_cache_reg(ls)))?
+                } else {
+                    a64_emit_load_sv_pair(mut buf, X20, ins.b as i64, X9, X10)?
+                    a64_emit_extract_tag(mut buf, X12, X9)?
+                    buf.emit_a64(a64_enc_cmp_imm(X12, TAG_INT as i64))?
+                    a64_emit_b_cond(mut buf, Cond.Ne, f64_lbl)?
+                }
+                // Load rhs into X11 (branching to f64_lbl if not TAG_INT).
+                if let Some(rs) = cache.find_int(ins.c) {
+                    buf.emit_a64(a64_enc_mov_reg(X11, a64_cache_reg(rs)))?
+                } else {
+                    a64_emit_load_sv_pair(mut buf, X20, ins.c as i64, X9, X11)?
+                    a64_emit_extract_tag(mut buf, X12, X9)?
+                    buf.emit_a64(a64_enc_cmp_imm(X12, TAG_INT as i64))?
+                    a64_emit_b_cond(mut buf, Cond.Ne, f64_lbl)?
+                }
+
+                if is_arith {
+                    let ovf_reason = if bop == BIN_DIV { ABI_DEOPT_DIV_NON_EXACT } else { ABI_DEOPT_INT32_OVERFLOW }
+                    let ovf_deopt = a64_register_deopt_stub(
+                        mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
+                        ABI_EXIT_DEOPT, ovf_reason, false, cache.snapshot_dirty_spills(),
+                    )
+                    if bop == BIN_ADD {
+                        buf.emit_a64(a64_enc_adds(X9, X10, X11))?
+                        a64_emit_b_cond(mut buf, Cond.Vs, ovf_deopt)?
+                        buf.emit_a64(a64_enc_sxtw(X12, X9))?
+                        buf.emit_a64(a64_enc_cmp(X9, X12))?
+                        a64_emit_b_cond(mut buf, Cond.Ne, ovf_deopt)?
+                    } else if bop == BIN_SUB {
+                        buf.emit_a64(a64_enc_subs(X9, X10, X11))?
+                        a64_emit_b_cond(mut buf, Cond.Vs, ovf_deopt)?
+                        buf.emit_a64(a64_enc_sxtw(X12, X9))?
+                        buf.emit_a64(a64_enc_cmp(X9, X12))?
+                        a64_emit_b_cond(mut buf, Cond.Ne, ovf_deopt)?
+                    } else if bop == BIN_MUL {
+                        buf.emit_a64(a64_enc_sxtw(X12, X10))?
+                        buf.emit_a64(a64_enc_cmp(X10, X12))?
+                        a64_emit_b_cond(mut buf, Cond.Ne, ovf_deopt)?
+                        buf.emit_a64(a64_enc_sxtw(X12, X11))?
+                        buf.emit_a64(a64_enc_cmp(X11, X12))?
+                        a64_emit_b_cond(mut buf, Cond.Ne, ovf_deopt)?
+                        buf.emit_a64(a64_enc_mul(X9, X10, X11))?
+                        buf.emit_a64(a64_enc_sxtw(X12, X9))?
+                        buf.emit_a64(a64_enc_cmp(X9, X12))?
+                        a64_emit_b_cond(mut buf, Cond.Ne, ovf_deopt)?
+                        let mul_nz = buf.new_label()
+                        a64_emit_cbnz(mut buf, X9, mul_nz)?
+                        buf.emit_a64(a64_enc_eor(X12, X10, X11))?
+                        buf.emit_a64(a64_enc_cmp_imm(X12, 0))?
+                        a64_emit_b_cond(mut buf, Cond.Lt, ovf_deopt)?
+                        buf.bind_label(mul_nz)?
+                    } else {
+                        // BIN_DIV (int32 exact path; non-exact or /0 deopts or falls to f64)
+                        a64_emit_cbz(mut buf, X11, ovf_deopt)?
+                        buf.emit_a64(a64_enc_sxtw(X12, X10))?
+                        buf.emit_a64(a64_enc_cmp(X10, X12))?
+                        a64_emit_b_cond(mut buf, Cond.Ne, ovf_deopt)?
+                        buf.emit_a64(a64_enc_sxtw(X12, X11))?
+                        buf.emit_a64(a64_enc_cmp(X11, X12))?
+                        a64_emit_b_cond(mut buf, Cond.Ne, ovf_deopt)?
+                        buf.emit_a64(a64_enc_sdiv(X9, X10, X11))?
+                        buf.emit_a64(a64_enc_msub(X12, X9, X11, X10))?
+                        a64_emit_cbnz(mut buf, X12, ovf_deopt)?
+                        buf.emit_a64(a64_enc_sxtw(X12, X9))?
+                        buf.emit_a64(a64_enc_cmp(X9, X12))?
+                        a64_emit_b_cond(mut buf, Cond.Ne, ovf_deopt)?
+                        let div_nz = buf.new_label()
+                        a64_emit_cbnz(mut buf, X9, div_nz)?
+                        buf.emit_a64(a64_enc_eor(X12, X10, X11))?
+                        buf.emit_a64(a64_enc_cmp_imm(X12, 0))?
+                        a64_emit_b_cond(mut buf, Cond.Lt, ovf_deopt)?
+                        buf.bind_label(div_nz)?
+                    }
+                    a64_emit_mov_imm64(mut buf, X14, sv_scalar_meta_word(TAG_INT))?
+                    a64_emit_store_sv_pair(mut buf, X20, ins.a as i64, X14, X9)?
+                } else {
+                    buf.emit_a64(a64_enc_cmp(X10, X11))?
+                    let cond = if bop == BIN_LT { Cond.Lt }
+                        else if bop == BIN_LE { Cond.Le }
+                        else if bop == BIN_GT { Cond.Gt }
+                        else if bop == BIN_GE { Cond.Ge }
+                        else if bop == BIN_EQ_STRICT || bop == BIN_EQ_LOOSE { Cond.Eq }
+                        else { Cond.Ne }
+                    buf.emit_a64(a64_enc_cset(X10, cond))?
+                    a64_emit_mov_imm64(mut buf, X9, sv_scalar_meta_word(TAG_BOOL))?
+                    a64_emit_store_sv_pair(mut buf, X20, ins.a as i64, X9, X10)?
+                }
+                a64_emit_b(mut buf, done_lbl)?
+
+                buf.bind_label(f64_lbl)?
+                a64_emit_f64_binary(mut buf, mut cache, bop, ins.a, ins.b, ins.c, type_deopt)?
+                buf.bind_label(done_lbl)?
+                cache.invalidate_vreg(ins.a)
+            } else if is_arith || is_cmp {
                 // Separate deopt stubs before LHS and after LHS so any dirty slot evicted
                 // during LHS acquisition is never re-spilled with LHS's value if RHS deopts.
                 let type_deopt_lhs = a64_register_deopt_stub(
@@ -792,20 +1285,37 @@ pub fn emit_baseline_aarch64(
             )
             a64_emit_load_sv_pair(mut buf, X20, ins.a as i64, X9, X10)?
             a64_emit_extract_tag(mut buf, X12, X9)?
-            // Fastpath tags 0..3: UNDEF(0)=false, NULL(1)=false, BOOL(2)=payload!=0, INT(3)=payload!=0.
-            // Any other tag (>=4: FLOAT/STRING/OBJECT/etc.) bails out cleanly to lang.is_truthy.
-            buf.emit_a64(a64_enc_cmp_imm(X12, TAG_INT as i64))?
-            a64_emit_b_cond(mut buf, Cond.Gt, type_deopt)?
-
             let taken_lbl = buf.new_label()
             let fallthrough_lbl = buf.new_label()
+            let check_f64_lbl = buf.new_label()
 
-            // For tags 0 (UNDEF) and 1 (NULL), payload is always 0, so payload == 0 => falsy for all 0..3!
+            // Fastpath tags 0..3: UNDEF(0)=false, NULL(1)=false, BOOL(2)=payload!=0, INT(3)=payload!=0.
+            // Tag 4 (TAG_FLOAT): NaN or ±0.0 => falsy, else truthy!
+            buf.emit_a64(a64_enc_cmp_imm(X12, TAG_INT as i64))?
+            a64_emit_b_cond(mut buf, Cond.Gt, check_f64_lbl)?
+
             if ins.op == OP_JUMP_IF_FALSE {
                 a64_emit_cbz(mut buf, X10, taken_lbl)?
                 a64_emit_b(mut buf, fallthrough_lbl)?
             } else {
                 a64_emit_cbnz(mut buf, X10, taken_lbl)?
+                a64_emit_b(mut buf, fallthrough_lbl)?
+            }
+
+            buf.bind_label(check_f64_lbl)?
+            buf.emit_a64(a64_enc_cmp_imm(X12, TAG_FLOAT as i64))?
+            a64_emit_b_cond(mut buf, Cond.Ne, type_deopt)?
+            buf.emit_a64(a64_enc_fmov_gp_to_fp(V0, X10, true))?
+            buf.emit_a64(a64_enc_fcmp_zero(V0))?
+            if ins.op == OP_JUMP_IF_FALSE {
+                // Falsy if NaN (Vs) or ±0.0 (Eq).
+                a64_emit_b_cond(mut buf, Cond.Vs, taken_lbl)?
+                a64_emit_b_cond(mut buf, Cond.Eq, taken_lbl)?
+                a64_emit_b(mut buf, fallthrough_lbl)?
+            } else {
+                // Truthy if !NaN && != 0.0.
+                a64_emit_b_cond(mut buf, Cond.Vs, fallthrough_lbl)?
+                a64_emit_b_cond(mut buf, Cond.Ne, taken_lbl)?
                 a64_emit_b(mut buf, fallthrough_lbl)?
             }
 
@@ -944,6 +1454,226 @@ fn x64_emit_load_sv(mut buf: IsaCodeBuf, base: Gpr64, idx: i64, meta: Gpr64, pay
     let off = idx * SV_SIZE
     buf.emit_x64(x64_enc_mov_rm(pay, Mem.at(base, off)))?
     return buf.emit_x64(x64_enc_mov_rm(meta, Mem.at(base, off + 8)))
+}
+
+fn x64_emit_load_num_to_fp(
+    mut buf: IsaCodeBuf,
+    vreg: u16,
+    dst_xmm: Xmm,
+    type_deopt: IsaLabel,
+) -> Result[void, IsaError] {
+    let off = (vreg as i64) * SV_SIZE
+    buf.emit_x64(x64_enc_load_mem(R10, Mem.at(RBX, off + SV_OFF_TAG), 1, false))?
+    buf.emit_x64(x64_enc_mov_rm(RAX, Mem.at(RBX, off)))?
+    let is_f64_lbl = buf.new_label()
+    let done_lbl = buf.new_label()
+    buf.emit_x64(x64_enc_cmp_imm(R10, TAG_FLOAT as i64))?
+    x64_emit_jcc(mut buf, X64Cond.E, is_f64_lbl)?
+    buf.emit_x64(x64_enc_cmp_imm(R10, TAG_INT as i64))?
+    x64_emit_jcc(mut buf, X64Cond.Ne, type_deopt)?
+    buf.emit_x64(x64_enc_cvtsi2sd(dst_xmm, RAX))?
+    x64_emit_jmp(mut buf, done_lbl)?
+    buf.bind_label(is_f64_lbl)?
+    buf.emit_x64(x64_enc_movq_xmm_r64(dst_xmm, RAX))?
+    buf.bind_label(done_lbl)?
+    return Ok(void)
+}
+
+fn x64_emit_f64_binary(
+    mut buf: IsaCodeBuf,
+    bop: u16,
+    dst_reg: u16,
+    lhs_reg: u16,
+    rhs_reg: u16,
+    type_deopt: IsaLabel,
+) -> Result[void, IsaError] {
+    x64_emit_load_num_to_fp(mut buf, lhs_reg, XMM0, type_deopt)?
+    x64_emit_load_num_to_fp(mut buf, rhs_reg, XMM1, type_deopt)?
+    if bop == BIN_ADD || bop == BIN_SUB || bop == BIN_MUL || bop == BIN_DIV {
+        if bop == BIN_ADD {
+            buf.emit_x64(x64_enc_addsd(XMM0, XMM1))?
+        } else if bop == BIN_SUB {
+            buf.emit_x64(x64_enc_subsd(XMM0, XMM1))?
+        } else if bop == BIN_MUL {
+            buf.emit_x64(x64_enc_mulsd(XMM0, XMM1))?
+        } else {
+            buf.emit_x64(x64_enc_divsd(XMM0, XMM1))?
+        }
+        buf.emit_x64(x64_enc_movq_r64_xmm(R8, XMM0))?
+        buf.emit_x64(x64_enc_mov_ri64(R10, sv_scalar_meta_word(TAG_FLOAT)))?
+        return x64_emit_store_sv(mut buf, RBX, dst_reg as i64, R10, R8)
+    }
+    // IEEE-754 comparison via UCOMISD with exact NaN parity handling!
+    let nan_lbl = buf.new_label()
+    let store_lbl = buf.new_label()
+    buf.emit_x64(x64_enc_mov_ri64(RAX, 0))?
+    buf.emit_x64(x64_enc_ucomisd(XMM0, XMM1))?
+    x64_emit_jcc(mut buf, X64Cond.P, nan_lbl)?
+    let cc = if bop == BIN_LT { X64Cond.B }
+        else if bop == BIN_LE { X64Cond.Be }
+        else if bop == BIN_GT { X64Cond.A }
+        else if bop == BIN_GE { X64Cond.Ae }
+        else if bop == BIN_EQ_STRICT || bop == BIN_EQ_LOOSE { X64Cond.E }
+        else { X64Cond.Ne }
+    buf.emit_x64(x64_enc_setcc(cc, RAX))?
+    x64_emit_jmp(mut buf, store_lbl)?
+    buf.bind_label(nan_lbl)?
+    if bop == BIN_NE_STRICT || bop == BIN_NE_LOOSE {
+        buf.emit_x64(x64_enc_mov_ri64(RAX, 1))?
+    }
+    buf.bind_label(store_lbl)?
+    buf.emit_x64(x64_enc_mov_ri64(R10, sv_scalar_meta_word(TAG_BOOL)))?
+    return x64_emit_store_sv(mut buf, RBX, dst_reg as i64, R10, RAX)
+}
+
+fn x64_emit_pic_prop_access(
+    mut buf: IsaCodeBuf,
+    is_store: bool,
+    ins: Instr,
+    miss_lbl: IsaLabel,
+) -> Result[void, IsaError] {
+    if ins.c == 65535 {
+        return x64_emit_jmp(mut buf, miss_lbl)
+    }
+    // Load ic_ptr (R11) and hdesc_ptr (RDI) from JitFrameCtx (RBP).
+    // Scratch available on x86_64: RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11.
+    buf.emit_x64(x64_enc_mov_rm(R11, Mem.at(RBP, CTX_OFF_IC_PTR)))?
+    buf.emit_x64(x64_enc_test(R11, R11))?
+    x64_emit_jcc(mut buf, X64Cond.E, miss_lbl)?
+    buf.emit_x64(x64_enc_mov_rm(RDI, Mem.at(RBP, CTX_OFF_REALM_PTR)))?
+    buf.emit_x64(x64_enc_test(RDI, RDI))?
+    x64_emit_jcc(mut buf, X64Cond.E, miss_lbl)?
+
+    // Bounds check ins.c < hdesc.ic_len.
+    buf.emit_x64(x64_enc_mov_rm(RAX, Mem.at(RDI, HDESC_OFF_IC_LEN)))?
+    buf.emit_x64(x64_enc_mov_ri64(RCX, ins.c as i64))?
+    buf.emit_x64(x64_enc_cmp(RCX, RAX))?
+    x64_emit_jcc(mut buf, X64Cond.Ge, miss_lbl)?
+
+    let recv_reg = if is_store { ins.a } else { ins.b }
+    let recv_off = (recv_reg as i64) * SV_SIZE
+    buf.emit_x64(x64_enc_load_mem(R10, Mem.at(RBX, recv_off + SV_OFF_TAG), 1, false))?
+    buf.emit_x64(x64_enc_cmp_imm(R10, TAG_OBJECT as i64))?
+    x64_emit_jcc(mut buf, X64Cond.Ne, miss_lbl)?
+
+    // Load oid (u32 at recv_off + 8) into R8 & bounds check.
+    buf.emit_x64(x64_enc_load_mem(R8, Mem.at(RBX, recv_off + 8), 4, false))?
+    buf.emit_x64(x64_enc_mov_rm(RAX, Mem.at(RDI, HDESC_OFF_OBJECTS_LEN)))?
+    buf.emit_x64(x64_enc_cmp(R8, RAX))?
+    x64_emit_jcc(mut buf, X64Cond.Ae, miss_lbl)?
+
+    // obj_ptr (R8) = objects_ptr + oid * obj_stride.
+    buf.emit_x64(x64_enc_mov_rm(RAX, Mem.at(RDI, HDESC_OFF_OBJ_STRIDE)))?
+    buf.emit_x64(x64_enc_imul(R8, RAX))?
+    buf.emit_x64(x64_enc_mov_rm(RAX, Mem.at(RDI, HDESC_OFF_OBJECTS_PTR)))?
+    buf.emit_x64(x64_enc_add(R8, RAX))?
+
+    // Guard obj.alive != 0.
+    buf.emit_x64(x64_enc_mov_rm(RAX, Mem.at(RDI, HDESC_OFF_OFF_ALIVE)))?
+    buf.emit_x64(x64_enc_add(RAX, R8))?
+    buf.emit_x64(x64_enc_load_mem(RCX, Mem.at(RAX, 0), 1, false))?
+    buf.emit_x64(x64_enc_test(RCX, RCX))?
+    x64_emit_jcc(mut buf, X64Cond.E, miss_lbl)?
+
+    // Guard exotic_kind (+ frozen/assumptions for store).
+    buf.emit_x64(x64_enc_mov_rm(RAX, Mem.at(RDI, HDESC_OFF_OFF_EXOTIC_KIND)))?
+    buf.emit_x64(x64_enc_add(RAX, R8))?
+    buf.emit_x64(x64_enc_load_mem(RCX, Mem.at(RAX, 0), 2, false))?
+    if is_store {
+        buf.emit_x64(x64_enc_test(RCX, RCX))?
+        x64_emit_jcc(mut buf, X64Cond.Ne, miss_lbl)?
+        buf.emit_x64(x64_enc_mov_rm(RAX, Mem.at(RDI, HDESC_OFF_OFF_FLAGS)))?
+        buf.emit_x64(x64_enc_add(RAX, R8))?
+        buf.emit_x64(x64_enc_load_mem(RCX, Mem.at(RAX, 0), 2, false))?
+        buf.emit_x64(x64_enc_test_imm(RCX, OBJ_FROZEN as i64))?
+        x64_emit_jcc(mut buf, X64Cond.Ne, miss_lbl)?
+        buf.emit_x64(x64_enc_mov_rm(RCX, Mem.at(RDI, HDESC_OFF_STORE_GUARD_FLAGS)))?
+        buf.emit_x64(x64_enc_test_imm(RCX, 2))?
+        x64_emit_jcc(mut buf, X64Cond.Ne, miss_lbl)?
+    } else {
+        buf.emit_x64(x64_enc_cmp_imm(RCX, EXOTIC_ARRAY as i64))?
+        x64_emit_jcc(mut buf, X64Cond.G, miss_lbl)?
+    }
+
+    // Load obj.shape_id (u32) into R9.
+    buf.emit_x64(x64_enc_mov_rm(RAX, Mem.at(RDI, HDESC_OFF_OFF_SHAPE_ID)))?
+    buf.emit_x64(x64_enc_add(RAX, R8))?
+    buf.emit_x64(x64_enc_load_mem(R9, Mem.at(RAX, 0), 4, false))?
+
+    // pic_ptr (R11) = ic_ptr + ins.c * SHAPE_PIC_SIZE.
+    let pic_off = (ins.c as i64) * SHAPE_PIC_SIZE
+    if pic_off > 0 {
+        buf.emit_x64(x64_enc_mov_ri64(RAX, pic_off))?
+        buf.emit_x64(x64_enc_add(R11, RAX))?
+    }
+    buf.emit_x64(x64_enc_load_mem(RAX, Mem.at(R11, SHAPE_PIC_OFF_STATE), 1, false))?
+    buf.emit_x64(x64_enc_cmp_imm(RAX, PIC_STATE_MONO as i64))?
+    x64_emit_jcc(mut buf, X64Cond.L, miss_lbl)?
+    buf.emit_x64(x64_enc_cmp_imm(RAX, PIC_STATE_POLY as i64))?
+    x64_emit_jcc(mut buf, X64Cond.G, miss_lbl)?
+    buf.emit_x64(x64_enc_load_mem(R10, Mem.at(R11, SHAPE_PIC_OFF_COUNT), 1, false))?
+    buf.emit_x64(x64_enc_test(R10, R10))?
+    x64_emit_jcc(mut buf, X64Cond.E, miss_lbl)?
+
+    // Inline 4-way PIC probe (e0..e3); on hit, RCX holds slot index.
+    let hit_lbl = buf.new_label()
+    let entry_offs = [SHAPE_PIC_OFF_E0, SHAPE_PIC_OFF_E1, SHAPE_PIC_OFF_E2, SHAPE_PIC_OFF_E3]
+    let mut k: i64 = 0
+    while k < 4 {
+        let eoff = entry_offs[k]
+        let next_lbl = if k == 3 { miss_lbl } else { buf.new_label() }
+        if k > 0 {
+            buf.emit_x64(x64_enc_cmp_imm(R10, k + 1))?
+            x64_emit_jcc(mut buf, X64Cond.L, miss_lbl)?
+        }
+        buf.emit_x64(x64_enc_load_mem(RAX, Mem.at(R11, eoff + PIC_ENTRY_OFF_SHAPE_ID), 4, false))?
+        buf.emit_x64(x64_enc_cmp(R9, RAX))?
+        x64_emit_jcc(mut buf, X64Cond.Ne, next_lbl)?
+        buf.emit_x64(x64_enc_load_mem(RAX, Mem.at(R11, eoff + PIC_ENTRY_OFF_KIND), 1, false))?
+        buf.emit_x64(x64_enc_test(RAX, RAX))?
+        x64_emit_jcc(mut buf, X64Cond.Ne, next_lbl)?
+        if is_store {
+            buf.emit_x64(x64_enc_load_mem(RAX, Mem.at(R11, eoff + PIC_ENTRY_OFF_ATTRS), 1, false))?
+            buf.emit_x64(x64_enc_test_imm(RAX, PROP_WRITABLE as i64))?
+            x64_emit_jcc(mut buf, X64Cond.E, miss_lbl)?
+        }
+        buf.emit_x64(x64_enc_load_mem(RCX, Mem.at(R11, eoff + PIC_ENTRY_OFF_SLOT), 4, false))?
+        x64_emit_jmp(mut buf, hit_lbl)?
+        if k < 3 {
+            buf.bind_label(next_lbl)?
+        }
+        k += 1
+    }
+
+    // PIC hit! Bounds check slot < obj.slots.len, compute slot_addr (RSI).
+    buf.bind_label(hit_lbl)?
+    buf.emit_x64(x64_enc_mov_rm(RAX, Mem.at(RDI, HDESC_OFF_OFF_SLOTS_LEN)))?
+    buf.emit_x64(x64_enc_add(RAX, R8))?
+    buf.emit_x64(x64_enc_mov_rm(RAX, Mem.at(RAX, 0)))?
+    buf.emit_x64(x64_enc_cmp(RCX, RAX))?
+    x64_emit_jcc(mut buf, X64Cond.Ae, miss_lbl)?
+
+    buf.emit_x64(x64_enc_mov_rm(RSI, Mem.at(RDI, HDESC_OFF_OFF_SLOTS_PTR)))?
+    buf.emit_x64(x64_enc_add(RSI, R8))?
+    buf.emit_x64(x64_enc_mov_rm(RSI, Mem.at(RSI, 0)))?
+    buf.emit_x64(x64_enc_shl(RCX, 4))?
+    buf.emit_x64(x64_enc_add(RSI, RCX))?
+
+    if !is_store {
+        x64_emit_load_sv(mut buf, RSI, 0, R8, R9)?
+        return x64_emit_store_sv(mut buf, RBX, ins.a as i64, R8, R9)
+    }
+    // Store: check minor GC write barrier guard on non-primitive values.
+    let do_store_lbl = buf.new_label()
+    buf.emit_x64(x64_enc_mov_rm(RAX, Mem.at(RDI, HDESC_OFF_STORE_GUARD_FLAGS)))?
+    buf.emit_x64(x64_enc_test_imm(RAX, 1))?
+    x64_emit_jcc(mut buf, X64Cond.E, do_store_lbl)?
+    buf.emit_x64(x64_enc_load_mem(R10, Mem.at(RBX, (ins.b as i64) * SV_SIZE + SV_OFF_TAG), 1, false))?
+    buf.emit_x64(x64_enc_cmp_imm(R10, TAG_FLOAT as i64))?
+    x64_emit_jcc(mut buf, X64Cond.G, miss_lbl)?
+    buf.bind_label(do_store_lbl)?
+    x64_emit_load_sv(mut buf, RBX, ins.b as i64, R8, R9)?
+    return x64_emit_store_sv(mut buf, RSI, 0, R8, R9)
 }
 
 fn x64_emit_fuel_and_interrupt(
@@ -1139,6 +1869,20 @@ pub fn emit_baseline_x86_64(
                 x64_emit_jcc(mut buf, X64Cond.G, ovf_deopt)?
                 buf.emit_x64(x64_enc_mov_ri64(R10, sv_scalar_meta_word(TAG_INT)))?
                 x64_emit_store_sv(mut buf, RBX, ins.a as i64, R10, R8)?
+            } else if uop == UN_BIT_NOT {
+                let type_deopt = a64_register_deopt_stub(
+                    mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
+                    ABI_EXIT_DEOPT, ABI_DEOPT_TYPE_GUARD, false, Vec[CacheSpillOp].new(),
+                )
+                buf.emit_x64(x64_enc_load_mem(R10, Mem.at(RBX, (ins.b as i64) * SV_SIZE + SV_OFF_TAG), 1, false))?
+                buf.emit_x64(x64_enc_cmp_imm(R10, TAG_INT as i64))?
+                x64_emit_jcc(mut buf, X64Cond.Ne, type_deopt)?
+                buf.emit_x64(x64_enc_mov_rm(R8, Mem.at(RBX, (ins.b as i64) * SV_SIZE)))?
+                buf.emit_x64(x64_enc_not(R8, 32))?
+                buf.emit_x64(x64_enc_shl(R8, 32))?
+                buf.emit_x64(x64_enc_sar(R8, 32))?
+                buf.emit_x64(x64_enc_mov_ri64(R10, sv_scalar_meta_word(TAG_INT)))?
+                x64_emit_store_sv(mut buf, RBX, ins.a as i64, R10, R8)?
             } else if uop == UN_NOT {
                 let type_deopt = a64_register_deopt_stub(
                     mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
@@ -1160,12 +1904,29 @@ pub fn emit_baseline_x86_64(
                 )
                 x64_emit_jmp(mut buf, fb_lbl)?
             }
+        } else if ins.op == OP_GET_PROP_IC {
+            let miss_lbl = a64_register_deopt_stub(
+                mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
+                ABI_EXIT_DEOPT, ABI_DEOPT_IC_MISS, false, Vec[CacheSpillOp].new(),
+            )
+            x64_emit_pic_prop_access(mut buf, false, ins, miss_lbl)?
+        } else if ins.op == OP_SET_PROP_IC {
+            let miss_lbl = a64_register_deopt_stub(
+                mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
+                ABI_EXIT_DEOPT, ABI_DEOPT_IC_MISS, false, Vec[CacheSpillOp].new(),
+            )
+            x64_emit_pic_prop_access(mut buf, true, ins, miss_lbl)?
         } else if ins.op == OP_BINARY {
             let bop = ins.imm as u16
+            let is_bitop = bop == BIN_BIT_AND || bop == BIN_BIT_OR || bop == BIN_BIT_XOR ||
+                bop == BIN_SHL || bop == BIN_SAR || bop == BIN_SHR
+            let supports_f64 = bop == BIN_ADD || bop == BIN_SUB || bop == BIN_MUL || bop == BIN_DIV ||
+                bop == BIN_LT || bop == BIN_LE || bop == BIN_GT || bop == BIN_GE ||
+                bop == BIN_EQ_STRICT || bop == BIN_NE_STRICT
             let supported = bop == BIN_ADD || bop == BIN_SUB || bop == BIN_MUL ||
                 bop == BIN_LT || bop == BIN_LE || bop == BIN_GT || bop == BIN_GE ||
                 bop == BIN_EQ_STRICT || bop == BIN_NE_STRICT || bop == BIN_EQ_LOOSE || bop == BIN_NE_LOOSE
-            if supported {
+            if is_bitop {
                 let type_deopt = a64_register_deopt_stub(
                     mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
                     ABI_EXIT_DEOPT, ABI_DEOPT_TYPE_GUARD, false, Vec[CacheSpillOp].new(),
@@ -1176,6 +1937,58 @@ pub fn emit_baseline_x86_64(
                 buf.emit_x64(x64_enc_load_mem(R11, Mem.at(RBX, (ins.c as i64) * SV_SIZE + SV_OFF_TAG), 1, false))?
                 buf.emit_x64(x64_enc_cmp_imm(R11, TAG_INT as i64))?
                 x64_emit_jcc(mut buf, X64Cond.Ne, type_deopt)?
+                buf.emit_x64(x64_enc_mov_rm(R8, Mem.at(RBX, (ins.b as i64) * SV_SIZE)))?
+                buf.emit_x64(x64_enc_mov_rm(R9, Mem.at(RBX, (ins.c as i64) * SV_SIZE)))?
+                let r9d = Gpr32 { raw: 9 }
+                if bop == BIN_BIT_AND {
+                    buf.emit_x64(x64_enc_and(R8D, r9d))?
+                    buf.emit_x64(x64_enc_shl(R8, 32))?
+                    buf.emit_x64(x64_enc_sar(R8, 32))?
+                } else if bop == BIN_BIT_OR {
+                    buf.emit_x64(x64_enc_or(R8D, r9d))?
+                    buf.emit_x64(x64_enc_shl(R8, 32))?
+                    buf.emit_x64(x64_enc_sar(R8, 32))?
+                } else if bop == BIN_BIT_XOR {
+                    buf.emit_x64(x64_enc_xor(R8D, r9d))?
+                    buf.emit_x64(x64_enc_shl(R8, 32))?
+                    buf.emit_x64(x64_enc_sar(R8, 32))?
+                } else {
+                    buf.emit_x64(x64_enc_mov_rr(RCX, R9))?
+                    buf.emit_x64(x64_enc_and_imm(RCX, 31))?
+                    if bop == BIN_SHL {
+                        buf.emit_x64(x64_enc_shl_cl(R8D))?
+                        buf.emit_x64(x64_enc_shl(R8, 32))?
+                        buf.emit_x64(x64_enc_sar(R8, 32))?
+                    } else if bop == BIN_SAR {
+                        buf.emit_x64(x64_enc_sar_cl(R8D))?
+                        buf.emit_x64(x64_enc_shl(R8, 32))?
+                        buf.emit_x64(x64_enc_sar(R8, 32))?
+                    } else {
+                        // BIN_SHR (`>>>`): 32-bit shr zero-extends to 64-bit R8!
+                        buf.emit_x64(x64_enc_shr_cl(R8D))?
+                    }
+                }
+                buf.emit_x64(x64_enc_mov_ri64(R10, sv_scalar_meta_word(TAG_INT)))?
+                x64_emit_store_sv(mut buf, RBX, ins.a as i64, R10, R8)?
+            } else if bop == BIN_DIV {
+                let type_deopt = a64_register_deopt_stub(
+                    mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
+                    ABI_EXIT_DEOPT, ABI_DEOPT_TYPE_GUARD, false, Vec[CacheSpillOp].new(),
+                )
+                x64_emit_f64_binary(mut buf, bop, ins.a, ins.b, ins.c, type_deopt)?
+            } else if supported {
+                let type_deopt = a64_register_deopt_stub(
+                    mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
+                    ABI_EXIT_DEOPT, ABI_DEOPT_TYPE_GUARD, false, Vec[CacheSpillOp].new(),
+                )
+                let f64_lbl = if supports_f64 { buf.new_label() } else { type_deopt }
+                let done_lbl = buf.new_label()
+                buf.emit_x64(x64_enc_load_mem(R10, Mem.at(RBX, (ins.b as i64) * SV_SIZE + SV_OFF_TAG), 1, false))?
+                buf.emit_x64(x64_enc_cmp_imm(R10, TAG_INT as i64))?
+                x64_emit_jcc(mut buf, X64Cond.Ne, f64_lbl)?
+                buf.emit_x64(x64_enc_load_mem(R11, Mem.at(RBX, (ins.c as i64) * SV_SIZE + SV_OFF_TAG), 1, false))?
+                buf.emit_x64(x64_enc_cmp_imm(R11, TAG_INT as i64))?
+                x64_emit_jcc(mut buf, X64Cond.Ne, f64_lbl)?
                 buf.emit_x64(x64_enc_mov_rm(R8, Mem.at(RBX, (ins.b as i64) * SV_SIZE)))?
                 buf.emit_x64(x64_enc_mov_rm(R9, Mem.at(RBX, (ins.c as i64) * SV_SIZE)))?
 
@@ -1228,6 +2041,12 @@ pub fn emit_baseline_x86_64(
                     buf.emit_x64(x64_enc_mov_ri64(R10, sv_scalar_meta_word(TAG_BOOL)))?
                     x64_emit_store_sv(mut buf, RBX, ins.a as i64, R10, RAX)?
                 }
+                if supports_f64 {
+                    x64_emit_jmp(mut buf, done_lbl)?
+                    buf.bind_label(f64_lbl)?
+                    x64_emit_f64_binary(mut buf, bop, ins.a, ins.b, ins.c, type_deopt)?
+                }
+                buf.bind_label(done_lbl)?
             } else {
                 let fb_lbl = a64_register_deopt_stub(
                     mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,

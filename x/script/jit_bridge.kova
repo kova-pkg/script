@@ -14,6 +14,7 @@ package x.script
 import code_cache
 import deopt
 import feedback
+import heap
 import opcode
 import osr
 import runtime_contract
@@ -110,6 +111,11 @@ pub struct JitMetrics {
     pub t1_interrupt_exits: i64,
     pub t1_fallback_exits: i64,
     pub t2_compiles: i64,
+    pub t2_native_compiles: i64,
+    pub t2_native_entries: i64,
+    pub t2_deopts: i64,
+    pub t2_guards_eliminated: i64,
+    pub t2_guard_certs: i64,
     pub t2_pea_scalar_replaced: i64,
     pub t2_hot_allocs: i64,
     pub t2_code_bytes: i64,
@@ -131,6 +137,11 @@ impl JitMetrics {
             t1_interrupt_exits: 0,
             t1_fallback_exits: 0,
             t2_compiles: 0,
+            t2_native_compiles: 0,
+            t2_native_entries: 0,
+            t2_deopts: 0,
+            t2_guards_eliminated: 0,
+            t2_guard_certs: 0,
             t2_pea_scalar_replaced: 0,
             t2_hot_allocs: 0,
             t2_code_bytes: 0,
@@ -148,6 +159,8 @@ pub struct JitT2Summary {
     pub pea_scalar_replaced: i64,
     pub hot_allocs: i64,
     pub code_bytes: i64,
+    pub guards_eliminated: i64,
+    pub guard_certs: i64,
 }
 
 impl JitT2Summary {
@@ -159,6 +172,8 @@ impl JitT2Summary {
             pea_scalar_replaced: 0,
             hot_allocs: 0,
             code_bytes: 0,
+            guards_eliminated: 0,
+            guard_certs: 0,
         }
     }
 }
@@ -168,6 +183,7 @@ pub type JitCanCompileFuncFn = @no_suspend fn(CompiledFunc, []ScriptValue) -> bo
 pub type JitCanCompileOsrFn = @no_suspend fn(CompiledFunc, []ScriptValue, i64, i64) -> bool
 pub type JitCompileT1Fn = @no_suspend fn(CompiledFunc, u32, []ScriptValue, u64, i64, bool) -> Option[CodeImage]
 pub type JitCompileT2Fn = @no_suspend fn(CompiledFunc, []ScriptValue, u32, []ArithFeedback, []PropFeedback) -> JitT2Summary
+pub type JitCompileT2NativeFn = @no_suspend fn(CompiledFunc, []ScriptValue, u32, u64, []ArithFeedback, []PropFeedback) -> Option[CodeImage]
 
 /// Zero-allocation stateless compiler hook table installed by `x.script.jit.engine`.
 @derive(BitwiseCopy)
@@ -177,6 +193,7 @@ pub struct JitCompilerHooks {
     pub can_compile_t1_osr: JitCanCompileOsrFn,
     pub compile_t1: JitCompileT1Fn,
     pub compile_t2_analyze: JitCompileT2Fn,
+    pub compile_t2_native: JitCompileT2NativeFn,
 }
 
 // ============================================================================
@@ -684,11 +701,152 @@ impl Drop for WxExecPool {
 // SharedJitStore: Shared CodeCache + Lazy W^X Pool + Telemetry (Multi-Realm)
 // ============================================================================
 
+@repr(.c)
+@derive(BitwiseCopy)
+pub struct BridgeHeapLayout {
+    pub valid: bool,
+    pub obj_stride: i64,
+    pub off_alive: i64,
+    pub off_flags: i64,
+    pub off_shape_id: i64,
+    pub off_exotic_kind: i64,
+    pub off_slots_ptr: i64,
+    pub off_slots_len: i64,
+}
+
+impl BridgeHeapLayout {
+    @no_suspend
+    pub fn unprobed() -> BridgeHeapLayout {
+        return BridgeHeapLayout {
+            valid: false,
+            obj_stride: 0,
+            off_alive: 0,
+            off_flags: 0,
+            off_shape_id: 0,
+            off_exotic_kind: 0,
+            off_slots_ptr: 0,
+            off_slots_len: 0,
+        }
+    }
+}
+
+/// Exact `@repr(.c)` mirror of `JitHeapDesc` passed to native JIT code via `realm_ptr`.
+@repr(.c)
+@derive(BitwiseCopy)
+pub struct BridgeHeapDesc {
+    pub objects_ptr: u64,
+    pub objects_len: i64,
+    pub obj_stride: i64,
+    pub off_alive: i64,
+    pub off_flags: i64,
+    pub off_shape_id: i64,
+    pub off_exotic_kind: i64,
+    pub off_slots_ptr: i64,
+    pub off_slots_len: i64,
+    pub store_guard_flags: i64,
+    pub ic_len: i64,
+}
+
+/// Dynamically probe and verify `HeapObject` + `Vec[ScriptValue]` field offsets
+/// once per `SharedJitStore` (100% immune to compiler field reordering!).
+pub fn probe_heap_object_layout() -> BridgeHeapLayout {
+    let mut objs = Vec[HeapObject].with_capacity(2)
+    let mut s0 = Vec[ScriptValue].with_capacity(4)
+    s0.push(ScriptValue.from_i64(777111))
+    s0.push(ScriptValue.from_i64(888222))
+    objs.push(HeapObject {
+        alive: 0x5a,
+        gc_mark: 0,
+        flags: 0x1234,
+        shape_id: 0x23456789,
+        exotic_kind: 0x4321,
+        exotic_idx: 0,
+        slots: move s0,
+        accessors: Vec[AccessorPair].new(),
+        elements: Vec[ScriptValue].new(),
+        private_keys: Vec[u32].new(),
+        private_vals: Vec[ScriptValue].new(),
+    })
+    objs.push(HeapObject {
+        alive: 1,
+        gc_mark: 0,
+        flags: 0,
+        shape_id: 1,
+        exotic_kind: 0,
+        exotic_idx: 0,
+        slots: Vec[ScriptValue].new(),
+        accessors: Vec[AccessorPair].new(),
+        elements: Vec[ScriptValue].new(),
+        private_keys: Vec[u32].new(),
+        private_vals: Vec[ScriptValue].new(),
+    })
+    let p0 = unsafe { builtin.addr(&objs.as_slice()[0]) } as i64
+    let p1 = unsafe { builtin.addr(&objs.as_slice()[1]) } as i64
+    let stride = p1 - p0
+    if stride <= 0 {
+        return BridgeHeapLayout.unprobed()
+    }
+    let off_alive = (unsafe { builtin.addr(&objs.as_slice()[0].alive) } as i64) - p0
+    let off_flags = (unsafe { builtin.addr(&objs.as_slice()[0].flags) } as i64) - p0
+    let off_shape_id = (unsafe { builtin.addr(&objs.as_slice()[0].shape_id) } as i64) - p0
+    let off_exotic_kind = (unsafe { builtin.addr(&objs.as_slice()[0].exotic_kind) } as i64) - p0
+
+    let slots_base = unsafe { builtin.addr(&objs.as_slice()[0].slots) } as i64
+    let slots_data = builtin.lossy_to[u64](unsafe { builtin.addr(objs.as_slice()[0].slots.as_slice().as_ptr()) })
+    let mut off_slots_ptr: i64 = -1
+    let mut off_slots_len: i64 = -1
+    let mut wi: i64 = 0
+    while wi < 4 {
+        let w = unsafe { ptr_load[u64](slots_base + wi * 8, 0) }
+        if w == slots_data {
+            off_slots_ptr = (slots_base - p0) + wi * 8
+        }
+        wi += 1
+    }
+    // Mutate len from 2 -> 3 to unambiguously identify the `len` word (distinct from cap=4).
+    objs.as_mut_slice()[0].slots.push(ScriptValue.from_i64(999333))
+    let slots_base2 = unsafe { builtin.addr(&objs.as_slice()[0].slots) } as i64
+    wi = 0
+    while wi < 4 {
+        let w = unsafe { ptr_load[i64](slots_base2 + wi * 8, 0) }
+        if w == 3 {
+            off_slots_len = (slots_base2 - p0) + wi * 8
+        }
+        wi += 1
+    }
+    if off_slots_ptr < 0 || off_slots_len < 0 {
+        return BridgeHeapLayout.unprobed()
+    }
+    // Cross-verify every probed offset via raw ptr_load!
+    if unsafe { ptr_load[u8](p0 + off_alive, 0) } != 0x5a { return BridgeHeapLayout.unprobed() }
+    if unsafe { ptr_load[u16](p0 + off_flags, 0) } != 0x1234 { return BridgeHeapLayout.unprobed() }
+    if unsafe { ptr_load[u32](p0 + off_shape_id, 0) } != 0x23456789 { return BridgeHeapLayout.unprobed() }
+    if unsafe { ptr_load[u16](p0 + off_exotic_kind, 0) } != 0x4321 { return BridgeHeapLayout.unprobed() }
+    let loaded_ptr = unsafe { ptr_load[u64](p0 + off_slots_ptr, 0) }
+    let loaded_len = unsafe { ptr_load[i64](p0 + off_slots_len, 0) }
+    if loaded_ptr != slots_data || loaded_len != 3 { return BridgeHeapLayout.unprobed() }
+    if unsafe { ptr_load[i64](builtin.lossy_to[i64](loaded_ptr) + 16, 0) } != 888222 {
+        return BridgeHeapLayout.unprobed()
+    }
+    return BridgeHeapLayout {
+        valid: true,
+        obj_stride: stride,
+        off_alive: off_alive,
+        off_flags: off_flags,
+        off_shape_id: off_shape_id,
+        off_exotic_kind: off_exotic_kind,
+        off_slots_ptr: off_slots_ptr,
+        off_slots_len: off_slots_len,
+    }
+}
+
 pub struct SharedJitStore {
     pub cache: SharedCodeCache,
     pub pool: WxExecPool,
     pub metrics: JitMetrics,
     pub abi_verified: bool,
+    pub heap_layout_probed: bool,
+    pub heap_layout: BridgeHeapLayout,
 }
 
 impl SharedJitStore {
@@ -699,7 +857,17 @@ impl SharedJitStore {
             pool: WxExecPool.new_lazy(slab_capacity_bytes),
             metrics: JitMetrics.zero(),
             abi_verified: false,
+            heap_layout_probed: false,
+            heap_layout: BridgeHeapLayout.unprobed(),
         }
+    }
+
+    pub fn ensure_heap_layout(mut self) -> BridgeHeapLayout {
+        if !self.heap_layout_probed {
+            self.heap_layout = probe_heap_object_layout()
+            self.heap_layout_probed = true
+        }
+        return self.heap_layout
     }
 
     @no_suspend
@@ -853,6 +1021,9 @@ pub struct JitRegionLink {
     pub unit_hash: u64,
     pub cache_entry_idx: i64,
     pub cache_image_id: u64,
+    pub t2_cache_entry_idx: i64,
+    pub t2_cache_image_id: u64,
+    pub t2_native_ready: bool,
     pub backoff_remaining: i64,
     pub backoff_step: i64,
     pub t1_osr_checked: bool,

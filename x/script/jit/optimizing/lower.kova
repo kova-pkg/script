@@ -15,6 +15,7 @@ import builder
 import escape
 import framestate
 import graph
+import guard_elim
 import inline
 import regalloc
 import specialize
@@ -456,8 +457,9 @@ pub fn lower_to_machine_ops(g: SsaGraph, mut ra: RegAllocResult) -> LoweredCode 
             }
 
             if fs_id >= 0 && (op == SSA_GUARD_TAG || op == SSA_GUARD_SHAPE || op == SSA_GUARD_ASSUMPTION ||
-                              op == SSA_GUARD_RANGE || op == SSA_GUARD_CALLEE || op == SSA_ADD_I32_OVF ||
-                              op == SSA_SUB_I32_OVF || op == SSA_MUL_I32_OVF || op == SSA_DEOPT) {
+                              op == SSA_GUARD_RANGE || op == SSA_GUARD_CALLEE || op == SSA_DEOPT ||
+                              ((op == SSA_ADD_I32_OVF || op == SSA_SUB_I32_OVF || op == SSA_MUL_I32_OVF) &&
+                               (node.flags & SSA_FLAG_NO_OVERFLOW) == 0)) {
                 if deopt_fs_seen.get_copy(fs_id as i64) == None {
                     let _ = deopt_fs_seen.insert(fs_id as i64, 1)
                     deopt_fs_list.push(fs_id)
@@ -473,11 +475,14 @@ pub fn lower_to_machine_ops(g: SsaGraph, mut ra: RegAllocResult) -> LoweredCode 
             }
 
             if op == SSA_ADD_I32_OVF {
-                cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_ADD_I32_OVF, dst, s0, s1, 0, 0, 0, fs_id, pc)
+                let ovf_fs = if (node.flags & SSA_FLAG_NO_OVERFLOW) != 0 { SSA_INVALID_FS } else { fs_id }
+                cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_ADD_I32_OVF, dst, s0, s1, 0, node.flags as u32, 0, ovf_fs, pc)
             } else if op == SSA_SUB_I32_OVF {
-                cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_SUB_I32_OVF, dst, s0, s1, 0, 0, 0, fs_id, pc)
+                let ovf_fs = if (node.flags & SSA_FLAG_NO_OVERFLOW) != 0 { SSA_INVALID_FS } else { fs_id }
+                cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_SUB_I32_OVF, dst, s0, s1, 0, node.flags as u32, 0, ovf_fs, pc)
             } else if op == SSA_MUL_I32_OVF {
-                cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_MUL_I32_OVF, dst, s0, s1, 0, 0, 0, fs_id, pc)
+                let ovf_fs = if (node.flags & SSA_FLAG_NO_OVERFLOW) != 0 { SSA_INVALID_FS } else { fs_id }
+                cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_MUL_I32_OVF, dst, s0, s1, 0, node.flags as u32, 0, ovf_fs, pc)
             } else if op == SSA_ADD_F64 {
                 cur_off = emit_mop(mut ops, mut pc_map, cur_off, ra.arch, MOP_FADD, dst, s0, s1, 0, 0, 0, SSA_INVALID_FS, pc)
             } else if op == SSA_SUB_F64 {
@@ -630,6 +635,7 @@ pub struct T2CompiledUnit {
     pub graph: SsaGraph,
     pub inline_stats: InlineStats,
     pub spec_stats: SpecializeStats,
+    pub guard_elim: GuardElimResult,
     pub pea_stats: PeaStats,
     pub regalloc: RegAllocResult,
     pub lowered: LoweredCode,
@@ -641,6 +647,8 @@ impl T2CompiledUnit {
             ", inlined=" + fmt_i64(self.inline_stats.calls_inlined) +
             ", builtins_pe=" + fmt_i64(self.inline_stats.builtins_pe) +
             ", tags_elim=" + fmt_i64(self.spec_stats.tags_eliminated) +
+            ", ovf_elim=" + fmt_i64(self.guard_elim.stats.overflow_checks_eliminated) +
+            ", certs=" + fmt_i64(self.guard_elim.stats.certs_issued) +
             ", boxes_elim=" + fmt_i64(self.spec_stats.boxes_eliminated) +
             ", shape_hoisted=" + fmt_i64(self.spec_stats.shape_guards_hoisted) +
             ", bce_elim=" + fmt_i64(self.spec_stats.bounds_checks_eliminated) +
@@ -673,8 +681,12 @@ pub fn compile_kbc_t2(
         InlineStats.zero()
     }
 
+    let mut guard_elim = GuardElimResult.empty()
+
     let mut spec_stats = if opts.enable_specialize {
-        run_specialize_ex(mut g, feedback, true)
+        let (st, ge) = run_specialize_with_guards(mut g, feedback, true)
+        guard_elim.merge_from(move ge)
+        st
     } else {
         SpecializeStats.zero()
     }
@@ -687,7 +699,8 @@ pub fn compile_kbc_t2(
 
     if opts.enable_pea && opts.enable_specialize && pea_stats.allocs_analyzed > 0 {
         // Final post-PEA pass drops block exit_fs_id liveness preservation (R2-P0-5).
-        let post_stats = run_specialize_ex(mut g, feedback, false)
+        let (post_stats, post_ge) = run_specialize_with_guards(mut g, feedback, false)
+        guard_elim.merge_from(move post_ge)
         spec_stats.ops_specialized_i32 += post_stats.ops_specialized_i32
         spec_stats.ops_specialized_f64 += post_stats.ops_specialized_f64
         spec_stats.phis_unboxed += post_stats.phis_unboxed
@@ -706,6 +719,15 @@ pub fn compile_kbc_t2(
         spec_stats.assumptions_anchored += post_stats.assumptions_anchored
     }
 
+    // Final certified GUARD_IMPLIED pass after all scalar/PEA passes so every
+    // surviving redundant tag, overflow, or same-epoch shape guard is certified!
+    if opts.enable_specialize {
+        let final_ge = eliminate_implied_guards(mut g)
+        spec_stats.tags_eliminated += final_ge.stats.tag_guards_eliminated
+        spec_stats.shape_guards_eliminated += final_ge.stats.shape_guards_eliminated
+        guard_elim.merge_from(move final_ge)
+    }
+
     // Split any remaining critical edges BEFORE RegAlloc & Lowering (P0-11)!
     let _ = g.split_critical_edges()
 
@@ -720,6 +742,7 @@ pub fn compile_kbc_t2(
         graph: move g,
         inline_stats: inline_stats,
         spec_stats: spec_stats,
+        guard_elim: move guard_elim,
         pea_stats: pea_stats,
         regalloc: move ra,
         lowered: move lowered,

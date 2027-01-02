@@ -22,6 +22,7 @@ import x.script.jit.baseline.{
 import x.script.jit.optimizing.{
     CalleeRegistry, FB_F64, FB_GENERIC, FB_I32, FB_STRING, FeedbackProfile,
     PropFeedback as T2PropFeedback, T2CompileOptions, compile_kbc_t2,
+    compile_kbc_t2_native,
 }
 
 /// Convert live Tier-0 feedback site slices into a Tier-2 `FeedbackProfile`.
@@ -134,12 +135,37 @@ fn graal_compile_t2_analyze(
             pea_scalar_replaced: unit.pea_stats.allocs_fully_scalar_replaced,
             hot_allocs: unit.pea_stats.hot_path_heap_allocs,
             code_bytes: unit.lowered.total_code_bytes as i64,
+            guards_eliminated: unit.guard_elim.stats.total_eliminated(),
+            guard_certs: unit.guard_elim.stats.certs_issued,
         },
         Err(_) => JitT2Summary.failed(),
     }
 }
 
-/// Construct the canonical stateless `JitCompilerHooks` table wiring T1 Baseline/OSR + T2 SSA/PEA.
+@no_suspend
+fn graal_compile_t2_native(
+    func: CompiledFunc,
+    constants: []ScriptValue,
+    func_idx: u32,
+    semantics_id: u64,
+    arith_sites: []ArithFeedback,
+    prop_sites: []PropFeedback,
+) -> Option[CodeImage] {
+    let mut const_vec = Vec[ScriptValue].with_capacity(constants.len())
+    let mut i: i64 = 0
+    while i < constants.len() {
+        const_vec.push(constants[i])
+        i += 1
+    }
+    let prof = feedback_slices_to_t2_profile(arith_sites, prop_sites)
+    let target = jit_host_target()
+    return match compile_kbc_t2_native(func, move const_vec, func_idx, semantics_id, prof, CalleeRegistry.new(), target) {
+        Ok(move out) => move out.image,
+        Err(_) => None,
+    }
+}
+
+/// Construct the canonical stateless `JitCompilerHooks` table wiring T1 Baseline/OSR + T2 SSA/PEA/Native.
 @no_suspend
 pub fn graal_jit_hooks() -> JitCompilerHooks {
     return JitCompilerHooks {
@@ -148,5 +174,6 @@ pub fn graal_jit_hooks() -> JitCompilerHooks {
         can_compile_t1_osr: graal_can_compile_t1_osr,
         compile_t1: graal_compile_t1,
         compile_t2_analyze: graal_compile_t2_analyze,
+        compile_t2_native: graal_compile_t2_native,
     }
 }

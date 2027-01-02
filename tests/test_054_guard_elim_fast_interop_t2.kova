@@ -1,0 +1,505 @@
+//! 0.5.4 Mega-Branch (`S54-JIT`) End-to-End Verification Suite:
+//!   Pillar 1 — Astra Tier 2 #9: Certified Redundant Guard Elimination (`GUARD_IMPLIED`,
+//!              `GuardImpliedCert`, monotonic `heap_epoch` invalidation, deopt fidelity)
+//!   Pillar 2 — `S54-1`: Zero-Alloc `JS <-> Native` Fast Interop (0..4 fixed stack args,
+//!              direct numeric `native_id` table lookup, 100k-call 0-alloc audit)
+//!   Pillar 3 — `S54-2`: T1 Baseline JIT Opcode Expansion (bitwise/shift `& 31`,
+//!              inline 4-way PIC property load/store, hardware `f64` arith/cmp; ARM64 + x86_64)
+//!   Pillar 4 — `S54-3`: T2 Native Unboxed `x.isa` Codegen Dispatch (live T0 -> T1 -> T2,
+//!              hoisted/eliminated guards, exact `i32 -> f64` overflow deopt, W^X hygiene)
+//!
+//! Run with: `kova run --sanitize=mem tests/test_054_guard_elim_fast_interop_t2.kova`
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import x.isa.{Target}
+import x.script.{
+    BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_LT, BIN_MUL,
+    BIN_SAR, BIN_SHL, BIN_SHR, BIN_SUB,
+    CompiledFunc, FastNativeArgs, HostCallCtx, Instr,
+    OP_BINARY, OP_CALL, OP_GET_PROP_IC, OP_JUMP_IF_FALSE, OP_LOAD_CONST,
+    OP_LOAD_INT, OP_LOOP_BACKEDGE, OP_RETURN, OP_SET_PROP_IC, OP_UNARY,
+    Realm, SandboxLimits, ScriptError, ScriptValue, TierPolicy,
+    UN_BIT_NOT, UpvalDesc, f64_to_bits,
+}
+import x.script.jit.baseline.{compile_baseline_image}
+import x.script.jit.optimizing.{
+    CalleeRegistry, FB_I32, FeedbackProfile, GUARD_KIND_OVERFLOW, GUARD_KIND_SHAPE,
+    GUARD_KIND_TAG, PropFeedback, SSA_ADD_I32_OVF, SSA_FLAG_NO_OVERFLOW,
+    SSA_GUARD_SHAPE, SSA_GUARD_TAG, T2CompileOptions, compile_kbc_t2,
+    eliminate_implied_guards,
+}
+import x.script.ts.{ScriptEngine, TsRuntime, compile_ts_module}
+
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+fn must_eval(mut rt: TsRuntime, code: String, label: String) -> ScriptValue {
+    return rt.eval(code) catch err {
+        assert_msg(false, label + " failed: " + err.format())
+        ScriptValue.undefined()
+    }
+}
+
+fn must_eval_str(mut rt: TsRuntime, code: String, label: String) -> String {
+    return rt.eval_to_string(code) catch err {
+        assert_msg(false, label + " failed: " + err.format())
+        ""
+    }
+}
+
+fn make_kbc_func(param_count: u16, reg_count: u16, move code: Vec[Instr]) -> CompiledFunc {
+    return CompiledFunc {
+        name_atom: 0,
+        param_count: param_count,
+        reg_count: reg_count,
+        is_arrow: false,
+        is_async: false,
+        is_generator: false,
+        is_constructor: false,
+        is_derived_ctor: false,
+        uses_arguments: false,
+        ic_count: 8,
+        code: move code,
+        upvals: Vec[UpvalDesc].new(),
+    }
+}
+
+// ============================================================================
+// Pillar 1: Astra Tier 2 #9 — Certified GUARD_IMPLIED & Heap-Epoch Invalidation
+// ============================================================================
+
+fn test_p1_guard_implied_certs_and_heap_epoch_negative() -> void {
+    // 1a) Constant-bound i32 loop: proves redundant tag guards AND i+1 overflow check
+    //     are eliminated with explicit GuardImpliedCerts (`SSA_FLAG_NO_OVERFLOW`)!
+    let mut code_iv = Vec[Instr].new()
+    code_iv.push(Instr.make(OP_LOAD_INT, 0, 0, 0, 0, 0))                // 0: sum = 0
+    code_iv.push(Instr.make(OP_LOAD_INT, 1, 0, 0, 1, 0))                // 1: i = 1
+    code_iv.push(Instr.make(OP_LOAD_INT, 2, 0, 0, 10000, 0))            // 2: limit = 10000
+    code_iv.push(Instr.make(OP_BINARY, 3, 1, 2, BIN_LT as i64, 0))      // 3: i < 10000
+    code_iv.push(Instr.make(OP_JUMP_IF_FALSE, 3, 0, 0, 9, 0))           // 4: exit -> 9
+    code_iv.push(Instr.make(OP_BINARY, 0, 0, 1, BIN_ADD as i64, 0))     // 5: sum += i
+    code_iv.push(Instr.make(OP_LOAD_INT, 4, 0, 0, 1, 0))                // 6: one = 1
+    code_iv.push(Instr.make(OP_BINARY, 1, 1, 4, BIN_ADD as i64, 0))     // 7: i += 1 (NO OVERFLOW!)
+    code_iv.push(Instr.make(OP_LOOP_BACKEDGE, 0, 0, 0, 3, 0))           // 8: backedge -> 3
+    code_iv.push(Instr.make(OP_RETURN, 0, 0, 0, 0, 0))                  // 9: return sum
+
+    let mut fb_iv = FeedbackProfile.new()
+    fb_iv.record_arith(3, FB_I32, 10000)
+    fb_iv.record_arith(5, FB_I32, 10000)
+    fb_iv.record_arith(7, FB_I32, 10000)
+
+    let unit_iv = match compile_kbc_t2(make_kbc_func(0, 5, move code_iv), Vec[ScriptValue].new(), 101, fb_iv, CalleeRegistry.new(), T2CompileOptions.default_arm64()) {
+        Ok(move u) => move u,
+        Err(e) => { assert_msg(false, "compile_kbc_t2 iv failed: " + e); return },
+    }
+    assert_msg(unit_iv.guard_elim.stats.overflow_checks_eliminated >= 1, "i+1 in [1,10000) must discharge overflow check")
+    assert_msg(unit_iv.guard_elim.stats.certs_issued >= 1, "must issue GuardImpliedCert witnesses")
+    let mut found_ovf_cert = false
+    let mut ci: i64 = 0
+    while ci < unit_iv.guard_elim.certs.len() {
+        let cert = unit_iv.guard_elim.certs.as_slice()[ci]
+        if cert.guard_kind == GUARD_KIND_OVERFLOW {
+            found_ovf_cert = true
+            let nv = unit_iv.graph.node_view(cert.site)
+            assert_msg(!nv.dead && (nv.flags & SSA_FLAG_NO_OVERFLOW) != 0, "certified overflow site must carry SSA_FLAG_NO_OVERFLOW")
+            assert_msg(cert.deopt_state >= 0, "deopt_state must record valid FrameStateId")
+        }
+        ci += 1
+    }
+    assert_msg(found_ovf_cert, "must emit GUARD_KIND_OVERFLOW GuardImpliedCert")
+
+    // 1b) Same heap_epoch shape guard elimination: r2 = r0.x; r3 = r0.y -> 2nd GuardShape eliminated!
+    let mut code_same = Vec[Instr].new()
+    code_same.push(Instr.make(OP_GET_PROP_IC, 1, 0, 0, 10, 0))          // 0: r1 = r0.x (shape 42, slot 0)
+    code_same.push(Instr.make(OP_GET_PROP_IC, 2, 0, 1, 11, 0))          // 1: r2 = r0.y (shape 42, slot 1)
+    code_same.push(Instr.make(OP_BINARY, 3, 1, 2, BIN_ADD as i64, 0))   // 2: r3 = r1 + r2
+    code_same.push(Instr.make(OP_RETURN, 3, 0, 0, 0, 0))                // 3: return r3
+
+    let mut fb_same = FeedbackProfile.new()
+    fb_same.record_arith(2, FB_I32, 500)
+    fb_same.record_prop(PropFeedback { pc: 0, shape_id: 42, slot: 0, prop_key: 10, is_mono: true, is_poly: false, poly_shape2: 0, poly_slot2: 0, hit_count: 500 })
+    fb_same.record_prop(PropFeedback { pc: 1, shape_id: 42, slot: 1, prop_key: 11, is_mono: true, is_poly: false, poly_shape2: 0, poly_slot2: 0, hit_count: 500 })
+
+    let unit_same = match compile_kbc_t2(make_kbc_func(1, 4, move code_same), Vec[ScriptValue].new(), 102, fb_same, CalleeRegistry.new(), T2CompileOptions.default_arm64()) {
+        Ok(move u) => move u,
+        Err(e) => { assert_msg(false, "compile_kbc_t2 same-epoch failed: " + e); return },
+    }
+    assert_eq(unit_same.graph.count_op(SSA_GUARD_SHAPE), 1)
+    assert_msg(unit_same.guard_elim.stats.shape_guards_eliminated >= 1, "same-epoch redundant GuardShape must be eliminated")
+    let mut found_shape_cert = false
+    ci = 0
+    while ci < unit_same.guard_elim.certs.len() {
+        if unit_same.guard_elim.certs.as_slice()[ci].guard_kind == GUARD_KIND_SHAPE {
+            found_shape_cert = true
+        }
+        ci += 1
+    }
+    assert_msg(found_shape_cert, "must emit GUARD_KIND_SHAPE GuardImpliedCert")
+
+    // 1c) CRITICAL NEGATIVE SOUNDNESS TEST: Reentrant JS call between two shape reads
+    //     MUST bump `heap_epoch` and MUST NOT eliminate the second `SSA_GUARD_SHAPE`!
+    //     Meanwhile, pure immutable SSA tag guard on `r0` (if checked before & after) survives!
+    let mut code_neg = Vec[Instr].new()
+    code_neg.push(Instr.make(OP_GET_PROP_IC, 2, 0, 0, 10, 0))           // 0: r2 = r0.x (shape 42, slot 0)
+    code_neg.push(Instr.make(OP_CALL, 3, 1, 0, 0, 0))                   // 1: r3 = r1() (reentrant call! bumps heap_epoch!)
+    code_neg.push(Instr.make(OP_GET_PROP_IC, 4, 0, 1, 11, 0))           // 2: r4 = r0.y (shape 42, slot 1 -> MUST NOT BE ELIMINATED!)
+    code_neg.push(Instr.make(OP_BINARY, 5, 2, 4, BIN_ADD as i64, 0))    // 3: r5 = r2 + r4
+    code_neg.push(Instr.make(OP_RETURN, 5, 0, 0, 0, 0))                 // 4: return r5
+
+    let mut fb_neg = FeedbackProfile.new()
+    fb_neg.record_arith(3, FB_I32, 500)
+    fb_neg.record_prop(PropFeedback { pc: 0, shape_id: 42, slot: 0, prop_key: 10, is_mono: true, is_poly: false, poly_shape2: 0, poly_slot2: 0, hit_count: 500 })
+    fb_neg.record_prop(PropFeedback { pc: 2, shape_id: 42, slot: 1, prop_key: 11, is_mono: true, is_poly: false, poly_shape2: 0, poly_slot2: 0, hit_count: 500 })
+
+    let unit_neg = match compile_kbc_t2(make_kbc_func(2, 6, move code_neg), Vec[ScriptValue].new(), 103, fb_neg, CalleeRegistry.new(), T2CompileOptions.default_arm64()) {
+        Ok(move u) => move u,
+        Err(e) => { assert_msg(false, "compile_kbc_t2 neg-epoch failed: " + e); return },
+    }
+    assert_msg(unit_neg.guard_elim.stats.heap_epoch_bumps >= 1, "reentrant SSA_CALL must bump heap_epoch")
+    assert_eq(unit_neg.guard_elim.stats.shape_guards_eliminated, 0)
+    assert_eq(unit_neg.graph.count_op(SSA_GUARD_SHAPE), 2)
+
+    // 1d) Live E2E JS verification: reentrant callback mutates object shape mid-function!
+    let mut rt = TsRuntime.create() catch err { assert_msg(false, err.format()); return }
+    defer rt.destroy()
+    let live_neg = must_eval(
+        mut rt,
+        "function readWithMutate(o, cb) {\n" +
+        "  const a = o.x;\n" +
+        "  cb(o);\n" +
+        "  const b = o.y;\n" +
+        "  return a + b;\n" +
+        "}\n" +
+        "let acc = 0;\n" +
+        "const noop = (o) => {};\n" +
+        "for (let i = 0; i < 600; i++) acc += readWithMutate({ x: 1, y: 2 }, noop);\n" +
+        "const target = { x: 10, y: 20 };\n" +
+        "const res = readWithMutate(target, (o) => { delete o.y; o.z = 99; o.y = 500; });\n" +
+        "res;",
+        "live reentrant shape mutation",
+    )
+    assert_msg(live_neg.is_int() && live_neg.payload == 510, "expected 510 after reentrant shape mutation, got " + fmt_i64(live_neg.payload))
+    println("PASS test_p1_guard_implied_certs_and_heap_epoch_negative (ovf_elim=" +
+        fmt_i64(unit_iv.guard_elim.stats.overflow_checks_eliminated) +
+        ", shape_elim=" + fmt_i64(unit_same.guard_elim.stats.shape_guards_eliminated) +
+        ", neg_guards_kept=2)")
+}
+
+// ============================================================================
+// Pillar 2 (`S54-1`): Zero-Alloc JS <-> Native Fast Interop (100k Calls)
+// ============================================================================
+
+@no_suspend
+fn fast_fn0(_ctx: HostCallCtx, mut _realm: Realm) -> Result[ScriptValue, ScriptError] {
+    return Ok(ScriptValue.from_i64(42))
+}
+
+@no_suspend
+fn fast_fn1(_ctx: HostCallCtx, mut _realm: Realm, a0: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    return Ok(ScriptValue.from_i64(a0.payload * 2))
+}
+
+@no_suspend
+fn fast_fn2(_ctx: HostCallCtx, mut _realm: Realm, a0: ScriptValue, a1: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    return Ok(ScriptValue.from_i64(a0.payload + a1.payload))
+}
+
+@no_suspend
+fn fast_fn3(_ctx: HostCallCtx, mut _realm: Realm, a0: ScriptValue, a1: ScriptValue, a2: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    return Ok(ScriptValue.from_i64(a0.payload + a1.payload + a2.payload))
+}
+
+@no_suspend
+fn fast_fn4(_ctx: HostCallCtx, mut _realm: Realm, a0: ScriptValue, a1: ScriptValue, a2: ScriptValue, a3: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    return Ok(ScriptValue.from_i64(a0.payload + a1.payload + a2.payload + a3.payload))
+}
+
+@no_suspend
+fn legacy_variadic_add(_ctx: HostCallCtx, mut _realm: Realm, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let a = if args.len() > 0 { args.iter_get(0).payload } else { 0 }
+    let b = if args.len() > 1 { args.iter_get(1).payload } else { 0 }
+    return Ok(ScriptValue.from_i64(a + b))
+}
+
+fn test_p2_zero_alloc_fast_native_interop_100k() -> void {
+    let limits = SandboxLimits { fuel: 50000000, max_call_depth: 128, max_objects: 65536 }
+    let mut rt = TsRuntime.with_limits(limits, 16 * 1024 * 1024) catch err {
+        assert_msg(false, "TsRuntime fast interop failed: " + err.format())
+        return
+    }
+    defer rt.destroy()
+
+    let id0 = rt.register_fast_fn0("fast0", fast_fn0) catch err { assert_msg(false, err.format()); return }
+    let _id1 = rt.register_fast_fn1("fast1", fast_fn1) catch err { assert_msg(false, err.format()); return }
+    let id2 = rt.register_fast_fn2("fast2", fast_fn2) catch err { assert_msg(false, err.format()); return }
+    let _id3 = rt.register_fast_fn3("fast3", fast_fn3) catch err { assert_msg(false, err.format()); return }
+    let _id4 = rt.register_fast_fn4("fast4", fast_fn4) catch err { assert_msg(false, err.format()); return }
+    let _ = rt.register_fn("legacyAdd", legacy_variadic_add) catch err { assert_msg(false, err.format()); return }
+
+    // 2a) Functional parity for 0..4 fast native fns + backward-compatible variadic fn!
+    let check_v = must_eval(
+        mut rt,
+        "fast0() + fast1(5) + fast2(3, 4) + fast3(1, 2, 3) + fast4(1, 2, 3, 4) + legacyAdd(10, 20);",
+        "fast0..4 + legacy parity",
+    )
+    // 42 + 10 + 7 + 6 + 10 + 30 = 105
+    assert_eq(check_v.payload, 105)
+
+    // 2b) Direct numeric `native_id` 100,000-call zero-heap-allocation audit!
+    let _w0 = rt.call_fast_native_by_id(id0, ScriptValue.undefined(), FastNativeArgs.empty()) catch err { assert_msg(false, err.format()); return }
+    let b_direct_0 = unsafe { keel_rt_audit_live_bytes() }
+    let h_direct_0 = unsafe { keel_rt_audit_live_handles() }
+    let mut dsum: i64 = 0
+    let mut di: i64 = 0
+    while di < 100000 {
+        let rv = rt.call_fast_native_by_id(
+            id2,
+            ScriptValue.undefined(),
+            FastNativeArgs.from2(ScriptValue.from_i64(di), ScriptValue.from_i64(1)),
+        ) catch err { assert_msg(false, err.format()); return }
+        dsum += rv.payload
+        di += 1
+    }
+    let b_direct_1 = unsafe { keel_rt_audit_live_bytes() }
+    let h_direct_1 = unsafe { keel_rt_audit_live_handles() }
+    assert_eq(dsum, 5000050000)
+    assert_eq(b_direct_1 - b_direct_0, 0)
+    assert_eq(h_direct_1 - h_direct_0, 0)
+
+    // 2c) JS -> Native 100,000-call loop via pre-installed module (ZERO parse/module alloc):
+    //     Proves ZERO temp_arg_vec allocations AND exact `delta_bytes=0, delta_handles=0`!
+    let _ = must_eval(
+        mut rt,
+        "function benchFastNative(n) { let s = 0; for (let i = 0; i < n; i++) s = fast2(s, 1); return s; }\n" +
+        "benchFastNative(500);",
+        "warmup fast native JS loop",
+    )
+    let call_mod = compile_ts_module("<fast-native-100k>", "benchFastNative(100000);") catch err {
+        assert_msg(false, err.format())
+        return
+    }
+    let call_midx = x.script.m1_verify_and_install_module(mut rt.vm.realm, move call_mod) catch err {
+        assert_msg(false, err.format())
+        return
+    }
+    // 1 warmup run of the installed module so FeedbackVector/QuickOp plan allocate once.
+    rt.vm.realm.set_fuel(50000000)
+    let _w_js = rt.vm.eval_module(call_midx) catch err { assert_msg(false, err.format()); return }
+
+    let allocs_before = rt.vm.temp_arg_vec_alloc_count()
+    let b_js_0 = unsafe { keel_rt_audit_live_bytes() }
+    let h_js_0 = unsafe { keel_rt_audit_live_handles() }
+    rt.vm.realm.set_fuel(50000000)
+    rt.vm.realm.modules.as_mut_slice()[call_midx as i64].evaluated = false
+    let js_res = rt.vm.eval_module(call_midx) catch err { assert_msg(false, err.format()); return }
+    let b_js_1 = unsafe { keel_rt_audit_live_bytes() }
+    let h_js_1 = unsafe { keel_rt_audit_live_handles() }
+    let allocs_after = rt.vm.temp_arg_vec_alloc_count()
+    assert_msg(js_res.is_int() && js_res.payload == 100000, "expected 100000, got " + fmt_i64(js_res.payload))
+    assert_eq(allocs_after - allocs_before, 0)
+    assert_eq(b_js_1 - b_js_0, 0)
+    assert_eq(h_js_1 - h_js_0, 0)
+    println("PASS test_p2_zero_alloc_fast_native_interop_100k (100k_temp_vec_allocs=0, delta_bytes=0, delta_handles=0)")
+}
+
+// ============================================================================
+// Pillar 3 (`S54-2`): T1 Baseline JIT Opcode Expansion (Bitwise, 4-Way PIC, f64)
+// ============================================================================
+
+fn test_p3_t1_bitwise_pic_and_f64_arm64_and_x64() -> void {
+    let limits = SandboxLimits { fuel: 5000000, max_call_depth: 128, max_objects: 65536 }
+
+    // 3a) Bitwise & shift loop (including shift count >= 32 masked by `& 31` & `>>>`)
+    let mut rt_bit = TsRuntime.with_limits(limits, 16 * 1024 * 1024) catch err { assert_msg(false, err.format()); return }
+    defer rt_bit.destroy()
+    let bit_src =
+        "(() => {\n" +
+        "  let h = 1234567;\n" +
+        "  for (let i = 0; i < 10000; i++) {\n" +
+        "    h = ((h << 35) ^ (h >> 33) ^ (i & 255) | 1) ^ (~i);\n" +
+        "  }\n" +
+        "  const u = (-1) >>> 0;\n" +
+        "  const u2 = (-16) >>> 34;\n" +
+        "  return (h & 65535) + (u === 4294967295 ? 100000 : 0) + (u2 === 1073741820 ? 200000 : 0);\n" +
+        "})();"
+    let bit_jit = must_eval(mut rt_bit, bit_src, "T1 bitwise/shift loop")
+    let m_bit = rt_bit.jit_metrics()
+    assert_msg(m_bit.t1_osr_entries >= 1, "bitwise loop must run natively in T1 OSR")
+
+    let mut rt_bit_ref = TsRuntime.with_limits(limits, 16 * 1024 * 1024) catch err { assert_msg(false, err.format()); return }
+    defer rt_bit_ref.destroy()
+    rt_bit_ref.set_tier_policy(TierPolicy.InterpreterOnly)
+    let bit_ref = must_eval(mut rt_bit_ref, bit_src, "T0 bitwise/shift reference")
+    assert_eq(bit_jit.payload, bit_ref.payload)
+    assert_msg(bit_jit.payload >= 300000, "unsigned >>> checks must pass")
+
+    // 3b) f64 arithmetic & comparisons in hardware FP registers (ZERO type deopts!)
+    let mut rt_fp = TsRuntime.with_limits(limits, 16 * 1024 * 1024) catch err { assert_msg(false, err.format()); return }
+    defer rt_fp.destroy()
+    let fp_src =
+        "(() => {\n" +
+        "  let x = 0.5;\n" +
+        "  for (let i = 0; i < 4000; i++) {\n" +
+        "    x = (x + 1.25) * 1.0 - 0.25;\n" +
+        "  }\n" +
+        "  const d = x / 2.0;\n" +
+        "  const nan_ok = (0.0 / 0.0) !== (0.0 / 0.0) && !((0.0 / 0.0) < 1.0);\n" +
+        "  return d === 2000.25 && nan_ok ? 1 : 0;\n" +
+        "})();"
+    let fp_jit = must_eval(mut rt_fp, fp_src, "T1 f64 loop")
+    let m_fp = rt_fp.jit_metrics()
+    assert_eq(fp_jit.payload, 1)
+    assert_msg(m_fp.t1_osr_entries >= 1, "f64 loop must run natively in T1 OSR")
+    assert_eq(m_fp.t1_deopts, 0)
+
+    // 3c) Inline 4-way PIC property load & store (mono + 4-shape poly + frozen bailout)!
+    let mut rt_pic = TsRuntime.with_limits(limits, 16 * 1024 * 1024) catch err { assert_msg(false, err.format()); return }
+    defer rt_pic.destroy()
+    let pic_src =
+        "function sumRecord(rec, n) {\n" +
+        "  let total = 0;\n" +
+        "  for (let i = 0; i < n; i++) {\n" +
+        "    total += rec.x + rec.y + rec.z;\n" +
+        "  }\n" +
+        "  return total;\n" +
+        "}\n" +
+        "function bumpX(o) { o.x = o.x + 1; return o.x; }\n" +
+        "const r1 = { x: 1, y: 2, z: 4 };\n" +
+        "const r2 = { a: 0, x: 2, y: 3, z: 5 };\n" +
+        "const r3 = { b: 0, c: 0, x: 3, y: 4, z: 6 };\n" +
+        "const r4 = { d: 0, e: 0, f: 0, x: 4, y: 5, z: 7 };\n" +
+        "let out = sumRecord(r1, 5000);\n" +
+        "let poly = 0;\n" +
+        "for (let k = 0; k < 200; k++) {\n" +
+        "  poly += bumpX(r1) + bumpX(r2) + bumpX(r3) + bumpX(r4);\n" +
+        "}\n" +
+        "out + poly;";
+    let pic_jit = must_eval(mut rt_pic, pic_src, "T1 4-way PIC prop load/store")
+    let m_pic = rt_pic.jit_metrics()
+    assert_msg(m_pic.t1_native_entries >= 1 || m_pic.t1_osr_entries >= 1, "PIC prop functions must execute natively in T1")
+
+    let mut rt_pic_ref = TsRuntime.with_limits(limits, 16 * 1024 * 1024) catch err { assert_msg(false, err.format()); return }
+    defer rt_pic_ref.destroy()
+    rt_pic_ref.set_tier_policy(TierPolicy.InterpreterOnly)
+    let pic_ref = must_eval(mut rt_pic_ref, pic_src, "T0 PIC reference")
+    assert_eq(pic_jit.payload, pic_ref.payload)
+
+    // 3d) Cross-target x86_64 encoding verification for bitwise, f64, and PIC opcodes!
+    let mut x64_code = Vec[Instr].new()
+    x64_code.push(Instr.make(OP_GET_PROP_IC, 2, 0, 0, 1, 0))
+    x64_code.push(Instr.make(OP_SET_PROP_IC, 0, 1, 1, 1, 0))
+    x64_code.push(Instr.make(OP_BINARY, 3, 2, 1, BIN_BIT_AND as i64, 0))
+    x64_code.push(Instr.make(OP_BINARY, 3, 3, 1, BIN_BIT_OR as i64, 0))
+    x64_code.push(Instr.make(OP_BINARY, 3, 3, 1, BIN_BIT_XOR as i64, 0))
+    x64_code.push(Instr.make(OP_BINARY, 3, 3, 1, BIN_SHL as i64, 0))
+    x64_code.push(Instr.make(OP_BINARY, 3, 3, 1, BIN_SAR as i64, 0))
+    x64_code.push(Instr.make(OP_BINARY, 3, 3, 1, BIN_SHR as i64, 0))
+    x64_code.push(Instr.make(OP_UNARY, 3, 3, 0, UN_BIT_NOT as i64, 0))
+    x64_code.push(Instr.make(OP_BINARY, 4, 3, 1, BIN_DIV as i64, 0))
+    x64_code.push(Instr.make(OP_RETURN, 4, 0, 0, 0, 0))
+    let x64_fn = make_kbc_func(2, 5, move x64_code)
+    let empty_consts: [ScriptValue; 0] = []
+    match compile_baseline_image(x64_fn, 0, empty_consts, 1, Target.X86_64Linux, 0, false) {
+        Ok(out) => { assert_msg(out.image.code_bytes.len() > 100, "x86_64 expanded opcodes must encode cleanly") },
+        Err(_) => { assert_msg(false, "x86_64 compile_baseline_image failed on expanded opcodes") },
+    }
+    println("PASS test_p3_t1_bitwise_pic_and_f64_arm64_and_x64 (bit_osr=" + fmt_i64(m_bit.t1_osr_entries) +
+        ", fp_osr=" + fmt_i64(m_fp.t1_osr_entries) + ", fp_deopts=0, pic_entries=" + fmt_i64(m_pic.t1_native_entries) + ")")
+}
+
+// ============================================================================
+// Pillar 4 (`S54-3`): T2 Native Unboxed x.isa Codegen Dispatch & Overflow Deopt
+// ============================================================================
+
+fn test_p4_t2_native_unboxed_dispatch_and_overflow_deopt() -> void {
+    let limits = SandboxLimits { fuel: 50000000, max_call_depth: 128, max_objects: 65536 }
+    let mut rt = TsRuntime.with_limits(limits, 16 * 1024 * 1024) catch err { assert_msg(false, err.format()); return }
+    defer rt.destroy()
+
+    // 4a) Hot unboxed i32 loop function: T0 -> T1 -> T2 Native Unboxed x.isa dispatch!
+    let t2_loop_src =
+        "function sumLoop(n) {\n" +
+        "  let s = 0;\n" +
+        "  for (let i = 1; i <= n; i++) s += i;\n" +
+        "  return s;\n" +
+        "}\n" +
+        "let total = 0;\n" +
+        "for (let r = 0; r < 600; r++) total = sumLoop(200);\n" +
+        "total;";
+    let v_loop = must_eval(mut rt, t2_loop_src, "T2 native unboxed sumLoop")
+    assert_eq(v_loop.payload, 20100)
+    let m1 = rt.jit_metrics()
+    assert_msg(m1.t2_compiles >= 1, "sumLoop must compile at T2")
+    assert_msg(m1.t2_native_compiles >= 1, "sumLoop must emit executable T2 native x.isa CodeImage")
+    assert_msg(m1.t2_native_entries > 0, "sumLoop must execute live T2 native unboxed machine code")
+    assert_msg(m1.t2_guard_certs > 0, "T2 must issue GUARD_IMPLIED certificates")
+
+    // 4b) T2 Native Unboxed i32 overflow -> exact FrameState deopt -> T0 widens to exact f64!
+    let ovf_str = must_eval_str(mut rt, "sumLoop(100000);", "T2 overflow deopt i32->f64")
+    assert_msg(ovf_str == "5000050000", "T2 overflow deopt must widen to exact f64 5000050000, got " + ovf_str)
+    let m2 = rt.jit_metrics()
+    assert_msg(m2.t2_deopts >= 1, "T2 overflow must trigger live T2 deopt back to T0")
+
+    // 4c) T2 Native Unboxed property-loop with hoisted + GUARD_IMPLIED shape guards + shape-change deopt!
+    let mut rt_sh = TsRuntime.with_limits(limits, 16 * 1024 * 1024) catch err { assert_msg(false, err.format()); return }
+    defer rt_sh.destroy()
+    let sh_src =
+        "function sumObj(rec) {\n" +
+        "  let s = 0;\n" +
+        "  for (let i = 0; i < 100; i++) s += rec.x + rec.y + rec.z;\n" +
+        "  return s;\n" +
+        "}\n" +
+        "const a = { x: 1, y: 2, z: 4 };\n" +
+        "let r = 0;\n" +
+        "for (let k = 0; k < 600; k++) r = sumObj(a);\n" +
+        "const b = { z: 40, x: 10, y: 20 };\n" +
+        "r + sumObj(b);";
+    let v_sh = must_eval(mut rt_sh, sh_src, "T2 shape-hoisted native + shape deopt")
+    // 700 + 7000 = 7700
+    assert_eq(v_sh.payload, 7700)
+    let m_sh = rt_sh.jit_metrics()
+    assert_msg(m_sh.t2_native_compiles >= 1, "sumObj must compile to T2 native x.isa")
+    assert_msg(m_sh.t2_native_entries > 0, "sumObj must execute in T2 native")
+    assert_msg(m_sh.t2_deopts >= 1, "passing different-shape object b must cleanly deopt T2 to T0")
+
+    // 4d) Multi-Realm Shared CodeCache reuse of T2 tier=2 CodeImage!
+    let mut engine = ScriptEngine.create()
+    defer engine.destroy()
+    let mut realm_a = TsRuntime.with_limits(limits, 16 * 1024 * 1024) catch err { assert_msg(false, err.format()); return }
+    defer realm_a.destroy()
+    let mut realm_b = TsRuntime.with_limits(limits, 16 * 1024 * 1024) catch err { assert_msg(false, err.format()); return }
+    defer realm_b.destroy()
+    let ra = engine.eval_in(mut realm_a, t2_loop_src) catch err { assert_msg(false, err.format()); return }
+    assert_eq(ra.payload, 20100)
+    let ma = engine.metrics()
+    assert_msg(ma.t2_native_compiles >= 1, "Realm A must publish T2 native image")
+    let rb = engine.eval_in(mut realm_b, t2_loop_src) catch err { assert_msg(false, err.format()); return }
+    assert_eq(rb.payload, 20100)
+    let mb = engine.metrics()
+    assert_eq(mb.t2_native_compiles, ma.t2_native_compiles)
+    assert_msg(mb.t2_native_entries > ma.t2_native_entries, "Realm B must reuse shared T2 tier=2 image natively")
+
+    println("PASS test_p4_t2_native_unboxed_dispatch_and_overflow_deopt (t2_nat_compiles=" +
+        fmt_i64(m2.t2_native_compiles) + ", t2_nat_entries=" + fmt_i64(m2.t2_native_entries) +
+        ", t2_deopts=" + fmt_i64(m2.t2_deopts) + ", shared_t2_entries=" + fmt_i64(mb.t2_native_entries) + ")")
+}
+
+fn run_all() -> void {
+    test_p1_guard_implied_certs_and_heap_epoch_negative()
+    test_p2_zero_alloc_fast_native_interop_100k()
+    test_p3_t1_bitwise_pic_and_f64_arm64_and_x64()
+    test_p4_t2_native_unboxed_dispatch_and_overflow_deopt()
+}
+
+pub fn main() -> void {
+    let b0 = unsafe { keel_rt_audit_live_bytes() }
+    let h0 = unsafe { keel_rt_audit_live_handles() }
+    run_all()
+    let b1 = unsafe { keel_rt_audit_live_bytes() }
+    let h1 = unsafe { keel_rt_audit_live_handles() }
+    assert_eq(b1 - b0, 0)
+    assert_eq(h1 - h0, 0)
+    println("AUDIT delta_bytes=0 delta_handles=0")
+    println("ALL 0.5.4 MEGA-BRANCH S54-JIT TESTS PASSED")
+}

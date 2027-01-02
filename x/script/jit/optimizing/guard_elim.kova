@@ -1,0 +1,786 @@
+//! Astra Tier 2 #9: Certified Redundant Guard Elimination (`GUARD_IMPLIED`)
+//! for T2 Compact SSA IR.
+//!
+//! Purely deterministic T2 SSA pass (ZERO synchronous Z3 calls during JIT
+//! compilation; formally backed offline by Mode-A Z3 kernel
+//! `x/script/verify_jit_guards.kova`).
+//!
+//! Soundness invariants:
+//! 1. **Monotonic `heap_epoch` invalidation**: ANY property store
+//!    (`SSA_STORE_FIELD`, `SSA_STORE_SLOT`, `SSA_STORE_ELEM`), helper/reentrant
+//!    JS call (`SSA_CALL`, `SSA_GENERIC_BINARY`, `SSA_GENERIC_UNARY`,
+//!    `SSA_GET_GLOBAL`), or GC allocation/safepoint (`SSA_ALLOC_VIRTUAL_OBJ`,
+//!    `SSA_ALLOC_CLOSURE`, `SSA_MATERIALIZE_OBJ`, `SSA_SAFEPOINT_POLL`) MUST
+//!    bump `heap_epoch` and invalidate ALL heap-dependent shape facts.
+//! 2. **Immutable SSA value survival**: Pure immutable SSA value facts (tag
+//!    facts on immutable SSA values, integer interval ranges on unboxed `TY_I32`
+//!    SSA values) survive `heap_epoch` bumps because SSA values are immutable.
+//! 3. **Exact Deoptimization Fidelity**: Never hoists any guard past an
+//!    observable side effect; only eliminates strictly dominated redundant
+//!    guards in-place while recording explicit `GuardImpliedCert` witnesses
+//!    carrying `(site, dominating_guard, ssa_value, heap_epoch, deopt_state)`.
+
+package x.script.jit.optimizing
+
+import framestate
+import graph
+import std.collections.{Vec}
+import x.script.{
+    BIN_LE, BIN_LT,
+    TAG_BOOL, TAG_FLOAT, TAG_INT,
+}
+
+pub const GUARD_KIND_TAG: u8 = 1
+pub const GUARD_KIND_OVERFLOW: u8 = 2
+pub const GUARD_KIND_SHAPE: u8 = 3
+pub const GUARD_KIND_RANGE: u8 = 4
+
+pub const I32_MIN_BOUND: i64 = -2147483648
+pub const I32_MAX_BOUND: i64 = 2147483647
+
+/// Explicit machine-checkable witness certificate for every guard or overflow
+/// check discharged by `eliminate_implied_guards` (`GUARD_IMPLIED`).
+@derive(BitwiseCopy)
+pub struct GuardImpliedCert {
+    pub site: i32,
+    pub dominating_guard: i32,
+    pub ssa_value: i32,
+    pub guard_kind: u8,
+    pub heap_epoch: u32,
+    pub deopt_state: i32,
+}
+
+@derive(BitwiseCopy)
+pub struct GuardElimStats {
+    pub tag_guards_eliminated: i64,
+    pub overflow_checks_eliminated: i64,
+    pub shape_guards_eliminated: i64,
+    pub heap_epoch_bumps: i64,
+    pub certs_issued: i64,
+}
+
+impl GuardElimStats {
+    pub fn zero() -> GuardElimStats {
+        return GuardElimStats {
+            tag_guards_eliminated: 0,
+            overflow_checks_eliminated: 0,
+            shape_guards_eliminated: 0,
+            heap_epoch_bumps: 0,
+            certs_issued: 0,
+        }
+    }
+
+    pub fn total_eliminated(self) -> i64 {
+        return self.tag_guards_eliminated + self.overflow_checks_eliminated + self.shape_guards_eliminated
+    }
+
+    pub fn merge_from(mut self, other: GuardElimStats) -> void {
+        self.tag_guards_eliminated += other.tag_guards_eliminated
+        self.overflow_checks_eliminated += other.overflow_checks_eliminated
+        self.shape_guards_eliminated += other.shape_guards_eliminated
+        self.heap_epoch_bumps += other.heap_epoch_bumps
+        self.certs_issued += other.certs_issued
+    }
+}
+
+pub struct GuardElimResult {
+    pub stats: GuardElimStats,
+    pub certs: Vec[GuardImpliedCert],
+}
+
+impl GuardElimResult {
+    pub fn empty() -> GuardElimResult {
+        return GuardElimResult {
+            stats: GuardElimStats.zero(),
+            certs: Vec[GuardImpliedCert].new(),
+        }
+    }
+
+    pub fn merge_from(mut self, other: GuardElimResult) -> void {
+        self.stats.merge_from(other.stats)
+        let cs = other.certs.as_slice()
+        let mut i: i64 = 0
+        while i < cs.len() {
+            self.certs.push(cs[i])
+            i += 1
+        }
+    }
+}
+
+/// CRITICAL SOUNDNESS GUARDRAIL (Astra Max):
+/// Returns `true` for ANY operation that may mutate heap object layouts/shapes,
+/// trigger reentrant JS execution, allocate on the GC heap, or cross a GC
+/// safepoint. Every such operation MUST bump `heap_epoch` and invalidate all
+/// heap-dependent shape facts!
+pub fn node_bumps_heap_epoch(node: NodeView) -> bool {
+    let op = node.op
+    return op == SSA_STORE_FIELD ||
+        op == SSA_STORE_SLOT ||
+        op == SSA_STORE_ELEM ||
+        op == SSA_CALL ||
+        op == SSA_GENERIC_BINARY ||
+        op == SSA_GENERIC_UNARY ||
+        op == SSA_GET_GLOBAL ||
+        op == SSA_ALLOC_VIRTUAL_OBJ ||
+        op == SSA_ALLOC_CLOSURE ||
+        op == SSA_MATERIALIZE_OBJ ||
+        op == SSA_SAFEPOINT_POLL
+}
+
+fn loop_has_heap_epoch_bump(g: SsaGraph, loop_header: i32) -> bool {
+    let nb = g.blocks.len()
+    let mut bi: i64 = 0
+    while bi < nb {
+        let b_depth = g.blocks.as_slice()[bi].loop_depth
+        let b_id = g.blocks.as_slice()[bi].id
+        if b_depth > 0 && (b_id == loop_header || g.dominates(loop_header, b_id)) {
+            let ns = g.blocks.as_slice()[bi].nodes.as_slice()
+            let mut ni: i64 = 0
+            while ni < ns.len() {
+                let nv = g.node_view(ns[ni])
+                if !nv.dead && node_bumps_heap_epoch(nv) {
+                    return true
+                }
+                ni += 1
+            }
+        }
+        bi += 1
+    }
+    return false
+}
+
+// Pure immutable SSA tag fact (survives heap_epoch bumps!).
+@derive(BitwiseCopy)
+struct SsaTagFact {
+    ssa_val: i32,
+    tag: u32,
+    dom_node: i32,
+}
+
+// Heap-dependent object shape fact (strictly scoped to a single heap_epoch!).
+@derive(BitwiseCopy)
+struct HeapShapeFact {
+    obj_id: i32,
+    shape_id: u32,
+    dom_guard: i32,
+    epoch: u32,
+}
+
+// Pure immutable SSA integer interval [min_v, max_v] (survives heap_epoch bumps!).
+@derive(BitwiseCopy)
+struct SsaRangeFact {
+    ssa_val: i32,
+    min_v: i64,
+    max_v: i64,
+    dom_node: i32,
+}
+
+@derive(BitwiseCopy)
+struct LoopIvRangeSeed {
+    true_blk: i32,
+    iv_id: i32,
+    min_v: i64,
+    max_v: i64,
+    dom_cond: i32,
+}
+
+fn find_tag_fact(facts: []SsaTagFact, ssa_val: i32, tag: u32) -> i32 {
+    let mut i: i64 = 0
+    while i < facts.len() {
+        if facts[i].ssa_val == ssa_val && facts[i].tag == tag {
+            return facts[i].dom_node
+        }
+        i += 1
+    }
+    return SSA_INVALID_NODE
+}
+
+fn find_heap_shape_fact(facts: []HeapShapeFact, obj_id: i32, shape_id: u32, epoch: u32) -> i32 {
+    let mut i: i64 = 0
+    while i < facts.len() {
+        if facts[i].obj_id == obj_id && facts[i].shape_id == shape_id && facts[i].epoch == epoch {
+            return facts[i].dom_guard
+        }
+        i += 1
+    }
+    return SSA_INVALID_NODE
+}
+
+fn find_range_fact(facts: []SsaRangeFact, ssa_val: i32) -> Option[SsaRangeFact] {
+    let mut i: i64 = 0
+    while i < facts.len() {
+        if facts[i].ssa_val == ssa_val {
+            return Some(facts[i])
+        }
+        i += 1
+    }
+    return None
+}
+
+fn upsert_range_fact(mut facts: Vec[SsaRangeFact], fact: SsaRangeFact) -> void {
+    let mut i: i64 = 0
+    while i < facts.len() {
+        if facts.as_slice()[i].ssa_val == fact.ssa_val {
+            let cur = facts.as_slice()[i]
+            let new_min = if fact.min_v > cur.min_v { fact.min_v } else { cur.min_v }
+            let new_max = if fact.max_v < cur.max_v { fact.max_v } else { cur.max_v }
+            if new_min <= new_max {
+                let _ = facts.set(i, SsaRangeFact {
+                    ssa_val: fact.ssa_val,
+                    min_v: new_min,
+                    max_v: new_max,
+                    dom_node: fact.dom_node,
+                })
+            }
+            return
+        }
+        i += 1
+    }
+    facts.push(fact)
+}
+
+fn fits_i32_range(v: i64) -> bool {
+    return v >= I32_MIN_BOUND && v <= I32_MAX_BOUND
+}
+
+/// Overflow-safe interval check for `AddI32Ovf(a, b)` over `[a_min, a_max]` and `[b_min, b_max]`.
+fn range_add_is_i32_safe(a_min: i64, a_max: i64, b_min: i64, b_max: i64) -> bool {
+    if !fits_i32_range(a_min) || !fits_i32_range(a_max) || !fits_i32_range(b_min) || !fits_i32_range(b_max) {
+        return false
+    }
+    if a_min > a_max || b_min > b_max {
+        return false
+    }
+    let lo = a_min + b_min
+    let hi = a_max + b_max
+    return fits_i32_range(lo) && fits_i32_range(hi)
+}
+
+/// Overflow-safe interval check for `SubI32Ovf(a, b)` over `[a_min, a_max]` and `[b_min, b_max]`.
+fn range_sub_is_i32_safe(a_min: i64, a_max: i64, b_min: i64, b_max: i64) -> bool {
+    if !fits_i32_range(a_min) || !fits_i32_range(a_max) || !fits_i32_range(b_min) || !fits_i32_range(b_max) {
+        return false
+    }
+    if a_min > a_max || b_min > b_max {
+        return false
+    }
+    let lo = a_min - b_max
+    let hi = a_max - b_min
+    return fits_i32_range(lo) && fits_i32_range(hi)
+}
+
+/// Overflow-safe & `-0.0`-safe interval check for `MulI32Ovf(a, b)`.
+/// Note: in JavaScript, `0 * (-neg) === -0.0` MUST deopt to `f64`!
+/// Therefore we only discharge `MulI32Ovf` when:
+///   1. All 4 corner products fit in `[-2147483648, 2147483647]` (using exact i64 products since operands are i32), AND
+///   2. `-0.0` is provably impossible: neither `(0 in [a] && b_min < 0)` nor `(0 in [b] && a_min < 0)`.
+fn range_mul_is_i32_safe(a_min: i64, a_max: i64, b_min: i64, b_max: i64) -> bool {
+    if !fits_i32_range(a_min) || !fits_i32_range(a_max) || !fits_i32_range(b_min) || !fits_i32_range(b_max) {
+        return false
+    }
+    if a_min > a_max || b_min > b_max {
+        return false
+    }
+    // Reject any possibility of JS `-0.0` (`0 * neg` or `neg * 0`).
+    let a_has_zero = a_min <= 0 && a_max >= 0
+    let b_has_zero = b_min <= 0 && b_max >= 0
+    if (a_has_zero && b_min < 0) || (b_has_zero && a_min < 0) {
+        return false
+    }
+    let p0 = a_min * b_min
+    let p1 = a_min * b_max
+    let p2 = a_max * b_min
+    let p3 = a_max * b_max
+    return fits_i32_range(p0) && fits_i32_range(p1) && fits_i32_range(p2) && fits_i32_range(p3)
+}
+
+/// Discover verified loop induction variable ranges from loop header branch guards:
+/// e.g., `iv = Phi(init_const, AddI32Ovf(iv, pos_const))` guarded by `iv < limit_const`
+/// or `iv <= limit_const` into single-predecessor `true_blk`.
+fn discover_iv_range_seeds(g: SsaGraph) -> Vec[LoopIvRangeSeed] {
+    let mut seeds = Vec[LoopIvRangeSeed].new()
+    let nb = g.blocks.len()
+    let mut bi: i64 = 0
+    while bi < nb {
+        let is_lh = g.blocks.as_slice()[bi].is_loop_header
+        let pre_id = g.blocks.as_slice()[bi].preheader_id
+        let b_nlen = g.blocks.as_slice()[bi].nodes.len()
+        if is_lh && pre_id >= 0 && b_nlen > 0 {
+            let term_id = g.blocks.as_slice()[bi].nodes.as_slice()[b_nlen - 1]
+            let term = g.node_view(term_id)
+            if !term.dead && term.op == SSA_BRANCH && term.in0 >= 0 {
+                let true_blk = term.aux_u32 as i32
+                let true_single_pred = true_blk >= 0 && (true_blk as i64) < nb &&
+                    g.blocks.as_slice()[true_blk as i64].preds.len() == 1
+                let cond = g.node_view(term.in0)
+                let cmp_op = cond.aux_u32 as u16
+                if true_single_pred && !cond.dead && cond.op == SSA_CMP_I32 && (cmp_op == BIN_LT || cmp_op == BIN_LE) {
+                    let iv_id = cond.in0
+                    let lim_id = cond.in1
+                    let lim_node = g.node_view(lim_id)
+                    if iv_id >= 0 && !lim_node.dead && lim_node.op == SSA_CONST_I32 &&
+                       fits_i32_range(lim_node.imm_i64) &&
+                       g.nodes.as_slice()[iv_id as i64].op == SSA_PHI &&
+                       g.nodes.as_slice()[iv_id as i64].block_id == (bi as i32) {
+                        let phi_inps = g.nodes.as_slice()[iv_id as i64].extra_inputs.as_slice()
+                        let phi_preds = g.nodes.as_slice()[iv_id as i64].phi_preds.as_slice()
+                        let mut init_ok = false
+                        let mut init_val: i64 = 0
+                        let mut backedges = 0
+                        let mut steps_ok = true
+                        let mut k: i64 = 0
+                        while k < phi_inps.len() && k < phi_preds.len() {
+                            let inp = phi_inps[k]
+                            let pred = phi_preds[k]
+                            let in_node = g.node_view(inp)
+                            if pred == pre_id {
+                                if !in_node.dead && in_node.op == SSA_CONST_I32 && fits_i32_range(in_node.imm_i64) {
+                                    init_ok = true
+                                    init_val = in_node.imm_i64
+                                } else {
+                                    init_ok = false
+                                    break
+                                }
+                            } else {
+                                backedges += 1
+                                let mut step_pos = false
+                                if !in_node.dead && in_node.op == SSA_ADD_I32_OVF && in_node.in0 == iv_id && in_node.in1 >= 0 {
+                                    let st = g.node_view(in_node.in1)
+                                    if !st.dead && st.op == SSA_CONST_I32 && st.imm_i64 > 0 && st.imm_i64 <= I32_MAX_BOUND {
+                                        step_pos = true
+                                    }
+                                }
+                                if !step_pos {
+                                    steps_ok = false
+                                    break
+                                }
+                            }
+                            k += 1
+                        }
+                        if init_ok && backedges > 0 && steps_ok {
+                            let hi = if cmp_op == BIN_LT { lim_node.imm_i64 - 1 } else { lim_node.imm_i64 }
+                            if init_val <= hi && fits_i32_range(hi) {
+                                seeds.push(LoopIvRangeSeed {
+                                    true_blk: true_blk,
+                                    iv_id: iv_id,
+                                    min_v: init_val,
+                                    max_v: hi,
+                                    dom_cond: cond.id,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        bi += 1
+    }
+    return move seeds
+}
+
+/// Run the certified `GUARD_IMPLIED` redundant guard elimination pass over `g`.
+///
+/// Eliminates:
+/// 1. Redundant `SSA_GUARD_TAG` checks on the same immutable SSA value dominated
+///    by an earlier check or typed producer (`BoxI32`, `BoxF64`, `ConstBool`),
+///    surviving across `heap_epoch` bumps.
+/// 2. Redundant `SSA_ADD_I32_OVF` / `SSA_SUB_I32_OVF` / `SSA_MUL_I32_OVF`
+///    overflow guards discharged by dominating proven `i32` value ranges (setting
+///    `SSA_FLAG_NO_OVERFLOW` while preserving exact `FrameState` metadata).
+/// 3. Redundant `SSA_GUARD_SHAPE` checks on the same object within a verified
+///    shape-stable `heap_epoch`, strictly invalidated by ANY property store,
+///    reentrant/helper call, GC allocation, or safepoint.
+pub fn eliminate_implied_guards(mut g: SsaGraph) -> GuardElimResult {
+    let mut res = GuardElimResult.empty()
+    let nb = g.blocks.len()
+    if nb == 0 || g.bailed_out {
+        return move res
+    }
+
+    g.compute_dominators()
+    g.detect_natural_loops()
+
+    let iv_seeds = discover_iv_range_seeds(g)
+    let rpo = g.compute_rpo()
+
+    let mut out_tags = Vec[Vec[SsaTagFact]].with_capacity(nb)
+    let mut out_shapes = Vec[Vec[HeapShapeFact]].with_capacity(nb)
+    let mut out_ranges = Vec[Vec[SsaRangeFact]].with_capacity(nb)
+    let mut out_epoch = Vec[u32].with_capacity(nb)
+    let mut processed = Vec[u8].with_capacity(nb)
+
+    let mut bi: i64 = 0
+    while bi < nb {
+        out_tags.push(Vec[SsaTagFact].new())
+        out_shapes.push(Vec[HeapShapeFact].new())
+        out_ranges.push(Vec[SsaRangeFact].new())
+        out_epoch.push(0)
+        processed.push(0)
+        bi += 1
+    }
+
+    let mut next_global_epoch: u32 = 1
+
+    let mut ri: i64 = 0
+    while ri < rpo.len() {
+        let bid = rpo.as_slice()[ri]
+        let preds = g.blocks.as_slice()[bid as i64].preds.as_slice()
+
+        let mut cur_tags = Vec[SsaTagFact].new()
+        let mut cur_shapes = Vec[HeapShapeFact].new()
+        let mut cur_ranges = Vec[SsaRangeFact].new()
+        let mut cur_epoch: u32 = 0
+
+        // Intersect predecessor facts cleanly.
+        let mut first_proc_pred: i32 = SSA_INVALID_BLOCK
+        let mut has_unprocessed_pred = false
+        let mut all_same_epoch = true
+        let mut pi: i64 = 0
+        while pi < preds.len() {
+            let p = preds[pi]
+            if p >= 0 && processed.as_slice()[p as i64] != 0 {
+                if first_proc_pred == SSA_INVALID_BLOCK {
+                    first_proc_pred = p
+                    cur_epoch = out_epoch.as_slice()[p as i64]
+                } else if out_epoch.as_slice()[p as i64] != cur_epoch {
+                    all_same_epoch = false
+                }
+            } else {
+                has_unprocessed_pred = true
+            }
+            pi += 1
+        }
+
+        // If joining divergent heap epochs or entering a loop whose body bumps
+        // heap_epoch, start a fresh bumped heap_epoch and drop heap shape facts!
+        // Pure immutable SSA tag & range facts from dominating blocks still survive!
+        let loop_bumps_heap = has_unprocessed_pred &&
+            (!g.blocks.as_slice()[bid as i64].is_loop_header || loop_has_heap_epoch_bump(g, bid))
+
+        if first_proc_pred != SSA_INVALID_BLOCK {
+            // 1. Intersect immutable SSA tag facts (must dominate `bid` and hold on all processed preds).
+            let seed_tags = out_tags.as_slice()[first_proc_pred as i64].as_slice()
+            let mut ti: i64 = 0
+            while ti < seed_tags.len() {
+                let tf = seed_tags[ti]
+                let dom_blk = g.nodes.as_slice()[tf.dom_node as i64].block_id
+                let mut ok = g.dominates(dom_blk, bid)
+                let mut pj: i64 = 0
+                while ok && pj < preds.len() {
+                    let p = preds[pj]
+                    if p >= 0 && processed.as_slice()[p as i64] != 0 {
+                        if find_tag_fact(out_tags.as_slice()[p as i64].as_slice(), tf.ssa_val, tf.tag) != tf.dom_node {
+                            ok = false
+                            break
+                        }
+                    }
+                    pj += 1
+                }
+                if ok {
+                    cur_tags.push(tf)
+                }
+                ti += 1
+            }
+
+            // 2. Intersect immutable SSA range facts (must dominate `bid`; widen intervals across joins).
+            let seed_ranges = out_ranges.as_slice()[first_proc_pred as i64].as_slice()
+            let mut rgi: i64 = 0
+            while rgi < seed_ranges.len() {
+                let rf = seed_ranges[rgi]
+                let dom_blk = if rf.dom_node >= 0 { g.nodes.as_slice()[rf.dom_node as i64].block_id } else { 0 }
+                let mut ok = g.dominates(dom_blk, bid)
+                let mut lo = rf.min_v
+                let mut hi = rf.max_v
+                let mut pj: i64 = 0
+                while ok && pj < preds.len() {
+                    let p = preds[pj]
+                    if p >= 0 && processed.as_slice()[p as i64] != 0 {
+                        if let Some(pf) = find_range_fact(out_ranges.as_slice()[p as i64].as_slice(), rf.ssa_val) {
+                            if pf.min_v < lo { lo = pf.min_v }
+                            if pf.max_v > hi { hi = pf.max_v }
+                        } else {
+                            ok = false
+                            break
+                        }
+                    }
+                    pj += 1
+                }
+                if ok {
+                    cur_ranges.push(SsaRangeFact {
+                        ssa_val: rf.ssa_val,
+                        min_v: lo,
+                        max_v: hi,
+                        dom_node: rf.dom_node,
+                    })
+                }
+                rgi += 1
+            }
+
+            // 3. Intersect heap-dependent shape facts ONLY if heap_epoch is unbroken!
+            if !loop_bumps_heap && all_same_epoch {
+                let seed_shapes = out_shapes.as_slice()[first_proc_pred as i64].as_slice()
+                let mut si: i64 = 0
+                while si < seed_shapes.len() {
+                    let sf = seed_shapes[si]
+                    let dom_blk = g.nodes.as_slice()[sf.dom_guard as i64].block_id
+                    let mut ok = sf.epoch == cur_epoch && g.dominates(dom_blk, bid)
+                    let mut pj: i64 = 0
+                    while ok && pj < preds.len() {
+                        let p = preds[pj]
+                        if p >= 0 && processed.as_slice()[p as i64] != 0 {
+                            if find_heap_shape_fact(out_shapes.as_slice()[p as i64].as_slice(), sf.obj_id, sf.shape_id, cur_epoch) != sf.dom_guard {
+                                ok = false
+                                break
+                            }
+                        }
+                        pj += 1
+                    }
+                    if ok {
+                        cur_shapes.push(sf)
+                    }
+                    si += 1
+                }
+            } else {
+                cur_epoch = next_global_epoch
+                next_global_epoch += 1
+                res.stats.heap_epoch_bumps += 1
+            }
+        }
+
+        // Seed verified loop IV range facts at single-predecessor loop body entry `true_blk`.
+        let mut sdi: i64 = 0
+        while sdi < iv_seeds.len() {
+            let sd = iv_seeds.as_slice()[sdi]
+            if sd.true_blk == bid {
+                upsert_range_fact(mut cur_ranges, SsaRangeFact {
+                    ssa_val: sd.iv_id,
+                    min_v: sd.min_v,
+                    max_v: sd.max_v,
+                    dom_node: sd.dom_cond,
+                })
+            }
+            sdi += 1
+        }
+
+        // Walk nodes in exact block schedule order (never hoist past side effects!).
+        let bnodes = g.blocks.as_slice()[bid as i64].nodes.clone()
+        let mut ni: i64 = 0
+        while ni < bnodes.len() {
+            let nid = bnodes.as_slice()[ni]
+            let node = g.node_view(nid)
+            if node.dead {
+                ni += 1
+                continue
+            }
+            let op = node.op
+
+            // Record immutable SSA producers (survive heap_epoch bumps!).
+            if op == SSA_CONST_I32 && fits_i32_range(node.imm_i64) {
+                upsert_range_fact(mut cur_ranges, SsaRangeFact {
+                    ssa_val: nid,
+                    min_v: node.imm_i64,
+                    max_v: node.imm_i64,
+                    dom_node: nid,
+                })
+            } else if op == SSA_BOX_I32 {
+                cur_tags.push(SsaTagFact { ssa_val: nid, tag: TAG_INT as u32, dom_node: nid })
+            } else if op == SSA_BOX_F64 {
+                cur_tags.push(SsaTagFact { ssa_val: nid, tag: TAG_FLOAT as u32, dom_node: nid })
+            } else if op == SSA_CONST_BOOL {
+                cur_tags.push(SsaTagFact { ssa_val: nid, tag: TAG_BOOL as u32, dom_node: nid })
+            } else if op == SSA_UNBOX_I32 && node.in0 >= 0 {
+                // Propagate range if unboxing a BoxI32 of a ranged value.
+                let src = g.node_view(node.in0)
+                if !src.dead && src.op == SSA_BOX_I32 && src.in0 >= 0 {
+                    if let Some(rf) = find_range_fact(cur_ranges.as_slice(), src.in0) {
+                        upsert_range_fact(mut cur_ranges, SsaRangeFact {
+                            ssa_val: nid,
+                            min_v: rf.min_v,
+                            max_v: rf.max_v,
+                            dom_node: rf.dom_node,
+                        })
+                    }
+                }
+            }
+
+            // 1. Heap-epoch barrier check (strict invalidation of all heap-dependent shape facts).
+            if node_bumps_heap_epoch(node) {
+                cur_shapes.clear()
+                cur_epoch = next_global_epoch
+                next_global_epoch += 1
+                res.stats.heap_epoch_bumps += 1
+                // Fresh allocation establishes its own initial shape in the NEW epoch only.
+                if op == SSA_ALLOC_VIRTUAL_OBJ && node.aux_u32 > 0 {
+                    cur_shapes.push(HeapShapeFact {
+                        obj_id: nid,
+                        shape_id: node.aux_u32,
+                        dom_guard: nid,
+                        epoch: cur_epoch,
+                    })
+                }
+                ni += 1
+                continue
+            }
+
+            // 2. Certified Redundant Tag Guard Elimination (pure immutable SSA value fact).
+            if op == SSA_GUARD_TAG && node.in0 >= 0 {
+                let src = node.in0
+                let req_tag = node.aux_u32
+                if (node.flags & SSA_FLAG_GUARD_NOT_TAG) != 0 {
+                    // Inverted guard (e.g. TDZ check `tag != TAG_UNINITIALIZED`): discharged if `src`
+                    // has ANY proven non-matching type or dominating tag fact!
+                    let sn = g.node_view(src)
+                    let mut dom_w: i32 = SSA_INVALID_NODE
+                    if !sn.dead && (sn.ty == TY_I32 || sn.ty == TY_F64 || sn.ty == TY_BOOL || sn.ty == TY_OBJ ||
+                                    sn.op == SSA_BOX_I32 || sn.op == SSA_BOX_F64 || sn.op == SSA_CONST_BOOL ||
+                                    sn.op == SSA_PARAM) {
+                        dom_w = src
+                    } else {
+                        let mut ti: i64 = 0
+                        while ti < cur_tags.len() {
+                            let tf = cur_tags.as_slice()[ti]
+                            if tf.ssa_val == src && tf.tag != req_tag {
+                                dom_w = tf.dom_node
+                                break
+                            }
+                            ti += 1
+                        }
+                    }
+                    if dom_w != SSA_INVALID_NODE {
+                        res.certs.push(GuardImpliedCert {
+                            site: nid,
+                            dominating_guard: dom_w,
+                            ssa_value: src,
+                            guard_kind: GUARD_KIND_TAG,
+                            heap_epoch: cur_epoch,
+                            deopt_state: node.fs_id,
+                        })
+                        res.stats.tag_guards_eliminated += 1
+                        res.stats.certs_issued += 1
+                        g.replace_all_uses(nid, src)
+                        g.kill_node(nid)
+                    }
+                } else {
+                    let dom_g = find_tag_fact(cur_tags.as_slice(), src, req_tag)
+                    if dom_g != SSA_INVALID_NODE {
+                        res.certs.push(GuardImpliedCert {
+                            site: nid,
+                            dominating_guard: dom_g,
+                            ssa_value: src,
+                            guard_kind: GUARD_KIND_TAG,
+                            heap_epoch: cur_epoch,
+                            deopt_state: node.fs_id,
+                        })
+                        res.stats.tag_guards_eliminated += 1
+                        res.stats.certs_issued += 1
+                        g.replace_all_uses(nid, dom_g)
+                        g.kill_node(nid)
+                    } else {
+                        cur_tags.push(SsaTagFact { ssa_val: src, tag: req_tag, dom_node: nid })
+                        cur_tags.push(SsaTagFact { ssa_val: nid, tag: req_tag, dom_node: nid })
+                    }
+                }
+            } else if op == SSA_GUARD_SHAPE && node.in0 >= 0 {
+                // 3. Certified Redundant Shape Guard Elimination within verified shape-stable heap_epoch!
+                let obj = node.in0
+                let exp_shape = node.aux_u32
+                let dom_g = find_heap_shape_fact(cur_shapes.as_slice(), obj, exp_shape, cur_epoch)
+                if dom_g != SSA_INVALID_NODE {
+                    res.certs.push(GuardImpliedCert {
+                        site: nid,
+                        dominating_guard: dom_g,
+                        ssa_value: obj,
+                        guard_kind: GUARD_KIND_SHAPE,
+                        heap_epoch: cur_epoch,
+                        deopt_state: node.fs_id,
+                    })
+                    res.stats.shape_guards_eliminated += 1
+                    res.stats.certs_issued += 1
+                    g.replace_all_uses(nid, dom_g)
+                    g.kill_node(nid)
+                } else {
+                    cur_shapes.push(HeapShapeFact {
+                        obj_id: obj,
+                        shape_id: exp_shape,
+                        dom_guard: nid,
+                        epoch: cur_epoch,
+                    })
+                    cur_shapes.push(HeapShapeFact {
+                        obj_id: nid,
+                        shape_id: exp_shape,
+                        dom_guard: nid,
+                        epoch: cur_epoch,
+                    })
+                }
+            } else if (op == SSA_ADD_I32_OVF || op == SSA_SUB_I32_OVF || op == SSA_MUL_I32_OVF) &&
+                      node.in0 >= 0 && node.in1 >= 0 {
+                // 4. Certified Arithmetic Overflow Guard Elimination via proven immutable SSA ranges!
+                if let Some(ra) = find_range_fact(cur_ranges.as_slice(), node.in0) {
+                    if let Some(rb) = find_range_fact(cur_ranges.as_slice(), node.in1) {
+                        let mut safe = false
+                        let mut out_lo: i64 = I32_MIN_BOUND
+                        let mut out_hi: i64 = I32_MAX_BOUND
+                        if op == SSA_ADD_I32_OVF && range_add_is_i32_safe(ra.min_v, ra.max_v, rb.min_v, rb.max_v) {
+                            safe = true
+                            out_lo = ra.min_v + rb.min_v
+                            out_hi = ra.max_v + rb.max_v
+                        } else if op == SSA_SUB_I32_OVF && range_sub_is_i32_safe(ra.min_v, ra.max_v, rb.min_v, rb.max_v) {
+                            safe = true
+                            out_lo = ra.min_v - rb.max_v
+                            out_hi = ra.max_v - rb.min_v
+                        } else if op == SSA_MUL_I32_OVF && range_mul_is_i32_safe(ra.min_v, ra.max_v, rb.min_v, rb.max_v) {
+                            safe = true
+                            let p0 = ra.min_v * rb.min_v
+                            let p1 = ra.min_v * rb.max_v
+                            let p2 = ra.max_v * rb.min_v
+                            let p3 = ra.max_v * rb.max_v
+                            out_lo = p0
+                            if p1 < out_lo { out_lo = p1 }
+                            if p2 < out_lo { out_lo = p2 }
+                            if p3 < out_lo { out_lo = p3 }
+                            out_hi = p0
+                            if p1 > out_hi { out_hi = p1 }
+                            if p2 > out_hi { out_hi = p2 }
+                            if p3 > out_hi { out_hi = p3 }
+                        }
+
+                        if safe {
+                            if (node.flags & SSA_FLAG_NO_OVERFLOW) == 0 {
+                                g.nodes.as_mut_slice()[nid as i64].flags = node.flags | SSA_FLAG_NO_OVERFLOW
+                                let dom_witness = if ra.dom_node >= 0 { ra.dom_node } else { rb.dom_node }
+                                res.certs.push(GuardImpliedCert {
+                                    site: nid,
+                                    dominating_guard: dom_witness,
+                                    ssa_value: nid,
+                                    guard_kind: GUARD_KIND_OVERFLOW,
+                                    heap_epoch: cur_epoch,
+                                    deopt_state: node.fs_id,
+                                })
+                                res.stats.overflow_checks_eliminated += 1
+                                res.stats.certs_issued += 1
+                            }
+                            upsert_range_fact(mut cur_ranges, SsaRangeFact {
+                                ssa_val: nid,
+                                min_v: out_lo,
+                                max_v: out_hi,
+                                dom_node: nid,
+                            })
+                        }
+                    }
+                }
+            }
+
+            ni += 1
+        }
+
+        let _ = out_tags.set(bid as i64, move cur_tags)
+        let _ = out_shapes.set(bid as i64, move cur_shapes)
+        let _ = out_ranges.set(bid as i64, move cur_ranges)
+        let _ = out_epoch.set(bid as i64, cur_epoch)
+        let _ = processed.set(bid as i64, 1)
+        ri += 1
+    }
+
+    g.compact_block_schedules()
+    return move res
+}

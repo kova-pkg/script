@@ -50,6 +50,7 @@ pub const QOP_INC_I32: u8 = 22               // LOAD_INT r_k, imm ; MOVE r_m, r_
 pub const QOP_GET_GLOBAL_CONST: u8 = 23      // Assumption-guarded const global load (O(1) cell validity check!)
 pub const QOP_GET_GLOBAL_LEX: u8 = 24        // Pre-remapped lexical global load fastpath
 pub const QOP_SET_GLOBAL_LEX: u8 = 25        // Pre-remapped mutable lexical global store fastpath
+pub const QOP_CALL_FAST_NATIVE: u8 = 26      // Zero-alloc fixed-arity (0..4) fast native call via direct numeric native_id!
 
 // Flags packed into `QuickOp.flags`
 pub const QFLAG_NONE: u8 = 0
@@ -778,6 +779,37 @@ impl DispatchPlan {
             aux0: -1,
             aux1: -1,
             aux2: -1,
+            aux3: -1,
+        })
+        self.quickened_count += 1
+    }
+
+    pub fn specialize_call_fast_native(
+        mut self,
+        pc: i64,
+        dst_reg: u16,
+        base_reg: u16,
+        argc: u16,
+        is_method: bool,
+        callee_oid: u32,
+        fast_host_id: i32,
+        has_bound_recv: bool,
+        eidx: i32,
+    ) -> void {
+        if pc < 0 || pc >= self.ops.len() { return }
+        let _ = self.ops.set(pc, QuickOp {
+            qop: QOP_CALL_FAST_NATIVE,
+            subop: if has_bound_recv { 1 } else { 0 },
+            len: 1,
+            flags: if is_method { 1 } else { 0 },
+            a: dst_reg,
+            b: base_reg,
+            c: argc,
+            d: 0,
+            imm: 0,
+            aux0: callee_oid as i32,
+            aux1: fast_host_id,
+            aux2: eidx,
             aux3: -1,
         })
         self.quickened_count += 1

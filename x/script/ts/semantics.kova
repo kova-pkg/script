@@ -1463,6 +1463,7 @@ impl LangSemantics for TsSemantics {
                 if orig.aux_val.is_object() || orig.aux_val.is_heap_string() { vm.realm.pinned_roots.push(orig.aux_val) }
                 let nidx = vm.realm.alloc_native_fn_slot(NativeFnCell {
                     name_atom: orig.name_atom, builtin_id: orig.builtin_id, host_idx: orig.host_idx,
+                    fast_host_id: orig.fast_host_id,
                     has_bound_recv: true, bound_recv: bthis, aux_i64: orig.aux_i64, aux_val: orig.aux_val,
                 })
                 let oid = vm.realm.alloc_object_with_proto(vm.realm.counter(CNT_PROTO_FUNCTION), EXOTIC_NATIVE_FN, nidx) catch err {
@@ -2546,7 +2547,7 @@ fn require_array_writable(flags: u16) -> Result[void, ScriptError] {
 
 fn dispatch_array_builtin(sem: TsSemantics, mut vm: RegisterVm, bid: i64, this_val: ScriptValue, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
     if bid == BI_ARRAY_CTOR {
-        let dummy = NativeFnCell { name_atom: 0, builtin_id: bid, host_idx: -1, has_bound_recv: false, bound_recv: ScriptValue.undefined(), aux_i64: 0, aux_val: ScriptValue.undefined() }
+        let dummy = NativeFnCell { name_atom: 0, builtin_id: bid, host_idx: -1, fast_host_id: -1, has_bound_recv: false, bound_recv: ScriptValue.undefined(), aux_i64: 0, aux_val: ScriptValue.undefined() }
         return sem.construct_builtin(vm, bid, args, dummy)
     }
     if bid == BI_ARRAY_IS_ARRAY {

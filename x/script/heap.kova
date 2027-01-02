@@ -157,6 +157,7 @@ pub struct NativeFnCell {
     pub name_atom: u32,
     pub builtin_id: i64,
     pub host_idx: i64,
+    pub fast_host_id: i32,
     pub has_bound_recv: bool,
     pub bound_recv: ScriptValue,
     pub aux_i64: i64,
@@ -441,6 +442,82 @@ pub struct HostCallCtx {
 
 pub type HostCallback = @no_suspend fn(HostCallCtx, mut Realm, Vec[ScriptValue]) -> Result[ScriptValue, ScriptError]
 
+/// Inline fixed-arity stack arguments (0..4) for zero-heap-allocation
+/// `JS <-> Native` fast interop (`S54-1`).
+@derive(BitwiseCopy)
+pub struct FastNativeArgs {
+    pub count: u8,
+    pub a0: ScriptValue,
+    pub a1: ScriptValue,
+    pub a2: ScriptValue,
+    pub a3: ScriptValue,
+}
+
+impl FastNativeArgs {
+    @no_suspend
+    pub fn empty() -> FastNativeArgs {
+        let u = ScriptValue.undefined()
+        return FastNativeArgs { count: 0, a0: u, a1: u, a2: u, a3: u }
+    }
+
+    @no_suspend
+    pub fn from1(a0: ScriptValue) -> FastNativeArgs {
+        let u = ScriptValue.undefined()
+        return FastNativeArgs { count: 1, a0: a0, a1: u, a2: u, a3: u }
+    }
+
+    @no_suspend
+    pub fn from2(a0: ScriptValue, a1: ScriptValue) -> FastNativeArgs {
+        let u = ScriptValue.undefined()
+        return FastNativeArgs { count: 2, a0: a0, a1: a1, a2: u, a3: u }
+    }
+
+    @no_suspend
+    pub fn from3(a0: ScriptValue, a1: ScriptValue, a2: ScriptValue) -> FastNativeArgs {
+        let u = ScriptValue.undefined()
+        return FastNativeArgs { count: 3, a0: a0, a1: a1, a2: a2, a3: u }
+    }
+
+    @no_suspend
+    pub fn from4(a0: ScriptValue, a1: ScriptValue, a2: ScriptValue, a3: ScriptValue) -> FastNativeArgs {
+        return FastNativeArgs { count: 4, a0: a0, a1: a1, a2: a2, a3: a3 }
+    }
+
+    @no_suspend
+    pub fn get(self, idx: i64) -> ScriptValue {
+        if idx == 0 { return self.a0 }
+        if idx == 1 { return self.a1 }
+        if idx == 2 { return self.a2 }
+        if idx == 3 { return self.a3 }
+        return ScriptValue.undefined()
+    }
+}
+
+pub type NativeFastFn0 = @no_suspend fn(HostCallCtx, mut Realm) -> Result[ScriptValue, ScriptError]
+pub type NativeFastFn1 = @no_suspend fn(HostCallCtx, mut Realm, ScriptValue) -> Result[ScriptValue, ScriptError]
+pub type NativeFastFn2 = @no_suspend fn(HostCallCtx, mut Realm, ScriptValue, ScriptValue) -> Result[ScriptValue, ScriptError]
+pub type NativeFastFn3 = @no_suspend fn(HostCallCtx, mut Realm, ScriptValue, ScriptValue, ScriptValue) -> Result[ScriptValue, ScriptError]
+pub type NativeFastFn4 = @no_suspend fn(HostCallCtx, mut Realm, ScriptValue, ScriptValue, ScriptValue, ScriptValue) -> Result[ScriptValue, ScriptError]
+pub type NativeFastFn = @no_suspend fn(HostCallCtx, mut Realm, FastNativeArgs) -> Result[ScriptValue, ScriptError]
+
+@derive(BitwiseCopy)
+pub enum FastNativeCallback {
+    Fn0(NativeFastFn0),
+    Fn1(NativeFastFn1),
+    Fn2(NativeFastFn2),
+    Fn3(NativeFastFn3),
+    Fn4(NativeFastFn4),
+    FnFixed(NativeFastFn),
+}
+
+@derive(BitwiseCopy)
+pub struct FastHostFnEntry {
+    pub native_id: u32,
+    pub name_atom: u32,
+    pub arity: u8,
+    pub callback: FastNativeCallback,
+}
+
 pub struct HostFnEntry {
     pub name: String,
     pub callback: HostCallback,
@@ -504,6 +581,8 @@ pub struct Realm {
     pub ics: Vec[InlineCache],
     pub microtasks: Vec[MicrotaskJob],
     pub host_fns: Vec[HostFnEntry],
+    pub fast_host_fns: Vec[FastHostFnEntry],
+    pub global_write_epoch: u64,
     pub externals: TaggedSlotMap[ExternalResourceTag, i64],
     external_handles: Vec[Handle[ExternalResourceTag]],
     pub pinned_roots: Vec[ScriptValue],
@@ -617,6 +696,8 @@ impl Realm {
             ics: Vec[InlineCache].with_capacity(64),
             microtasks: Vec[MicrotaskJob].with_capacity(16),
             host_fns: Vec[HostFnEntry].with_capacity(8),
+            fast_host_fns: Vec[FastHostFnEntry].with_capacity(0),
+            global_write_epoch: 0,
             externals: TaggedSlotMap[ExternalResourceTag, i64].with_capacity(8),
             external_handles: Vec[Handle[ExternalResourceTag]].with_capacity(8),
             pinned_roots: Vec[ScriptValue].with_capacity(16),
@@ -758,6 +839,7 @@ impl Realm {
             name_atom: name_atom,
             builtin_id: builtin_id,
             host_idx: host_idx,
+            fast_host_id: -1,
             has_bound_recv: false,
             bound_recv: ScriptValue.undefined(),
             aux_i64: 0,
@@ -768,6 +850,26 @@ impl Realm {
             return Err(err)
         }
         // Materialize `.name` as configurable, non-writable, non-enumerable own data property.
+        self.define_own_prop(obj_id, ATOM_NAME, ScriptValue.from_atom(name_atom), PROP_CONFIGURABLE)?
+        return Ok(obj_id)
+    }
+
+    pub fn alloc_fast_native_fn(mut self, name: String, fast_host_id: i32) -> Result[u32, ScriptError] {
+        let name_atom = self.atoms.intern(name)
+        let fn_idx = self.alloc_native_fn_slot(NativeFnCell {
+            name_atom: name_atom,
+            builtin_id: -1,
+            host_idx: -1,
+            fast_host_id: fast_host_id,
+            has_bound_recv: false,
+            bound_recv: ScriptValue.undefined(),
+            aux_i64: 0,
+            aux_val: ScriptValue.undefined(),
+        })
+        let obj_id = self.alloc_object_with_proto(self.counter(CNT_PROTO_FUNCTION), EXOTIC_NATIVE_FN, fn_idx) catch err {
+            let _ = self.release_exotic_side_slot(EXOTIC_NATIVE_FN, fn_idx as i64)
+            return Err(err)
+        }
         self.define_own_prop(obj_id, ATOM_NAME, ScriptValue.from_atom(name_atom), PROP_CONFIGURABLE)?
         return Ok(obj_id)
     }

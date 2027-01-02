@@ -37,6 +37,7 @@ pub const PIC_MAX_ENTRIES: u8 = 4
 pub const PIC_KIND_OWN_DATA: u8 = 0
 pub const PIC_KIND_PROTO_DATA: u8 = 1
 
+@repr(.c)
 @derive(BitwiseCopy)
 pub struct PicEntry {
     pub shape_id: i32,
@@ -63,6 +64,7 @@ impl PicEntry {
 
 /// Inline 4-way PIC: `Uninitialized -> Monomorphic -> Polymorphic(2..4) -> Megamorphic`.
 /// Zero nested heap allocations (`@derive(BitwiseCopy)`).
+@repr(.c)
 @derive(BitwiseCopy)
 pub struct ShapePic {
     pub state: u8,

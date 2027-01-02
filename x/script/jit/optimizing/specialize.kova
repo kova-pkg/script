@@ -8,11 +8,12 @@ package x.script.jit.optimizing
 
 import framestate
 import graph
+import guard_elim
 import std.collections.{HashMap, Vec}
 import x.script.{
     BIN_ADD, BIN_DIV, BIN_EQ_STRICT, BIN_GE, BIN_GT, BIN_LE, BIN_LT, BIN_MUL,
     BIN_NE_STRICT, BIN_SUB,
-    TAG_FLOAT, TAG_INT,
+    TAG_FLOAT, TAG_INT, UN_POS,
     bits_to_f64, f64_to_bits,
 }
 
@@ -153,7 +154,62 @@ fn specialize_generic_ops(mut g: SsaGraph, feedback: FeedbackProfile, mut stats:
     while i < n_count {
         if g.bailed_out { return }
         let node = g.node_view(i as i32)
-        if node.dead || node.op != SSA_GENERIC_BINARY {
+        if node.dead {
+            i += 1
+            continue
+        }
+        // Specialize `UN_POS` (emitted by `i++` / `+x`) into zero-overhead identity + tag guard!
+        if node.op == SSA_GENERIC_UNARY && (node.aux_u32 as u16) == UN_POS && node.in0 >= 0 {
+            let src = node.in0
+            let sn = g.node_view(src)
+            if !sn.dead {
+                let mut is_i32_pos = node_is_proven_i32(g, src)
+                let mut is_f64_pos = !is_i32_pos && node_is_proven_f64(g, src)
+                if !is_i32_pos && !is_f64_pos && sn.op == SSA_PHI {
+                    // Check if any non-self Phi operand is already BoxI32/TY_I32 (e.g. `for (let i = 0; ...; i++)`)!
+                    let ex = g.nodes.as_slice()[src as i64].extra_inputs.as_slice()
+                    let mut ei: i64 = 0
+                    while ei < ex.len() {
+                        if ex[ei] != src && node_is_proven_i32(g, ex[ei]) {
+                            is_i32_pos = true
+                            break
+                        }
+                        if ex[ei] != src && node_is_proven_f64(g, ex[ei]) {
+                            is_f64_pos = true
+                        }
+                        ei += 1
+                    }
+                }
+                if is_i32_pos {
+                    let g_id = if sn.ty == TY_I32 {
+                        src
+                    } else {
+                        let gt = g.insert_before_node(node.id, SSA_GUARD_TAG, TY_ANY, src, SSA_INVALID_NODE, SSA_INVALID_NODE, TAG_INT as u32, DEOPT_TYPE_GUARD, 0, node.fs_id, node.kbc_pc)
+                        let ub = g.insert_before_node(node.id, SSA_UNBOX_I32, TY_I32, gt, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, node.fs_id, node.kbc_pc)
+                        g.insert_before_node(node.id, SSA_BOX_I32, TY_ANY, ub, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, node.kbc_pc)
+                    }
+                    if g.bailed_out { return }
+                    g.replace_all_uses(node.id, g_id)
+                    g.kill_node(node.id)
+                    stats.ops_specialized_i32 += 1
+                } else if is_f64_pos {
+                    let g_id = if sn.ty == TY_F64 {
+                        src
+                    } else {
+                        let gt = g.insert_before_node(node.id, SSA_GUARD_TAG, TY_ANY, src, SSA_INVALID_NODE, SSA_INVALID_NODE, TAG_FLOAT as u32, DEOPT_TYPE_GUARD, 0, node.fs_id, node.kbc_pc)
+                        let ub = g.insert_before_node(node.id, SSA_UNBOX_F64, TY_F64, gt, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, node.fs_id, node.kbc_pc)
+                        g.insert_before_node(node.id, SSA_BOX_F64, TY_ANY, ub, SSA_INVALID_NODE, SSA_INVALID_NODE, 0, 0, 0, SSA_INVALID_FS, node.kbc_pc)
+                    }
+                    if g.bailed_out { return }
+                    g.replace_all_uses(node.id, g_id)
+                    g.kill_node(node.id)
+                    stats.ops_specialized_f64 += 1
+                }
+            }
+            i += 1
+            continue
+        }
+        if node.op != SSA_GENERIC_BINARY {
             i += 1
             continue
         }
@@ -425,7 +481,7 @@ fn annihilate_boxes_and_tag_guards(mut g: SsaGraph, mut stats: SpecializeStats) 
                     ni += 1
                     continue
                 }
-                if node.op == SSA_GUARD_TAG {
+                if node.op == SSA_GUARD_TAG && (node.flags & SSA_FLAG_GUARD_NOT_TAG) == 0 {
                     let src = node.in0
                     if src >= 0 {
                         let snode = g.node_view(src)
@@ -520,7 +576,7 @@ fn annihilate_boxes_and_tag_guards(mut g: SsaGraph, mut stats: SpecializeStats) 
                                 g.move_node_before_terminator(nid, pre)
                                 g.nodes.as_mut_slice()[nid as i64].fs_id = pre_fs
                                 g.nodes.as_mut_slice()[nid as i64].kbc_pc = pre_pc
-                                if node.op == SSA_GUARD_TAG {
+                                if node.op == SSA_GUARD_TAG && (node.flags & SSA_FLAG_GUARD_NOT_TAG) == 0 {
                                     stats.tag_guards_hoisted += 1
                                 }
                             }
@@ -1549,12 +1605,28 @@ pub fn run_specialize(mut g: SsaGraph, feedback: FeedbackProfile) -> SpecializeS
 }
 
 pub fn run_specialize_ex(mut g: SsaGraph, feedback: FeedbackProfile, preserve_block_fs: bool) -> SpecializeStats {
+    let (stats, _ge) = run_specialize_with_guards(mut g, feedback, preserve_block_fs)
+    return stats
+}
+
+pub fn run_specialize_with_guards(
+    mut g: SsaGraph,
+    feedback: FeedbackProfile,
+    preserve_block_fs: bool,
+) -> (SpecializeStats, GuardElimResult) {
     let mut stats = SpecializeStats.zero()
     g.compute_dominators()
     g.detect_natural_loops()
 
     specialize_generic_ops(mut g, feedback, mut stats)
     unbox_loop_phis(mut g, mut stats)
+    // Certified GUARD_IMPLIED pass runs before legacy tag/shape cleanup so every
+    // dominated tag, overflow, and same-epoch shape elimination gets an explicit
+    // GuardImpliedCert with strict heap_epoch invalidation!
+    let ge = eliminate_implied_guards(mut g)
+    stats.tags_eliminated += ge.stats.tag_guards_eliminated
+    stats.shape_guards_eliminated += ge.stats.shape_guards_eliminated
+
     annihilate_boxes_and_tag_guards(mut g, mut stats)
     anchor_assumptions(mut g, mut stats)
     hoist_and_elim_shape_guards(mut g, mut stats)
@@ -1564,5 +1636,5 @@ pub fn run_specialize_ex(mut g: SsaGraph, feedback: FeedbackProfile, preserve_bl
 
     g.compute_dominators()
     g.detect_natural_loops()
-    return stats
+    return (stats, move ge)
 }

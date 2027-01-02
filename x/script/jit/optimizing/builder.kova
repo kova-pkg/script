@@ -17,14 +17,15 @@ import graph
 import std.collections.{HashMap, Vec}
 import x.script.{
     CompiledFunc, Instr, ScriptValue,
-    OP_ARR_PUSH, OP_BINARY, OP_CALL, OP_CALL_METHOD, OP_CLOSURE,
+    OP_ARR_PUSH, OP_BINARY, OP_CALL, OP_CALL_METHOD, OP_CHECK_TDZ, OP_CLOSE_UPVALS,
+    OP_CLOSURE,
     OP_GET_ELEM, OP_GET_GLOBAL, OP_GET_PROP_IC, OP_GET_THIS, OP_GET_UPVAL,
     OP_JUMP, OP_JUMP_IF_FALSE, OP_JUMP_IF_NOT_UNDEF, OP_JUMP_IF_NULLISH,
     OP_JUMP_IF_TRUE, OP_LOAD_BOOL, OP_LOAD_CONST, OP_LOAD_INT, OP_LOAD_NULL,
     OP_LOAD_UNDEF, OP_LOAD_UNINIT, OP_LOOP_BACKEDGE, OP_MOVE, OP_NEW_ARR,
     OP_NEW_OBJ, OP_NOP, OP_RETURN, OP_SET_ELEM, OP_SET_PROP_IC, OP_THROW,
     OP_UNARY,
-    TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NULL, TAG_UNDEFINED,
+    TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NULL, TAG_UNDEFINED, TAG_UNINITIALIZED,
 }
 
 @derive(BitwiseCopy)
@@ -344,7 +345,8 @@ fn is_supported_kbc_op(op: u8) -> bool {
         op == OP_CLOSURE || op == OP_CALL || op == OP_CALL_METHOD || op == OP_GET_GLOBAL ||
         op == OP_GET_THIS || op == OP_GET_UPVAL || op == OP_ARR_PUSH || op == OP_LOOP_BACKEDGE ||
         op == OP_JUMP || op == OP_JUMP_IF_TRUE || op == OP_JUMP_IF_FALSE ||
-        op == OP_JUMP_IF_NULLISH || op == OP_JUMP_IF_NOT_UNDEF || op == OP_RETURN || op == OP_THROW
+        op == OP_JUMP_IF_NULLISH || op == OP_JUMP_IF_NOT_UNDEF || op == OP_RETURN || op == OP_THROW ||
+        op == OP_CHECK_TDZ || op == OP_CLOSE_UPVALS
 }
 
 /// Compute exact backward KBC register liveness bitmasks (`live_in[pc]`) so
@@ -432,7 +434,7 @@ fn compute_kbc_liveness(func: CompiledFunc) -> Vec[u64] {
                     }
                 } else if op == OP_JUMP_IF_TRUE || op == OP_JUMP_IF_FALSE ||
                           op == OP_JUMP_IF_NULLISH || op == OP_JUMP_IF_NOT_UNDEF ||
-                          op == OP_RETURN {
+                          op == OP_RETURN || op == OP_CHECK_TDZ {
                     use_m = reg_bit(ins.a)
                 }
 
@@ -699,10 +701,29 @@ pub fn build_ssa_from_kbc(
             let live_m = live_in.as_slice()[pc]
             let live_after = if pc + 1 < n { live_in.as_slice()[pc + 1] } else { live_m }
 
-            if op == OP_NOP {
-                // no-op
-            } else if op == OP_LOAD_UNDEF || op == OP_LOAD_UNINIT {
+            if op == OP_NOP || op == OP_CLOSE_UPVALS {
+                // no-op (when func has no closures/upvalues)
+            } else if op == OP_CHECK_TDZ {
+                let src = read_var_iter(mut g, mut st, bid, ins.a)
+                if src >= 0 {
+                    let sv = g.node_view(src)
+                    let provably_init = sv.op == SSA_BOX_I32 || sv.op == SSA_BOX_F64 ||
+                        sv.op == SSA_CONST_BOOL || sv.op == SSA_PARAM ||
+                        sv.op == SSA_ALLOC_VIRTUAL_OBJ || sv.ty == TY_I32 ||
+                        sv.ty == TY_F64 || sv.ty == TY_BOOL || sv.ty == TY_OBJ
+                    if !provably_init {
+                        let fs_id = snapshot_framestate(mut g, mut st, bid, pc32, false, pc, live_m, -1)
+                        let gd = g.append_node(bid, SSA_GUARD_TAG, TY_ANY, src, SSA_INVALID_NODE, SSA_INVALID_NODE, TAG_UNINITIALIZED as u32, DEOPT_TYPE_GUARD, 0, fs_id, pc32)
+                        if gd >= 0 {
+                            g.nodes.as_mut_slice()[gd as i64].flags = SSA_FLAG_GUARD_NOT_TAG
+                        }
+                    }
+                }
+            } else if op == OP_LOAD_UNDEF {
                 let n_id = g.append_node(bid, SSA_CONST_TAGGED, TY_ANY, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, TAG_UNDEFINED as u32, 0, 0, SSA_INVALID_FS, pc32)
+                st.write_var(bid, ins.a, n_id)
+            } else if op == OP_LOAD_UNINIT {
+                let n_id = g.append_node(bid, SSA_CONST_TAGGED, TY_ANY, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, TAG_UNINITIALIZED as u32, 0, 0, SSA_INVALID_FS, pc32)
                 st.write_var(bid, ins.a, n_id)
             } else if op == OP_LOAD_NULL {
                 let n_id = g.append_node(bid, SSA_CONST_TAGGED, TY_ANY, SSA_INVALID_NODE, SSA_INVALID_NODE, SSA_INVALID_NODE, TAG_NULL as u32, 0, 0, SSA_INVALID_FS, pc32)

@@ -77,7 +77,97 @@ impl Realm {
         }
         self.host_fns.push(HostFnEntry { name: "" + name, callback: callback })
         let _ = self.globals.insert(atom as i64, fn_val)
+        self.global_write_epoch += 1
         return Ok(fn_val)
+    }
+
+    pub fn register_host_fast_fn_raw(
+        mut self,
+        name: String,
+        arity: u8,
+        callback: FastNativeCallback,
+    ) -> Result[(u32, ScriptValue), ScriptError] {
+        let fast_id = self.fast_host_fns.len() as u32
+        let fn_obj = self.alloc_fast_native_fn(name, fast_id as i32)?
+        let fn_val = ScriptValue.from_object(fn_obj)
+        let atom = self.atoms.intern(name)
+        let goid = self.counter(CNT_GLOBAL_OBJ)
+        if goid >= 0 && self.is_object_alive(goid as u32) {
+            let gidx = goid as i64
+            let gflags = self.objects.as_slice()[gidx].flags
+            let gsh = self.objects.as_slice()[gidx].shape_id
+            if let Some(prop) = self.shapes.find_prop(gsh, atom) {
+                if (gflags & OBJ_FROZEN) != 0 || (prop.attrs & PROP_ACCESSOR) != 0 || (prop.attrs & PROP_WRITABLE) == 0 {
+                    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot redefine non-writable global property"))
+                }
+                let _ = self.objects.as_mut_slice()[gidx].slots.set(prop.slot as i64, fn_val)
+            } else {
+                self.define_own_prop(goid as u32, atom, fn_val, PROP_DEFAULT)?
+            }
+        }
+        self.fast_host_fns.push(FastHostFnEntry {
+            native_id: fast_id,
+            name_atom: atom,
+            arity: arity,
+            callback: callback,
+        })
+        let _ = self.globals.insert(atom as i64, fn_val)
+        self.global_write_epoch += 1
+        return Ok((fast_id, fn_val))
+    }
+
+    pub fn register_host_fast_fn0(mut self, name: String, cb: NativeFastFn0) -> Result[u32, ScriptError] {
+        let (id, _) = self.register_host_fast_fn_raw(name, 0, FastNativeCallback.Fn0(cb))?
+        return Ok(id)
+    }
+
+    pub fn register_host_fast_fn1(mut self, name: String, cb: NativeFastFn1) -> Result[u32, ScriptError] {
+        let (id, _) = self.register_host_fast_fn_raw(name, 1, FastNativeCallback.Fn1(cb))?
+        return Ok(id)
+    }
+
+    pub fn register_host_fast_fn2(mut self, name: String, cb: NativeFastFn2) -> Result[u32, ScriptError] {
+        let (id, _) = self.register_host_fast_fn_raw(name, 2, FastNativeCallback.Fn2(cb))?
+        return Ok(id)
+    }
+
+    pub fn register_host_fast_fn3(mut self, name: String, cb: NativeFastFn3) -> Result[u32, ScriptError] {
+        let (id, _) = self.register_host_fast_fn_raw(name, 3, FastNativeCallback.Fn3(cb))?
+        return Ok(id)
+    }
+
+    pub fn register_host_fast_fn4(mut self, name: String, cb: NativeFastFn4) -> Result[u32, ScriptError] {
+        let (id, _) = self.register_host_fast_fn_raw(name, 4, FastNativeCallback.Fn4(cb))?
+        return Ok(id)
+    }
+
+    pub fn register_host_fast_fn(mut self, name: String, arity: u8, cb: NativeFastFn) -> Result[u32, ScriptError] {
+        let (id, _) = self.register_host_fast_fn_raw(name, arity, FastNativeCallback.FnFixed(cb))?
+        return Ok(id)
+    }
+
+    /// Direct numeric `native_id` table lookup & zero-heap-alloc invocation (`S54-1`).
+    @no_suspend
+    pub fn call_fast_native_by_id(
+        mut self,
+        native_id: u32,
+        this_val: ScriptValue,
+        args: FastNativeArgs,
+    ) -> Result[ScriptValue, ScriptError] {
+        let idx = native_id as i64
+        if idx < 0 || idx >= self.fast_host_fns.len() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid fast native_id"))
+        }
+        let cb = self.fast_host_fns.as_slice()[idx].callback
+        let ctx = HostCallCtx { this_val: this_val }
+        return match cb {
+            FastNativeCallback.Fn0(f) => f(ctx, mut self),
+            FastNativeCallback.Fn1(f) => f(ctx, mut self, args.a0),
+            FastNativeCallback.Fn2(f) => f(ctx, mut self, args.a0, args.a1),
+            FastNativeCallback.Fn3(f) => f(ctx, mut self, args.a0, args.a1, args.a2),
+            FastNativeCallback.Fn4(f) => f(ctx, mut self, args.a0, args.a1, args.a2, args.a3),
+            FastNativeCallback.FnFixed(f) => f(ctx, mut self, args),
+        }
     }
 
     pub fn try_set_global(mut self, name: String, val: ScriptValue, is_const: bool) -> Result[void, ScriptError] {
@@ -106,6 +196,7 @@ impl Realm {
             }
         }
         let _ = self.globals.insert(atom as i64, val)
+        self.global_write_epoch += 1
         if is_const {
             let _ = self.const_globals.insert(atom as i64, 1)
         }

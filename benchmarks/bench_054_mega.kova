@@ -1,0 +1,166 @@
+//! 0.5.4 Mega-Branch (`S54-JIT`) Focused Benchmark Suite:
+//! Measures exact `--release` performance for:
+//!   1. `arith_loop_t2` (hot unboxed i32 loop promoted to T2 native `x.isa`)
+//!   2. `shape_ic_props_fn` (hot property loop with T1 4-way PIC & T2 hoisted/GUARD_IMPLIED shape guards)
+//!   3. `bitwise_shift_loop` (T1 Baseline JIT native bitwise/shift opcodes)
+//!   4. `f64_arith_loop` (T1 Baseline JIT hardware FP registers)
+//!   5. `js_to_native_100k_legacy` vs `js_to_native_100k_fast` vs `direct_native_id_100k` (ns/call!)
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.task.{monotonic_now_ns}
+import x.script.{
+    FastNativeArgs, HostCallCtx, Realm, SandboxLimits, ScriptError, ScriptValue, TierPolicy,
+}
+import x.script.ts.{TsRuntime}
+
+@no_suspend
+fn bench_legacy_add(_ctx: HostCallCtx, mut _realm: Realm, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let a = if args.len() > 0 { args.iter_get(0).payload } else { 0 }
+    let b = if args.len() > 1 { args.iter_get(1).payload } else { 0 }
+    return Ok(ScriptValue.from_i64(a + b))
+}
+
+@no_suspend
+fn bench_fast_add(_ctx: HostCallCtx, mut _realm: Realm, a0: ScriptValue, a1: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    return Ok(ScriptValue.from_i64(a0.payload + a1.payload))
+}
+
+fn median_of(mut xs: Vec[i64]) -> i64 {
+    let mut i = 1
+    while i < xs.len() {
+        let v = xs.iter_get(i)
+        let mut j = i - 1
+        while j >= 0 && xs.iter_get(j) > v {
+            let _ = xs.set(j + 1, xs.iter_get(j))
+            j -= 1
+        }
+        let _ = xs.set(j + 1, v)
+        i += 1
+    }
+    return xs.iter_get(xs.len() / 2)
+}
+
+fn bench_js_fn(mut rt: TsRuntime, setup: String, call_expr: String, warmup: i64, iters: i64) -> i64 {
+    let _ = rt.eval(setup) catch err { println(err.format()); return -1 }
+    let mut i = 0
+    while i < warmup {
+        rt.vm.realm.set_fuel(200000000)
+        let _ = rt.eval(call_expr) catch err { println(err.format()); return -1 }
+        i += 1
+    }
+    let mut samples = Vec[i64].with_capacity(iters)
+    i = 0
+    while i < iters {
+        rt.vm.realm.set_fuel(200000000)
+        let t0 = monotonic_now_ns()
+        let _ = rt.eval(call_expr) catch err { println(err.format()); return -1 }
+        samples.push(monotonic_now_ns() - t0)
+        i += 1
+    }
+    return median_of(samples)
+}
+
+pub fn main() -> i64 {
+    let limits = SandboxLimits { fuel: 200000000, max_call_depth: 128, max_objects: 2000000 }
+    let mut rt = TsRuntime.with_limits(limits, 64 * 1024 * 1024) catch err {
+        println(err.format())
+        return 1
+    }
+    defer rt.destroy()
+
+    let _ = rt.register_fn("legacyAdd", bench_legacy_add) catch err { println(err.format()); return 2 }
+    let fast_id = rt.register_fast_fn2("fastAdd", bench_fast_add) catch err { println(err.format()); return 3 }
+
+    // 1. Arith loop 20k iterations (promoted to T2 native unboxed x.isa!)
+    let arith_ns = bench_js_fn(
+        mut rt,
+        "function benchArith() { let total = 0; for (let r = 0; r < 2; r++) { let s = 0; for (let i = 1; i <= 10000; i++) s += i; total = s; } return total; }\n" +
+        "for (let w = 0; w < 10; w++) benchArith();",
+        "benchArith();",
+        3,
+        15,
+    )
+
+    // 2. Shape IC props 10k iterations (T2 hoisted + GUARD_IMPLIED eliminated shape checks!)
+    let shape_ns = bench_js_fn(
+        mut rt,
+        "const __rec = { x: 1, y: 2, z: 4 };\n" +
+        "function benchShape(rec) { let total = 0; for (let i = 0; i < 10000; i++) total += rec.x + rec.y + rec.z; return total; }\n" +
+        "for (let w = 0; w < 10; w++) benchShape(__rec);",
+        "benchShape(__rec);",
+        3,
+        15,
+    )
+
+    // 3. Bitwise & shift 10k loop (T1 Baseline JIT native!)
+    let bit_ns = bench_js_fn(
+        mut rt,
+        "function benchBitwise() { let h = 1234567; for (let i = 0; i < 10000; i++) h = ((h << 5) ^ (h >> 3) ^ (i & 255) | 1); return h; }\n" +
+        "for (let w = 0; w < 10; w++) benchBitwise();",
+        "benchBitwise();",
+        3,
+        15,
+    )
+
+    // 4. f64 10k loop (T1 Baseline JIT hardware FP registers!)
+    let f64_ns = bench_js_fn(
+        mut rt,
+        "function benchF64() { let x = 0.5; for (let i = 0; i < 10000; i++) x = (x + 1.25) * 1.0 - 0.25; return x; }\n" +
+        "for (let w = 0; w < 10; w++) benchF64();",
+        "benchF64();",
+        3,
+        15,
+    )
+
+    // 5. 100k JS <-> Native calls: legacy variadic vs fast zero-alloc vs direct native_id!
+    let legacy_100k_ns = bench_js_fn(
+        mut rt,
+        "function benchLegacy100k() { let s = 0; for (let i = 0; i < 100000; i++) s = legacyAdd(s, 1); return s; }",
+        "benchLegacy100k();",
+        1,
+        5,
+    )
+    let fast_100k_ns = bench_js_fn(
+        mut rt,
+        "function benchFast100k() { let s = 0; for (let i = 0; i < 100000; i++) s = fastAdd(s, 1); return s; }",
+        "benchFast100k();",
+        1,
+        5,
+    )
+
+    // Direct numeric native_id 100k calls from Kova host!
+    let mut dsamples = Vec[i64].with_capacity(5)
+    let mut drep = 0
+    while drep < 5 {
+        let t0 = monotonic_now_ns()
+        let mut s: i64 = 0
+        let mut k: i64 = 0
+        while k < 100000 {
+            let rv = rt.call_fast_native_by_id(
+                fast_id,
+                ScriptValue.undefined(),
+                FastNativeArgs.from2(ScriptValue.from_i64(s), ScriptValue.from_i64(1)),
+            ) catch err { println(err.format()); return 4 }
+            s = rv.payload
+            k += 1
+        }
+        dsamples.push(monotonic_now_ns() - t0)
+        drep += 1
+    }
+    let direct_100k_ns = median_of(dsamples)
+
+    let m = rt.jit_metrics()
+    println("{\"arith_loop_fn_us\":" + fmt_i64(arith_ns / 1000) +
+        ",\"shape_ic_props_fn_us\":" + fmt_i64(shape_ns / 1000) +
+        ",\"bitwise_loop_10k_us\":" + fmt_i64(bit_ns / 1000) +
+        ",\"f64_loop_10k_us\":" + fmt_i64(f64_ns / 1000) +
+        ",\"legacy_native_100k_ns_per_call\":" + fmt_i64(legacy_100k_ns / 100000) +
+        ",\"fast_native_100k_ns_per_call\":" + fmt_i64(fast_100k_ns / 100000) +
+        ",\"direct_native_id_100k_ns_per_call\":" + fmt_i64(direct_100k_ns / 100000) +
+        ",\"t1_compiles\":" + fmt_i64(m.t1_compiles) +
+        ",\"t2_native_compiles\":" + fmt_i64(m.t2_native_compiles) +
+        ",\"t2_native_entries\":" + fmt_i64(m.t2_native_entries) +
+        ",\"t2_guard_certs\":" + fmt_i64(m.t2_guard_certs) + "}")
+    return 0
+}

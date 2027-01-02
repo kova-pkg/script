@@ -17,6 +17,13 @@ pub const SSA_INVALID_NODE: i32 = -1
 pub const SSA_INVALID_BLOCK: i32 = -1
 pub const SSA_INVALID_FS: i32 = -1
 
+// Node flags (bitmask in `SsaNode.flags`)
+// Bit 0: set by `eliminate_implied_guards` (Astra Tier 2 #9) when dominating proven
+// value ranges mathematically discharge the i32 overflow / -0.0 guard.
+pub const SSA_FLAG_NO_OVERFLOW: u16 = 1
+// Bit 1: on `SSA_GUARD_TAG`, inverts check to `tag != aux_u32` (e.g. TDZ check `tag != TAG_UNINITIALIZED`).
+pub const SSA_FLAG_GUARD_NOT_TAG: u16 = 2
+
 // ============================================================================
 // Compact SSA Opcodes
 // ============================================================================

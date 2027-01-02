@@ -13,7 +13,9 @@ import regexp
 import semantics
 
 import x.script.{
-    FrozenModule, HostCallback, JitMetrics, LangSemantics, Realm, RegisterVm,
+    FastNativeArgs, FrozenModule, HostCallback, JitMetrics, LangSemantics,
+    NativeFastFn, NativeFastFn0, NativeFastFn1, NativeFastFn2, NativeFastFn3, NativeFastFn4,
+    Realm, RegisterVm,
     SandboxLimits, ScriptError, ScriptModule, ScriptValue, SharedJitStore, TierPolicy,
     copy_frozen_module, freeze_module,
     m1_decode_verify_and_install_kbc1, m1_gc_safepoint, m1_verify_and_install_module,
@@ -95,6 +97,89 @@ impl TsRuntime {
         let arena = self.string_arena
         let result = with (mem: arena) {
             self.vm.realm.register_host_fn("" + name, callback)
+        }
+        return match result {
+            Ok(value) => Ok(value),
+            Err(err) => Err(copy_error(err)),
+        }
+    }
+
+    pub fn register_fast_fn0(mut self, name: String, cb: NativeFastFn0) -> Result[u32, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            self.vm.realm.register_host_fast_fn0("" + name, cb)
+        }
+        return match result {
+            Ok(id) => Ok(id),
+            Err(err) => Err(copy_error(err)),
+        }
+    }
+
+    pub fn register_fast_fn1(mut self, name: String, cb: NativeFastFn1) -> Result[u32, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            self.vm.realm.register_host_fast_fn1("" + name, cb)
+        }
+        return match result {
+            Ok(id) => Ok(id),
+            Err(err) => Err(copy_error(err)),
+        }
+    }
+
+    pub fn register_fast_fn2(mut self, name: String, cb: NativeFastFn2) -> Result[u32, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            self.vm.realm.register_host_fast_fn2("" + name, cb)
+        }
+        return match result {
+            Ok(id) => Ok(id),
+            Err(err) => Err(copy_error(err)),
+        }
+    }
+
+    pub fn register_fast_fn3(mut self, name: String, cb: NativeFastFn3) -> Result[u32, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            self.vm.realm.register_host_fast_fn3("" + name, cb)
+        }
+        return match result {
+            Ok(id) => Ok(id),
+            Err(err) => Err(copy_error(err)),
+        }
+    }
+
+    pub fn register_fast_fn4(mut self, name: String, cb: NativeFastFn4) -> Result[u32, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            self.vm.realm.register_host_fast_fn4("" + name, cb)
+        }
+        return match result {
+            Ok(id) => Ok(id),
+            Err(err) => Err(copy_error(err)),
+        }
+    }
+
+    pub fn register_fast_fn(mut self, name: String, arity: u8, cb: NativeFastFn) -> Result[u32, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            self.vm.realm.register_host_fast_fn("" + name, arity, cb)
+        }
+        return match result {
+            Ok(id) => Ok(id),
+            Err(err) => Err(copy_error(err)),
+        }
+    }
+
+    @no_suspend
+    pub fn call_fast_native_by_id(
+        mut self,
+        native_id: u32,
+        this_val: ScriptValue,
+        args: FastNativeArgs,
+    ) -> Result[ScriptValue, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            self.vm.realm.call_fast_native_by_id(native_id, this_val, args)
         }
         return match result {
             Ok(value) => Ok(value),

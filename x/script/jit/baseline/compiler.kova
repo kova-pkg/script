@@ -15,18 +15,19 @@ import std.collections.{Vec}
 import std.task.{monotonic_now_ns}
 import x.isa.{IsaError, Target}
 import x.script.{
-    BIN_ADD, BIN_DIV, BIN_EQ_LOOSE, BIN_EQ_STRICT, BIN_GE, BIN_GT, BIN_LE, BIN_LT,
-    BIN_MOD, BIN_MUL, BIN_NE_LOOSE, BIN_NE_STRICT, BIN_SUB,
+    BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ_LOOSE,
+    BIN_EQ_STRICT, BIN_GE, BIN_GT, BIN_LE, BIN_LT, BIN_MOD, BIN_MUL,
+    BIN_NE_LOOSE, BIN_NE_STRICT, BIN_SAR, BIN_SHL, BIN_SHR, BIN_SUB,
     CODE_CACHE_ABI_VER_V1, CODE_CACHE_KBC_VER_V1, CodeCacheKey, CodeImage,
     CompiledFunc, DeoptCategory, DeoptExitDesc, DeoptReason, ExecFrame,
     NativeExitKind, NativeExitState,
-    OP_BINARY, OP_CHECK_TDZ, OP_CLOSE_UPVALS, OP_JUMP, OP_JUMP_IF_FALSE,
-    OP_JUMP_IF_TRUE, OP_LOAD_BOOL, OP_LOAD_CONST, OP_LOAD_INT, OP_LOAD_NULL,
-    OP_LOAD_UNDEF, OP_LOAD_UNINIT, OP_LOOP_BACKEDGE, OP_MOVE, OP_NOP, OP_RETURN,
-    OP_UNARY,
+    OP_BINARY, OP_CHECK_TDZ, OP_CLOSE_UPVALS, OP_GET_PROP_IC, OP_JUMP,
+    OP_JUMP_IF_FALSE, OP_JUMP_IF_TRUE, OP_LOAD_BOOL, OP_LOAD_CONST,
+    OP_LOAD_INT, OP_LOAD_NULL, OP_LOAD_UNDEF, OP_LOAD_UNINIT,
+    OP_LOOP_BACKEDGE, OP_MOVE, OP_NOP, OP_RETURN, OP_SET_PROP_IC, OP_UNARY,
     OsrEntryPlan, RealmBinding, RecoveredExecFrame,
     ScriptValue, SharedCodeCache, TAG_STRING, TieringController,
-    UN_NEG, UN_NOT, UN_POS,
+    UN_BIT_NOT, UN_NEG, UN_NOT, UN_POS,
     build_osr_entry_plan, compute_code_digest, compute_func_unit_hash,
     reconstruct_exec_frame, validate_osr_entry,
 }
@@ -66,7 +67,8 @@ fn is_baseline_op_supported(ins: x.script.Instr, constants: []ScriptValue, is_ar
     if op == OP_NOP || op == OP_LOAD_UNDEF || op == OP_LOAD_NULL || op == OP_LOAD_UNINIT ||
         op == OP_LOAD_BOOL || op == OP_LOAD_INT || op == OP_MOVE || op == OP_JUMP ||
         op == OP_LOOP_BACKEDGE || op == OP_JUMP_IF_FALSE || op == OP_JUMP_IF_TRUE ||
-        op == OP_RETURN || op == OP_CHECK_TDZ || op == OP_CLOSE_UPVALS {
+        op == OP_RETURN || op == OP_CHECK_TDZ || op == OP_CLOSE_UPVALS ||
+        op == OP_GET_PROP_IC || op == OP_SET_PROP_IC {
         return true
     }
     if op == OP_LOAD_CONST {
@@ -77,16 +79,18 @@ fn is_baseline_op_supported(ins: x.script.Instr, constants: []ScriptValue, is_ar
     }
     if op == OP_UNARY {
         let uop = ins.imm as u16
-        return uop == UN_POS || uop == UN_NEG || uop == UN_NOT
+        return uop == UN_POS || uop == UN_NEG || uop == UN_NOT || uop == UN_BIT_NOT
     }
     if op == OP_BINARY {
         let bop = ins.imm as u16
-        if bop == BIN_ADD || bop == BIN_SUB || bop == BIN_MUL ||
+        if bop == BIN_ADD || bop == BIN_SUB || bop == BIN_MUL || bop == BIN_DIV ||
+            bop == BIN_BIT_AND || bop == BIN_BIT_OR || bop == BIN_BIT_XOR ||
+            bop == BIN_SHL || bop == BIN_SAR || bop == BIN_SHR ||
             bop == BIN_LT || bop == BIN_LE || bop == BIN_GT || bop == BIN_GE ||
             bop == BIN_EQ_STRICT || bop == BIN_NE_STRICT || bop == BIN_EQ_LOOSE || bop == BIN_NE_LOOSE {
             return true
         }
-        if is_arm64 && (bop == BIN_DIV || bop == BIN_MOD) {
+        if is_arm64 && bop == BIN_MOD {
             return true
         }
         return false

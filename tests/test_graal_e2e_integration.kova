@@ -359,10 +359,11 @@ fn test_5_nursery_gc_alongside_t0_and_t1() -> void {
     assert_msg(gc_st.minor_runs > 0, "P3b minor GC must run on hot object allocation loop")
     assert_eq(gc_st.major_runs as i64, 0)
     assert_msg(m.t1_compiles >= 1, "kernel() must tier up to T1 alongside nursery GC")
-    assert_msg(m.t1_native_entries >= 1000, "kernel() must execute natively via T1")
+    assert_msg(m.t1_native_entries + m.t2_native_entries >= 1000, "kernel() must execute natively via T1/T2")
 
     println("PASS test_5_nursery_gc_alongside_t0_and_t1 (minor_runs=" + fmt_i64(gc_st.minor_runs as i64) +
-        ", major_runs=" + fmt_i64(gc_st.major_runs as i64) + ", t1_entries=" + fmt_i64(m.t1_native_entries) + ")")
+        ", major_runs=" + fmt_i64(gc_st.major_runs as i64) + ", t1_entries=" + fmt_i64(m.t1_native_entries) +
+        ", t2_entries=" + fmt_i64(m.t2_native_entries) + ")")
 }
 
 // ============================================================================

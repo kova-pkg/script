@@ -31,6 +31,7 @@ import unittest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NURSERY_KERNEL = REPO_ROOT / "x" / "gc" / "verify_nursery_invariants.kova"
 JIT_ARITH_KERNEL = REPO_ROOT / "x" / "script" / "verify_jit_arith_invariants.kova"
+JIT_GUARDS_KERNEL = REPO_ROOT / "x" / "script" / "verify_jit_guards.kova"
 SUITE_053_SCRIPT = REPO_ROOT / "scripts" / "test_053_suite.sh"
 EXE_SUFFIX = ".exe" if os.name == "nt" else ""
 
@@ -93,6 +94,7 @@ class TestFvGcJitVerify(unittest.TestCase):
         cls.kova = find_kova_bin()
         assert NURSERY_KERNEL.is_file(), f"missing {NURSERY_KERNEL}"
         assert JIT_ARITH_KERNEL.is_file(), f"missing {JIT_ARITH_KERNEL}"
+        assert JIT_GUARDS_KERNEL.is_file(), f"missing {JIT_GUARDS_KERNEL}"
 
     def test_00_find_kova_bin_fail_closed(self) -> None:
         prev = os.environ.get("KOVA_BIN")
@@ -308,6 +310,27 @@ class TestFvGcJitVerify(unittest.TestCase):
             "    if delta_ns <= 0 || safety_factor <= 0 {",
             "    if delta_ns < 0 || safety_factor <= 0 {",
         )
+
+        # 11. S54-P1 (Astra #9 GUARD_IMPLIED): forgetting to bump heap_epoch on OPK_REENTRANT_CALL!
+        self._assert_z3_catches_mutation(
+            "S54_P1_missing_reentrant_heap_epoch_bump",
+            JIT_GUARDS_KERNEL,
+            "step_heap_epoch",
+            "    if op_kind == OPK_PROP_STORE || op_kind == OPK_REENTRANT_CALL ||",
+            "    if op_kind == OPK_PROP_STORE ||",
+        )
+
+        # 12. S54-P1 (Astra #9 GUARD_IMPLIED): allowing shape guard elimination across different heap_epochs!
+        self._assert_z3_catches_mutation(
+            "S54_P1_cross_epoch_shape_guard_elim",
+            JIT_GUARDS_KERNEL,
+            "can_elim_shape_guard",
+            "    return dom_epoch == cur_epoch",
+            "    return dom_epoch <= cur_epoch",
+        )
+
+    def test_02b_verify_jit_guards_mode_a(self) -> None:
+        self._assert_mode_a_proved("jit_guards", JIT_GUARDS_KERNEL)
 
     def test_04_suite_053_zero_regressions(self) -> None:
         env = dict(os.environ)

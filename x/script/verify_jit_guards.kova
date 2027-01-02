@@ -1,0 +1,251 @@
+//! Formal Mode-A Z3 Verification Kernel for Astra Tier 2 #9 (`GUARD_IMPLIED`):
+//! Certified Redundant Guard Elimination, Monotonic Heap-Epoch Invalidation,
+//! Immutable SSA Survival, Range-Discharged Overflow & `-0.0` Safety, and
+//! Deoptimization Fidelity Invariants.
+//!
+//! Run with: `kova verify --json --emit-facts x/script/verify_jit_guards.kova`
+
+package x.script.verify_jit_guards
+
+pub const I32_MIN: i64 = -2147483648
+pub const I32_MAX: i64 = 2147483647
+
+// Abstract op kinds modeled for heap-epoch advancement.
+pub const OPK_PURE_SSA: i64 = 0
+pub const OPK_PROP_STORE: i64 = 1
+pub const OPK_REENTRANT_CALL: i64 = 2
+pub const OPK_GC_ALLOC: i64 = 3
+pub const OPK_SAFEPOINT: i64 = 4
+pub const OPK_UNKNOWN_CALL: i64 = 5
+
+pub struct EpochStep {
+    pub next_epoch: i64,
+    pub shape_facts_cleared: bool,
+    pub pure_ssa_facts_retained: bool,
+}
+
+@spec
+fn fits_i32_spec(v: i64) -> bool {
+    return v >= -2147483648 && v <= 2147483647
+}
+
+@spec
+fn is_epoch_bumping_op_spec(op_kind: i64) -> bool {
+    return op_kind == 1 || op_kind == 2 || op_kind == 3 || op_kind == 4 || op_kind == 5
+}
+
+@spec
+fn mul_can_produce_neg_zero_spec(a_min: i64, a_max: i64, b_min: i64, b_max: i64) -> bool {
+    return (a_min <= 0 && a_max >= 0 && b_min < 0) || (b_min <= 0 && b_max >= 0 && a_min < 0)
+}
+
+// ============================================================================
+// 1. Monotonic Heap-Epoch Invalidation & Immutable SSA Survival
+// ============================================================================
+
+/// Proves ANY property store, reentrant/helper call, GC allocation, safepoint,
+/// or unknown call strictly advances `heap_epoch` and invalidates all heap-dependent
+/// shape facts, while ALWAYS preserving pure immutable SSA facts!
+@pure
+@no_alloc
+@no_suspend
+@requires(epoch >= 0 && epoch < 9223372036854775807)
+@ensures(result.pure_ssa_facts_retained)
+@ensures(result.shape_facts_cleared == is_epoch_bumping_op_spec(op_kind))
+@ensures(!is_epoch_bumping_op_spec(op_kind) || result.next_epoch == epoch + 1)
+@ensures(!is_epoch_bumping_op_spec(op_kind) || result.next_epoch > epoch)
+@ensures(is_epoch_bumping_op_spec(op_kind) || result.next_epoch == epoch)
+pub fn step_heap_epoch(op_kind: i64, epoch: i64) -> EpochStep {
+    if op_kind == OPK_PROP_STORE || op_kind == OPK_REENTRANT_CALL ||
+       op_kind == OPK_GC_ALLOC || op_kind == OPK_SAFEPOINT || op_kind == OPK_UNKNOWN_CALL {
+        return EpochStep {
+            next_epoch: epoch + 1,
+            shape_facts_cleared: true,
+            pure_ssa_facts_retained: true,
+        }
+    }
+    return EpochStep {
+        next_epoch: epoch,
+        shape_facts_cleared: false,
+        pure_ssa_facts_retained: true,
+    }
+}
+
+/// Proves a `GUARD_SHAPE` check may ONLY be eliminated when dominated by a matching
+/// `(obj, shape)` guard established in the EXACT SAME `heap_epoch` (and never after
+/// an intervening epoch bump!).
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == (dominates && same_obj && dom_shape == req_shape && dom_epoch == cur_epoch && !hoisted_past_side_effect))
+@ensures(dom_epoch == cur_epoch || !result)
+@ensures(dominates || !result)
+@ensures(!hoisted_past_side_effect || !result)
+pub fn can_elim_shape_guard(
+    dominates: bool,
+    same_obj: bool,
+    dom_shape: i64,
+    req_shape: i64,
+    dom_epoch: i64,
+    cur_epoch: i64,
+    hoisted_past_side_effect: bool,
+) -> bool {
+    if !dominates || !same_obj || hoisted_past_side_effect {
+        return false
+    }
+    if dom_shape != req_shape {
+        return false
+    }
+    return dom_epoch == cur_epoch
+}
+
+/// Proves a `GUARD_TAG` check on an immutable SSA value may be eliminated across
+/// different `heap_epoch` values ONLY when strictly dominated by a matching tag fact
+/// on the same SSA value and never hoisted past an observable side effect.
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == (dominates && same_ssa_value && dom_tag == req_tag && !hoisted_past_side_effect))
+@ensures(dominates || !result)
+@ensures(same_ssa_value || !result)
+@ensures(!hoisted_past_side_effect || !result)
+pub fn can_elim_tag_guard(
+    dominates: bool,
+    same_ssa_value: bool,
+    dom_tag: i64,
+    req_tag: i64,
+    hoisted_past_side_effect: bool,
+) -> bool {
+    if !dominates || !same_ssa_value || hoisted_past_side_effect {
+        return false
+    }
+    return dom_tag == req_tag
+}
+
+// ============================================================================
+// 2. Range-Discharged Overflow Check Elimination Soundness
+// ============================================================================
+
+/// Proves that whenever `can_elim_add_overflow` returns `true`, EVERY concrete
+/// `(a, b)` inside `[a_min, a_max] x [b_min, b_max]` produces an exact `i32` sum
+/// without signed 32-bit overflow!
+@pure
+@no_alloc
+@no_suspend
+@requires(a >= a_min && a <= a_max && b >= b_min && b <= b_max)
+@ensures(!result || (fits_i32_spec(a) && fits_i32_spec(b) && fits_i32_spec(a + b)))
+pub fn can_elim_add_overflow(
+    a_min: i64,
+    a_max: i64,
+    b_min: i64,
+    b_max: i64,
+    a: i64,
+    b: i64,
+) -> bool {
+    if a_min < I32_MIN || a_max > I32_MAX || b_min < I32_MIN || b_max > I32_MAX {
+        return false
+    }
+    if a_min > a_max || b_min > b_max {
+        return false
+    }
+    let lo = a_min + b_min
+    let hi = a_max + b_max
+    return lo >= I32_MIN && hi <= I32_MAX
+}
+
+/// Proves that whenever `can_elim_sub_overflow` returns `true`, EVERY concrete
+/// `(a, b)` inside `[a_min, a_max] x [b_min, b_max]` produces an exact `i32` diff!
+@pure
+@no_alloc
+@no_suspend
+@requires(a >= a_min && a <= a_max && b >= b_min && b <= b_max)
+@ensures(!result || (fits_i32_spec(a) && fits_i32_spec(b) && fits_i32_spec(a - b)))
+pub fn can_elim_sub_overflow(
+    a_min: i64,
+    a_max: i64,
+    b_min: i64,
+    b_max: i64,
+    a: i64,
+    b: i64,
+) -> bool {
+    if a_min < I32_MIN || a_max > I32_MAX || b_min < I32_MIN || b_max > I32_MAX {
+        return false
+    }
+    if a_min > a_max || b_min > b_max {
+        return false
+    }
+    let lo = a_min - b_max
+    let hi = a_max - b_min
+    return lo >= I32_MIN && hi <= I32_MAX
+}
+
+/// Proves that whenever `can_elim_mul_overflow_nonneg` returns `true` on non-negative
+/// bounded intervals (`0 <= a_min <= a <= a_max <= 46340`, `0 <= b_min <= b <= b_max <= 46340`),
+/// the product NEVER overflows `i32` AND NEVER produces JS `-0.0`!
+@pure
+@no_alloc
+@no_suspend
+@requires(a >= a_min && a <= a_max && b >= b_min && b <= b_max)
+@ensures(!result || (a >= 0 && b >= 0 && !mul_can_produce_neg_zero_spec(a_min, a_max, b_min, b_max)))
+@ensures(!result || (a_max * b_max <= I32_MAX && a * b >= 0 && a * b <= I32_MAX))
+pub fn can_elim_mul_overflow_nonneg(
+    a_min: i64,
+    a_max: i64,
+    b_min: i64,
+    b_max: i64,
+    a: i64,
+    b: i64,
+) -> bool {
+    if a_min < 0 || b_min < 0 || a_min > a_max || b_min > b_max {
+        return false
+    }
+    if a_max > 46340 || b_max > 46340 {
+        return false
+    }
+    return a_max * b_max <= I32_MAX
+}
+
+/// Proves canonical loop induction step `i + step` with `0 <= init <= i < limit`
+/// and `0 < step` satisfies `fits_i32(i + step)` when `limit - 1 + step <= I32_MAX`.
+@pure
+@no_alloc
+@no_suspend
+@requires(init >= 0 && init <= I32_MAX && limit >= 0 && limit <= I32_MAX && step > 0 && step <= I32_MAX)
+@requires(i >= init && i < limit)
+@ensures(!result || (fits_i32_spec(i) && fits_i32_spec(step) && fits_i32_spec(i + step)))
+pub fn iv_step_add_no_overflow(init: i64, limit: i64, step: i64, i: i64) -> bool {
+    if limit <= init {
+        return false
+    }
+    let hi = (limit - 1) + step
+    return hi <= I32_MAX
+}
+
+/// Proves exact non-negative trip-count ceiling division for canonical loops
+/// (`0 <= init < limit <= I32_MAX`, `0 < step <= I32_MAX`), guaranteeing
+/// overflow-free trip count bounds.
+@pure
+@no_alloc
+@no_suspend
+@requires(init >= 0 && init < limit && limit <= I32_MAX && step > 0 && step <= I32_MAX)
+@ensures(result >= 1 && result <= limit - init)
+pub fn iv_trip_count_verified(init: i64, limit: i64, step: i64) -> i64 {
+    return ((limit - init - 1) / step) + 1
+}
+
+@spec
+fn heap_epoch_gap_u64_spec(cur_epoch: u64, dom_epoch: u64) -> u64 {
+    return if dom_epoch >= cur_epoch { 0u64 } else { cur_epoch - dom_epoch }
+}
+
+/// Proves exact monotonic `u64` heap-epoch distance (`cur_epoch - dom_epoch` without
+/// underflow), emitting a Mode-A PCO `proved_no_overflow` fact: zero iff same epoch!
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == heap_epoch_gap_u64_spec(cur_epoch, dom_epoch))
+@ensures(result == 0u64 || cur_epoch > dom_epoch)
+@ensures((dom_epoch >= cur_epoch && result == 0u64) || (dom_epoch < cur_epoch && dom_epoch + result == cur_epoch))
+pub fn heap_epoch_gap_u64(cur_epoch: u64, dom_epoch: u64) -> u64 {
+    return if dom_epoch >= cur_epoch { 0u64 } else { cur_epoch - dom_epoch }
+}

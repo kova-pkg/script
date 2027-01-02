@@ -8,7 +8,7 @@
 package x.script.jit
 
 import x.script.{
-    DeoptReason, NativeExitKind, NativeExitState, ScriptValue,
+    DeoptReason, NativeExitKind, NativeExitState, PicEntry, ScriptValue, ShapePic,
     TAG_BOOL, TAG_INT, TAG_NULL, TAG_UNDEFINED,
 }
 
@@ -56,6 +56,35 @@ pub const CTX_OFF_IC_PTR: i64 = 56
 pub const CTX_OFF_REALM_PTR: i64 = 64
 pub const CTX_OFF_EXIT_OUT_PTR: i64 = 72
 pub const CTX_SIZE: i64 = 80
+
+// `@repr(.c) PicEntry` (20 bytes) & `@repr(.c) ShapePic` (104 bytes) verified offsets.
+pub const PIC_ENTRY_SIZE: i64 = 20
+pub const PIC_ENTRY_OFF_SHAPE_ID: i64 = 0
+pub const PIC_ENTRY_OFF_SLOT: i64 = 4
+pub const PIC_ENTRY_OFF_KIND: i64 = 16
+pub const PIC_ENTRY_OFF_ATTRS: i64 = 17
+
+pub const SHAPE_PIC_SIZE: i64 = 104
+pub const SHAPE_PIC_OFF_STATE: i64 = 0
+pub const SHAPE_PIC_OFF_COUNT: i64 = 1
+pub const SHAPE_PIC_OFF_E0: i64 = 24
+pub const SHAPE_PIC_OFF_E1: i64 = 44
+pub const SHAPE_PIC_OFF_E2: i64 = 64
+pub const SHAPE_PIC_OFF_E3: i64 = 84
+
+// `@repr(.c) JitHeapDesc` (88 bytes, all 8-byte aligned) passed via `JitFrameCtx.realm_ptr`.
+pub const HDESC_OFF_OBJECTS_PTR: i64 = 0
+pub const HDESC_OFF_OBJECTS_LEN: i64 = 8
+pub const HDESC_OFF_OBJ_STRIDE: i64 = 16
+pub const HDESC_OFF_OFF_ALIVE: i64 = 24
+pub const HDESC_OFF_OFF_FLAGS: i64 = 32
+pub const HDESC_OFF_OFF_SHAPE_ID: i64 = 40
+pub const HDESC_OFF_OFF_EXOTIC_KIND: i64 = 48
+pub const HDESC_OFF_OFF_SLOTS_PTR: i64 = 56
+pub const HDESC_OFF_OFF_SLOTS_LEN: i64 = 64
+pub const HDESC_OFF_STORE_GUARD_FLAGS: i64 = 72
+pub const HDESC_OFF_IC_LEN: i64 = 80
+pub const HDESC_SIZE: i64 = 88
 
 // Numeric exit kind codes written by native code into `JitExitOut.exit_kind` and returned in X0/RAX.
 pub const ABI_EXIT_RETURN: i64 = 0
@@ -222,6 +251,27 @@ pub fn verify_runtime_abi_layout() -> bool {
     if unsafe { ptr_load[u64](cp, 7) } != 107 { return false }
     if unsafe { ptr_load[u64](cp, 8) } != 108 { return false }
     if unsafe { ptr_load[u64](cp, 9) } != 109 { return false }
+
+    // Verify `@repr(.c)` PicEntry (20B) and ShapePic (104B) layout offsets!
+    let mut pic0 = ShapePic.uninitialized()
+    let _ = pic0.record_own_data(0x11223344, 7, 5)
+    let _ = pic0.record_own_data(0x22334455, 9, 7)
+    let pic_arr = [pic0, ShapePic.uninitialized()]
+    let p_base = unsafe { builtin.addr(pic_arr.as_slice().as_ptr()) } as i64
+    let p0_addr = unsafe { builtin.addr(&pic_arr[0]) } as i64
+    let p1_addr = unsafe { builtin.addr(&pic_arr[1]) } as i64
+    if p1_addr - p0_addr != SHAPE_PIC_SIZE { return false }
+    if unsafe { ptr_load[u8](p_base + SHAPE_PIC_OFF_STATE, 0) } != 2 { return false }
+    if unsafe { ptr_load[u8](p_base + SHAPE_PIC_OFF_COUNT, 0) } != 2 { return false }
+    if unsafe { ptr_load[i32](p_base + SHAPE_PIC_OFF_E0 + PIC_ENTRY_OFF_SHAPE_ID, 0) } != 0x11223344 { return false }
+    if unsafe { ptr_load[i32](p_base + SHAPE_PIC_OFF_E0 + PIC_ENTRY_OFF_SLOT, 0) } != 7 { return false }
+    if unsafe { ptr_load[u8](p_base + SHAPE_PIC_OFF_E0 + PIC_ENTRY_OFF_KIND, 0) } != 0 { return false }
+    if unsafe { ptr_load[u8](p_base + SHAPE_PIC_OFF_E0 + PIC_ENTRY_OFF_ATTRS, 0) } != 5 { return false }
+    if unsafe { ptr_load[i32](p_base + SHAPE_PIC_OFF_E1 + PIC_ENTRY_OFF_SHAPE_ID, 0) } != 0x22334455 { return false }
+    if unsafe { ptr_load[i32](p_base + SHAPE_PIC_OFF_E1 + PIC_ENTRY_OFF_SLOT, 0) } != 9 { return false }
+    if unsafe { ptr_load[u8](p_base + SHAPE_PIC_OFF_E1 + PIC_ENTRY_OFF_ATTRS, 0) } != 7 { return false }
+    let e3_off = (unsafe { builtin.addr(&pic_arr[0].e3) } as i64) - p0_addr
+    if e3_off != SHAPE_PIC_OFF_E3 { return false }
 
     return true
 }
