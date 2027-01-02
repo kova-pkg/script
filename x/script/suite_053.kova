@@ -113,37 +113,58 @@ impl ScriptScratchArena {
     }
 }
 
+const EXTERNAL_TAG_MASK: u64 = 0x00ffffffffffffff
+const GEN_HANDLE_REGISTRY_DOMAIN_BIT: u64 = 0x0080000000000000
+const GEN_HANDLE_REGISTRY_INC_MASK: u64 = 0x007fffffffffffff
+
 /// Realm-isolated host external handle registry backed directly by Kova 0.5.3
 /// `std.mem.GenHandleTable[i64]` and canonical 8-byte `@repr(.c)` `GenHandle`.
+///
+/// Each registry mints a unique non-zero 56-bit `tag_id` (with domain bit 55
+/// set) so handles minted here are strictly disjoint from `Realm.externals`
+/// and from sibling registries even when bound to the same `realm_id`.
 ///
 /// Callers must call `drop()` (e.g. via `defer reg.drop()`) when finished.
 pub struct ScriptGenHandleRegistry {
     realm_id: u64,
+    tag_id: u64,
     table: GenHandleTable[i64],
 }
 
 impl ScriptGenHandleRegistry {
     pub fn new(realm_id: u64) -> ScriptGenHandleRegistry {
+        let raw_inc = next_incarnation_id() & GEN_HANDLE_REGISTRY_INC_MASK
+        let tag_id = GEN_HANDLE_REGISTRY_DOMAIN_BIT | raw_inc
         return ScriptGenHandleRegistry {
             realm_id: realm_id,
+            tag_id: tag_id,
             table: GenHandleTable[i64].new(),
         }
     }
 
     pub fn len(self) -> i64 { return self.table.len() }
     pub fn is_empty(self) -> bool { return self.table.is_empty() }
+    pub fn realm_id(self) -> u64 { return self.realm_id }
+    pub fn tag_id(self) -> u64 { return self.tag_id }
 
     pub fn try_register(mut self, raw_word: i64) -> Result[ScriptValue, ScriptError] {
+        if (self.realm_id & EXTERNAL_TAG_MASK) == 0 || (self.tag_id & EXTERNAL_TAG_MASK) == 0 {
+            return Err(ScriptError.runtime(
+                ScriptErrKind.HostError,
+                "InvalidHandle",
+                "script host handle registry requires a non-zero 56-bit realm id",
+            ))
+        }
         let handle = match self.table.try_insert(raw_word) {
             Ok(h) => h,
             Err(e) => { return Err(gen_handle_err_to_script_err(e)) },
         }
-        return Ok(ScriptValue.from_gen_handle(handle, self.realm_id))
+        return Ok(ScriptValue.from_gen_handle(handle, self.tag_id))
     }
 
     pub fn resolve(self, val: ScriptValue) -> Option[i64] {
-        let expected_tag = self.realm_id & 0x00ffffffffffffff
-        if expected_tag == 0 || !val.is_external() || val.external_realm_tag() != expected_tag {
+        let expected_tag = self.tag_id & EXTERNAL_TAG_MASK
+        if (self.realm_id & EXTERNAL_TAG_MASK) == 0 || expected_tag == 0 || !val.is_external() || val.external_realm_tag() != expected_tag {
             return None
         }
         let Some(handle) = val.external_gen_handle() else {
@@ -153,8 +174,8 @@ impl ScriptGenHandleRegistry {
     }
 
     pub fn is_valid(self, val: ScriptValue) -> bool {
-        let expected_tag = self.realm_id & 0x00ffffffffffffff
-        if expected_tag == 0 || !val.is_external() || val.external_realm_tag() != expected_tag {
+        let expected_tag = self.tag_id & EXTERNAL_TAG_MASK
+        if (self.realm_id & EXTERNAL_TAG_MASK) == 0 || expected_tag == 0 || !val.is_external() || val.external_realm_tag() != expected_tag {
             return false
         }
         let Some(handle) = val.external_gen_handle() else {
@@ -164,8 +185,8 @@ impl ScriptGenHandleRegistry {
     }
 
     pub fn release(mut self, val: ScriptValue) -> Option[i64] {
-        let expected_tag = self.realm_id & 0x00ffffffffffffff
-        if expected_tag == 0 || !val.is_external() || val.external_realm_tag() != expected_tag {
+        let expected_tag = self.tag_id & EXTERNAL_TAG_MASK
+        if (self.realm_id & EXTERNAL_TAG_MASK) == 0 || expected_tag == 0 || !val.is_external() || val.external_realm_tag() != expected_tag {
             return None
         }
         let Some(handle) = val.external_gen_handle() else {

@@ -13,7 +13,7 @@ import std.task.{should_yield, yield_now}
 
 import x.script.{
     InterruptHandle,
-    KbcCfgHandlerKey,
+    Realm,
     SandboxLimits,
     ScriptErrKind,
     ScriptErrPhase,
@@ -123,10 +123,33 @@ fn test_053_bounded_scratch_arena() -> void {
 }
 
 fn test_053_gen_handle_registry() -> void {
+    // Zero-tag rejection: must fail closed BEFORE inserting into table (no zombie leak).
+    let mut zero_reg = ScriptGenHandleRegistry.new(0)
+    defer zero_reg.drop()
+    match zero_reg.try_register(111) {
+        Ok(_) => assert_msg(false, "zero realm_id must be rejected"),
+        Err(err) => {
+            assert_eq(err.kind, ScriptErrKind.HostError)
+            assert_msg(err.name == "InvalidHandle", "expected InvalidHandle for zero realm_id")
+        },
+    }
+    assert_eq(zero_reg.len(), 0)
+
+    let mut high_only_reg = ScriptGenHandleRegistry.new(0xff00000000000000)
+    defer high_only_reg.drop()
+    match high_only_reg.try_register(222) {
+        Ok(_) => assert_msg(false, "zero low-56-bit realm_id must be rejected"),
+        Err(err) => assert_eq(err.kind, ScriptErrKind.HostError),
+    }
+    assert_eq(high_only_reg.len(), 0)
+
     let realm_id: u64 = 0x112233445566
     let other_realm_id: u64 = 0x998877665544
     let mut reg = ScriptGenHandleRegistry.new(realm_id)
     defer reg.drop()
+    let mut reg_sibling = ScriptGenHandleRegistry.new(realm_id)
+    defer reg_sibling.drop()
+    assert_msg(reg.tag_id() != reg_sibling.tag_id(), "sibling registries must have distinct domain tags")
 
     let v1 = match reg.try_register(4242) {
         Ok(v) => v,
@@ -140,6 +163,30 @@ fn test_053_gen_handle_registry() -> void {
     assert_msg(reg.is_valid(v1), "fresh handle must be valid")
     assert_eq(reg.resolve(v1) ?? -1, 4242)
 
+    // Cross-table isolation: sibling registry with identical realm_id MUST reject v1.
+    assert_msg(!reg_sibling.is_valid(v1), "sibling registry must reject foreign registry handle")
+    assert_msg(reg_sibling.resolve(v1) == None, "sibling registry resolve must return None")
+    assert_msg(reg_sibling.release(v1) == None, "sibling registry release must return None")
+
+    // Cross-table isolation against Realm.externals (even when created for the same realm).
+    let mut realm = Realm.create(SandboxLimits.default_limits())
+    let mut realm_reg = ScriptGenHandleRegistry.new(realm.realm_id)
+    defer realm_reg.drop()
+    let reg_handle = match realm_reg.try_register(5150) {
+        Ok(v) => v,
+        Err(err) => {
+            assert_msg(false, "realm_reg.try_register failed: " + err.format())
+            return
+        },
+    }
+    let ext_handle = realm.register_external(6160)
+    assert_msg(realm.resolve_external(reg_handle) == None, "Realm.externals must reject ScriptGenHandleRegistry handle")
+    assert_msg(realm.release_external(reg_handle) == None, "Realm.externals must not release registry handle")
+    assert_msg(!realm_reg.is_valid(ext_handle), "ScriptGenHandleRegistry must reject Realm.externals handle")
+    assert_msg(realm_reg.resolve(ext_handle) == None, "ScriptGenHandleRegistry resolve must reject Realm.externals handle")
+    assert_eq(realm.release_external(ext_handle) ?? -1, 6160)
+    assert_eq(realm_reg.release(reg_handle) ?? -1, 5150)
+
     // Verify canonical 8-byte `std.mem.GenHandle` round-trip.
     let gh1 = match v1.external_gen_handle() {
         Some(h) => h,
@@ -150,13 +197,15 @@ fn test_053_gen_handle_registry() -> void {
     }
     assert_msg(validate_script_gen_handle(gh1, gh1.gen, true), "gen_handle_validate must accept live handle")
     assert_msg(!validate_script_gen_handle(gh1, gh1.gen + 1, true), "gen_handle_validate must reject stale gen")
-    let rebuilt = ScriptValue.from_gen_handle(gh1, realm_id)
+    let rebuilt = ScriptValue.from_gen_handle(gh1, reg.tag_id())
     assert_eq(reg.resolve(rebuilt) ?? -1, 4242)
 
-    // Cross-realm handle with identical slot/gen MUST be rejected.
+    // Cross-realm / raw realm_id tag MUST be rejected.
     let foreign = ScriptValue.from_gen_handle(gh1, other_realm_id)
     assert_msg(!reg.is_valid(foreign), "cross-realm handle must be rejected")
     assert_msg(reg.resolve(foreign) == None, "cross-realm resolve must return None")
+    let raw_realm_tagged = ScriptValue.from_gen_handle(gh1, realm_id)
+    assert_msg(!reg.is_valid(raw_realm_tagged), "un-domained realm_id handle must be rejected")
 
     // Release and reallocate same slot -> ABA-safe rejection of stale v1.
     assert_eq(reg.release(v1) ?? -1, 4242)
@@ -216,7 +265,8 @@ fn test_053_vm_gc_kbc1_and_eq_coherence() -> void {
     let gc_stats = collect_garbage(mut rt.vm.realm)
     assert_msg(gc_stats.reclaimed_objects > 0, "x.gc must reclaim transient loop objects")
 
-    // Verify KBC1 v1.0 compile -> verify -> encode -> decode_verify_install -> eval parity.
+    // Verify KBC1 v1.0 compile -> verify -> encode -> decode_verify_install -> eval parity,
+    // including try/catch/finally handler CFG verification (exercises KbcCfgHandlerKey PartialEq/Eq).
     let kbc_src = "((19 + 23) * 2) - 42;"
     let compiled = match compile_ts_module("kbc_053.ts", kbc_src) {
         Ok(move m) => move m,
@@ -240,6 +290,15 @@ fn test_053_vm_gc_kbc1_and_eq_coherence() -> void {
         },
     }
     assert_eq(kbc_val.payload, 42)
+
+    let try_res = match rt.eval_named("try_053.ts", "let r = 0; try { throw 40; } catch (e) { r = e + 2; } finally { r = r; } r;") {
+        Ok(v) => v,
+        Err(err) => {
+            assert_msg(false, "try/catch/finally eval failed: " + err.format())
+            return
+        },
+    }
+    assert_eq(try_res.payload, 42)
     println("PASS test_053_vm_gc_kbc1_and_eq_coherence")
 }
 

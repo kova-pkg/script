@@ -12,7 +12,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 KOVA_BIN="${KOVA_BIN:-${KEEL_BIN:-${KEELC:-kova}}}"
 
-if [[ "$KOVA_BIN" == */* && "$KOVA_BIN" != /* ]]; then
+if [[ "$KOVA_BIN" == */* && "$KOVA_BIN" != /* && "$KOVA_BIN" != [A-Za-z]:/* ]]; then
   KOVA_BIN="$PWD/$KOVA_BIN"
 fi
 if ! command -v "$KOVA_BIN" >/dev/null 2>&1 && [[ ! -x "$KOVA_BIN" ]]; then
@@ -45,14 +45,26 @@ KOVA_CACHE_DIR="$SHARED_CACHE" "$KOVA_BIN" run tests/m1/b/gc_integration_test.ko
 KOVA_CACHE_DIR="$SHARED_CACHE" "$KOVA_BIN" run tests/m1/c/kbc1_test.kova
 KOVA_CACHE_DIR="$SHARED_CACHE" "$KOVA_BIN" run tests/m1/integration/m1_integration_test.kova
 
+CROSS_REQUESTED=0
 ISA_DIR="${KOVA_ISA_DIR:-}"
 SANDBOX_DIR="${KOVA_SANDBOX_DIR:-}"
+if [[ -n "${KOVA_SUITE_PACKAGES_DIR:-}" || -n "$ISA_DIR" || -n "$SANDBOX_DIR" ]]; then
+  CROSS_REQUESTED=1
+fi
 if [[ -n "${KOVA_SUITE_PACKAGES_DIR:-}" ]]; then
-  [[ -z "$ISA_DIR" && -d "$KOVA_SUITE_PACKAGES_DIR/kova_isa" ]] && ISA_DIR="$KOVA_SUITE_PACKAGES_DIR/kova_isa"
-  [[ -z "$SANDBOX_DIR" && -d "$KOVA_SUITE_PACKAGES_DIR/kova_sandbox" ]] && SANDBOX_DIR="$KOVA_SUITE_PACKAGES_DIR/kova_sandbox"
+  [[ -z "$ISA_DIR" ]] && ISA_DIR="$KOVA_SUITE_PACKAGES_DIR/kova_isa"
+  [[ -z "$SANDBOX_DIR" ]] && SANDBOX_DIR="$KOVA_SUITE_PACKAGES_DIR/kova_sandbox"
 fi
 
-if [[ -n "$ISA_DIR" && -n "$SANDBOX_DIR" ]]; then
+if [[ "$CROSS_REQUESTED" -eq 1 ]]; then
+  if [[ -z "$ISA_DIR" || ! -d "$ISA_DIR/x/isa" ]]; then
+    echo "error: cross-package suite requested, but kova_isa directory missing or lacks x/isa: '${ISA_DIR}'" >&2
+    exit 1
+  fi
+  if [[ -z "$SANDBOX_DIR" || ! -f "$SANDBOX_DIR/policy.kova" ]]; then
+    echo "error: cross-package suite requested, but kova_sandbox directory missing or lacks policy.kova: '${SANDBOX_DIR}'" >&2
+    exit 1
+  fi
   echo "==> [3/3] Running cross-package 0.5.3 suite smoke (x.script + x.gc + x.isa L1/L2/L3 + kova_sandbox)"
   CROSS_DIR="$SCRATCH/cross_suite"
   mkdir -p "$CROSS_DIR/x" "$CROSS_DIR/kova_sandbox"
@@ -78,8 +90,8 @@ EOF
 
   (
     cd "$CROSS_DIR"
-    KOVA_CACHE_DIR="$SCRATCH/cross-cache-check" "$KOVA_BIN" check main.kova
-    KOVA_CACHE_DIR="$SCRATCH/cross-cache-run" "$KOVA_BIN" run main.kova
+    KOVA_CACHE_DIR="$SCRATCH/cross-cache" "$KOVA_BIN" check main.kova
+    KOVA_CACHE_DIR="$SCRATCH/cross-cache" "$KOVA_BIN" run main.kova
   )
 else
   echo "==> [3/3] Cross-package kova_isa + kova_sandbox smoke skipped (set KOVA_SUITE_PACKAGES_DIR to enable)"

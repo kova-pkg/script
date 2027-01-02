@@ -107,11 +107,12 @@ pub fn poll_interrupt(handle: Option[InterruptHandle]) -> Result[void, ScriptErr
 
 // Cooperative 0.5.3 VM safepoint: polls cancellation/external interruption and
 // yields to Kova's fair virtual-thread scheduler whenever `std.task.should_yield()`
-// requests preemption.
+// requests preemption, re-checking interruption immediately on resume.
 pub fn cooperative_safepoint(handle: Option[InterruptHandle]) -> Result[void, ScriptError] {
     poll_interrupt(handle)?
     if should_yield() {
         yield_now()
+        poll_interrupt(handle)?
     }
     return Ok(void)
 }
