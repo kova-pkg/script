@@ -178,7 +178,7 @@ pub fn discover_natural_loops(func: CompiledFunc) -> Vec[OsrLoopInfo] {
                     has_susp = true
                 }
                 if body_ins.op == OP_GET_UPVAL || body_ins.op == OP_SET_UPVAL ||
-                    body_ins.op == OP_CLOSE_UPVALS {
+                    body_ins.op == OP_CLOSURE {
                     has_upv = true
                 }
                 if (body_ins.op == OP_JUMP_IF_FALSE || body_ins.op == OP_JUMP_IF_TRUE ||

@@ -45,6 +45,7 @@ pub const MAX_QUICKENED_FUNC_INSTRS: i64 = 4096
 // TierPolicy: explicit deployment execution policy (§2.6)
 // ============================================================================
 
+@derive(BitwiseCopy)
 pub enum TierPolicy {
     /// Strictly disallow dynamic profiling, quickening, and JIT (cold sandboxes / constrained hosts).
     InterpreterOnly,
@@ -117,6 +118,7 @@ impl TierPolicy {
 // NativeExitKind: unified exit contract across T0/T1/T2 (§2.3)
 // ============================================================================
 
+@derive(BitwiseCopy)
 pub enum NativeExitKind {
     Return,
     Throw,
@@ -156,15 +158,40 @@ impl NativeExitKind {
     pub fn to_u8(self) -> u8 {
         return native_exit_kind_ord(self) as u8
     }
+
+    @no_suspend
+    pub fn from_abi_code(code: i64) -> NativeExitKind {
+        if code == 0 { return NativeExitKind.Return }
+        if code == 1 { return NativeExitKind.Throw }
+        if code == 2 { return NativeExitKind.Deopt }
+        if code == 3 { return NativeExitKind.Safepoint }
+        if code == 4 { return NativeExitKind.FuelExhausted }
+        if code == 5 { return NativeExitKind.Interrupt }
+        if code == 6 { return NativeExitKind.Suspend }
+        return NativeExitKind.RuntimeFallback
+    }
+
+    @no_suspend
+    pub fn to_abi_code(self) -> i64 {
+        return native_exit_kind_ord(self)
+    }
 }
 
 // ============================================================================
 // DeoptReason: typed guard failure & de-specialization cause (§2.5.7, §2.9)
 // ============================================================================
 
+@derive(BitwiseCopy)
 pub enum DeoptReason {
     None,
     TypeGuardFailed,
+    Int32Overflow,
+    DivByZeroOrNonExact,
+    UnsupportedOpcode,
+    IcMiss,
+    FuelDepleted,
+    InterruptRequested,
+    ForcedDeopt,
     IntOverflow,
     ShapeGuardFailed,
     AssumptionInvalidated,
@@ -172,7 +199,6 @@ pub enum DeoptReason {
     BoundsCheckFailed,
     FuelBoundary,
     UnsupportedExotic,
-    ForcedDeopt,
 }
 
 @no_suspend
@@ -180,14 +206,20 @@ fn deopt_reason_ord(r: DeoptReason) -> i64 {
     return match r {
         DeoptReason.None => 0,
         DeoptReason.TypeGuardFailed => 1,
-        DeoptReason.IntOverflow => 2,
-        DeoptReason.ShapeGuardFailed => 3,
-        DeoptReason.AssumptionInvalidated => 4,
-        DeoptReason.CallTargetMismatch => 5,
-        DeoptReason.BoundsCheckFailed => 6,
-        DeoptReason.FuelBoundary => 7,
-        DeoptReason.UnsupportedExotic => 8,
-        DeoptReason.ForcedDeopt => 9,
+        DeoptReason.Int32Overflow => 2,
+        DeoptReason.DivByZeroOrNonExact => 3,
+        DeoptReason.UnsupportedOpcode => 4,
+        DeoptReason.IcMiss => 5,
+        DeoptReason.FuelDepleted => 6,
+        DeoptReason.InterruptRequested => 7,
+        DeoptReason.ForcedDeopt => 8,
+        DeoptReason.IntOverflow => 9,
+        DeoptReason.ShapeGuardFailed => 10,
+        DeoptReason.AssumptionInvalidated => 11,
+        DeoptReason.CallTargetMismatch => 12,
+        DeoptReason.BoundsCheckFailed => 13,
+        DeoptReason.FuelBoundary => 14,
+        DeoptReason.UnsupportedExotic => 15,
     }
 }
 
@@ -209,15 +241,49 @@ impl DeoptReason {
     @no_suspend
     pub fn from_u8(tag: u8) -> DeoptReason {
         if tag == 1 { return DeoptReason.TypeGuardFailed }
-        if tag == 2 { return DeoptReason.IntOverflow }
-        if tag == 3 { return DeoptReason.ShapeGuardFailed }
-        if tag == 4 { return DeoptReason.AssumptionInvalidated }
-        if tag == 5 { return DeoptReason.CallTargetMismatch }
-        if tag == 6 { return DeoptReason.BoundsCheckFailed }
-        if tag == 7 { return DeoptReason.FuelBoundary }
-        if tag == 8 { return DeoptReason.UnsupportedExotic }
-        if tag == 9 { return DeoptReason.ForcedDeopt }
+        if tag == 2 { return DeoptReason.Int32Overflow }
+        if tag == 3 { return DeoptReason.DivByZeroOrNonExact }
+        if tag == 4 { return DeoptReason.UnsupportedOpcode }
+        if tag == 5 { return DeoptReason.IcMiss }
+        if tag == 6 { return DeoptReason.FuelDepleted }
+        if tag == 7 { return DeoptReason.InterruptRequested }
+        if tag == 8 { return DeoptReason.ForcedDeopt }
+        if tag == 9 { return DeoptReason.IntOverflow }
+        if tag == 10 { return DeoptReason.ShapeGuardFailed }
+        if tag == 11 { return DeoptReason.AssumptionInvalidated }
+        if tag == 12 { return DeoptReason.CallTargetMismatch }
+        if tag == 13 { return DeoptReason.BoundsCheckFailed }
+        if tag == 14 { return DeoptReason.FuelBoundary }
+        if tag == 15 { return DeoptReason.UnsupportedExotic }
         return DeoptReason.None
+    }
+
+    @no_suspend
+    pub fn from_abi_code(code: i64) -> DeoptReason {
+        if code == 0 { return DeoptReason.None }
+        if code == 1 { return DeoptReason.TypeGuardFailed }
+        if code == 2 { return DeoptReason.Int32Overflow }
+        if code == 3 { return DeoptReason.DivByZeroOrNonExact }
+        if code == 4 { return DeoptReason.UnsupportedOpcode }
+        if code == 5 { return DeoptReason.IcMiss }
+        if code == 6 { return DeoptReason.FuelDepleted }
+        if code == 7 { return DeoptReason.InterruptRequested }
+        return DeoptReason.ForcedDeopt
+    }
+
+    @no_suspend
+    pub fn to_abi_code(self) -> i64 {
+        return deopt_reason_ord(self)
+    }
+
+    /// Unique bitmask for per-reason speculation disable tracking in `TieringController`.
+    @no_suspend
+    pub fn reason_bit(self) -> u64 {
+        let code = self.to_abi_code()
+        if code <= 0 || code >= 63 {
+            return 1
+        }
+        return (1 as u64) << (code as u64)
     }
 }
 
@@ -225,6 +291,7 @@ impl DeoptReason {
 // ExecutionTier: per-unit lifecycle state machine (§2.5.6)
 // ============================================================================
 
+@derive(BitwiseCopy)
 pub enum ExecutionTier {
     Cold,
     T0Profile,
@@ -328,6 +395,7 @@ pub struct UnitExecMetadata {
     pub code_len: i64,
     pub kbc_version: u32,
     pub tier_tag: u8,
+    pub jit_entry_eligible: u8,
     pub t2_disabled: bool,
     pub budget_exhausted: bool,
     pub entry_count: i64,
@@ -349,6 +417,7 @@ impl UnitExecMetadata {
             code_len: code_len,
             kbc_version: 1,
             tier_tag: ExecutionTier.Cold.to_u8(),
+            jit_entry_eligible: 0,
             t2_disabled: false,
             budget_exhausted: false,
             entry_count: 0,

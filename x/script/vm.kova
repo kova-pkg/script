@@ -6,17 +6,22 @@ package x.script
 
 import assumptions
 import atom
+import code_cache
+import deopt
 import diagnostic
 import feedback
 import interrupt
 import heap
 import host
+import jit_bridge
 import m1_contract
 import m1_execution_types
 import opcode
+import osr
 import quickening
 import runtime_contract
 import shape
+import tiering
 import value
 import std.collections.{Vec}
 
@@ -208,6 +213,14 @@ fn max_native_reentry_err() -> ScriptError {
     return ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Maximum native re-entrancy depth exceeded")
 }
 
+@derive(BitwiseCopy)
+enum T1DispatchOutcome {
+    NotTaken,
+    Returned(ScriptValue),
+    ResumeAt(i64),
+    ErrorPending,
+}
+
 pub struct RegisterVm {
     pub realm: Realm,
     pub lang: dyn LangSemantics,
@@ -219,6 +232,11 @@ pub struct RegisterVm {
     pub pics: Vec[ShapePic],
     pub mega_cache: MegamorphicPropCache,
     pub p0_metrics: P0Metrics,
+    pub jit_store_slot: Vec[SharedJitStore],
+    pub tiering: TieringController,
+    pub jit_compiler: Option[JitCompilerHooks],
+    pub t2_enabled: bool,
+    jit_regions: Vec[JitRegionLink],
     dispatch_ticks: Vec[i64],
     frame_meta: Vec[FrameMeta],
     handler_errors: Vec[HandlerErrMeta],
@@ -252,6 +270,11 @@ impl RegisterVm {
             pics: Vec[ShapePic].with_capacity(0),
             mega_cache: MegamorphicPropCache.create(),
             p0_metrics: P0Metrics.zero(),
+            jit_store_slot: Vec[SharedJitStore].with_capacity(0),
+            tiering: TieringController.new(TierPolicy.Adaptive, true),
+            jit_compiler: None,
+            t2_enabled: false,
+            jit_regions: Vec[JitRegionLink].with_capacity(0),
             dispatch_ticks: dt,
             frame_meta: Vec[FrameMeta].with_capacity(16),
             handler_errors: Vec[HandlerErrMeta].with_capacity(8),
@@ -265,6 +288,70 @@ impl RegisterVm {
 
     pub fn set_tier_policy(mut self, policy: TierPolicy) -> void {
         self.tier_policy = policy
+        self.tiering.policy = policy
+    }
+
+    pub fn install_jit_compiler(mut self, compiler: JitCompilerHooks) -> void {
+        self.jit_compiler = Some(compiler)
+    }
+
+    pub fn set_t2_enabled(mut self, enabled: bool) -> void {
+        self.t2_enabled = enabled
+    }
+
+    fn ensure_jit_store(mut self) -> void {
+        if self.jit_store_slot.len() == 0 {
+            self.jit_store_slot.push(SharedJitStore.new_default())
+        }
+    }
+
+    @no_suspend
+    pub fn jit_metrics(self) -> JitMetrics {
+        if self.jit_store_slot.len() == 0 {
+            return JitMetrics.zero()
+        }
+        return self.jit_store_slot.as_slice()[0].metrics
+    }
+
+    @no_suspend
+    pub fn code_cache_len(self) -> i64 {
+        if self.jit_store_slot.len() == 0 {
+            return 0
+        }
+        return self.jit_store_slot.as_slice()[0].cache.len()
+    }
+
+    @no_suspend
+    pub fn wx_slab_allocs(self) -> i64 {
+        if self.jit_store_slot.len() == 0 {
+            return 0
+        }
+        return self.jit_store_slot.as_slice()[0].metrics.wx_slab_allocs
+    }
+
+    /// Attach a `SharedJitStore` to this VM, returning any previous store (for
+    /// zero-leak Multi-Realm shared `CodeCache` handoff).
+    pub fn attach_jit_store(mut self, move store: SharedJitStore) -> Option[SharedJitStore] {
+        let mut i: i64 = 0
+        while i < self.jit_regions.len() {
+            self.jit_regions.as_mut_slice()[i].cache_entry_idx = -1
+            self.jit_regions.as_mut_slice()[i].cache_image_id = 0
+            i += 1
+        }
+        let prev = self.jit_store_slot.pop()
+        self.jit_store_slot.push(move store)
+        return move prev
+    }
+
+    /// Detach the active `SharedJitStore` from this VM, invalidating local links.
+    pub fn detach_jit_store(mut self) -> Option[SharedJitStore] {
+        let mut i: i64 = 0
+        while i < self.jit_regions.len() {
+            self.jit_regions.as_mut_slice()[i].cache_entry_idx = -1
+            self.jit_regions.as_mut_slice()[i].cache_image_id = 0
+            i += 1
+        }
+        return self.jit_store_slot.pop()
     }
 
     @no_suspend
@@ -521,6 +608,567 @@ impl RegisterVm {
             self.promote_unit_to_profile(unit_idx, mod_idx, func_idx, ic_base)
         }
         return unit_idx
+    }
+
+    // ========================================================================
+    // Live Tier-1 Baseline JIT / Loop OSR & Tier-2 SSA/PEA Admission Bridge
+    // ========================================================================
+
+    fn find_or_create_jit_region(
+        mut self,
+        mod_idx: u32,
+        func_idx: u32,
+        entry_pc: i64,
+        backedge_pc: i64,
+        is_osr: bool,
+    ) -> i64 {
+        let n = self.jit_regions.len()
+        let mut i: i64 = 0
+        while i < n {
+            let r = self.jit_regions.iter_get(i)
+            if r.mod_idx == mod_idx && r.func_idx == func_idx && r.entry_pc == entry_pc && r.is_osr == is_osr {
+                return i
+            }
+            i += 1
+        }
+        let mi = mod_idx as i64
+        let fi = func_idx as i64
+        let code_len = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].code.len()
+        let uhash = compute_func_unit_hash(
+            self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi],
+            self.realm.modules.as_slice()[mi].module.constants.as_slice(),
+        )
+        let rid = self.tiering.register_region(code_len, true)
+        let link = JitRegionLink {
+            mod_idx: mod_idx,
+            func_idx: func_idx,
+            entry_pc: entry_pc,
+            backedge_pc: backedge_pc,
+            is_osr: is_osr,
+            region_id: rid,
+            unit_hash: uhash,
+            cache_entry_idx: -1,
+            cache_image_id: 0,
+            backoff_remaining: 0,
+            backoff_step: 0,
+            t1_unsupported: false,
+            t2_attempted: false,
+            t2_compiled: false,
+        }
+        let idx = self.jit_regions.len()
+        self.jit_regions.push(link)
+        return idx
+    }
+
+    fn try_run_t2_admission(
+        mut self,
+        link_idx: i64,
+        mod_idx: u32,
+        func_idx: u32,
+        fb_idx: i64,
+    ) -> void {
+        if !self.t2_enabled || self.tier_policy != TierPolicy.Adaptive {
+            return
+        }
+        if link_idx < 0 || link_idx >= self.jit_regions.len() {
+            return
+        }
+        if self.jit_regions.as_slice()[link_idx].t2_attempted {
+            return
+        }
+        let Some(compiler) = self.jit_compiler else {
+            return
+        }
+        self.jit_regions.as_mut_slice()[link_idx].t2_attempted = true
+        let rid = self.jit_regions.as_slice()[link_idx].region_id
+        if let Some(reg_st) = self.tiering.get_region(rid) {
+            if reg_st.realm_t2_banned || reg_st.instr_count > self.tiering.params.t2_max_region_insns {
+                return
+            }
+        }
+        if let Some(_) = self.tiering.has_compile_budget(self.tiering.params.t2_compile_cost_us, 0, 4096) {
+            return
+        }
+        let mi = mod_idx as i64
+        let fi = func_idx as i64
+        let empty_arith: [ArithFeedback; 0] = []
+        let empty_prop: [PropFeedback; 0] = []
+        let compile_t2_fn = compiler.compile_t2_analyze
+        let summary = if fb_idx >= 0 && fb_idx < self.feedback.vectors.len() {
+            compile_t2_fn(
+                self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi],
+                self.realm.modules.as_slice()[mi].module.constants.as_slice(),
+                func_idx,
+                self.feedback.vectors.as_slice()[fb_idx].arith.as_slice(),
+                self.feedback.vectors.as_slice()[fb_idx].props.as_slice(),
+            )
+        } else {
+            compile_t2_fn(
+                self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi],
+                self.realm.modules.as_slice()[mi].module.constants.as_slice(),
+                func_idx,
+                empty_arith,
+                empty_prop,
+            )
+        }
+        if summary.compiled {
+            self.ensure_jit_store()
+            let _ = self.tiering.charge_compile(self.tiering.params.t2_compile_cost_us, 0, 4096)
+            self.tiering.mark_t2_ready(rid)
+            self.jit_regions.as_mut_slice()[link_idx].t2_compiled = true
+            self.jit_store_slot.as_mut_slice()[0].metrics.t2_compiles += 1
+            self.jit_store_slot.as_mut_slice()[0].metrics.t2_pea_scalar_replaced += summary.pea_scalar_replaced
+            self.jit_store_slot.as_mut_slice()[0].metrics.t2_hot_allocs += summary.hot_allocs
+            self.jit_store_slot.as_mut_slice()[0].metrics.t2_code_bytes += summary.code_bytes
+        }
+    }
+
+    fn ensure_t1_entry(
+        mut self,
+        link_idx: i64,
+        mod_idx: u32,
+        func_idx: u32,
+        entry_pc: i64,
+        backedge_pc: i64,
+        is_osr: bool,
+        allow_compile: bool,
+    ) -> Option[i64] {
+        let Some(compiler) = self.jit_compiler else {
+            return None
+        }
+        let link = self.jit_regions.iter_get(link_idx)
+        if link.t1_unsupported {
+            return None
+        }
+        // Fastpath: already linked to a live entry in the current SharedJitStore.
+        if self.jit_store_slot.len() > 0 && link.cache_entry_idx >= 0 &&
+            link.cache_entry_idx < self.jit_store_slot.as_slice()[0].cache.entries.len() {
+            let ci = link.cache_entry_idx
+            if !self.jit_store_slot.as_slice()[0].cache.entries.as_slice()[ci].retired &&
+                self.jit_store_slot.as_slice()[0].cache.entries.as_slice()[ci].image_id == link.cache_image_id {
+                self.jit_store_slot.as_mut_slice()[0].cache.clock_tick += 1
+                let tick = self.jit_store_slot.as_slice()[0].cache.clock_tick
+                self.jit_store_slot.as_mut_slice()[0].cache.entries.as_mut_slice()[ci].last_used_tick = tick
+                self.jit_store_slot.as_mut_slice()[0].cache.entries.as_mut_slice()[ci].hit_count += 1
+                self.jit_store_slot.as_mut_slice()[0].cache.hits += 1
+                self.jit_store_slot.as_mut_slice()[0].metrics.code_cache_hits += 1
+                return Some(ci)
+            }
+            self.jit_regions.as_mut_slice()[link_idx].cache_entry_idx = -1
+            self.jit_regions.as_mut_slice()[link_idx].cache_image_id = 0
+        }
+
+        let host_tid_fn = compiler.host_target_id
+        let target_id = host_tid_fn()
+        let key = CodeCacheKey.new(
+            link.unit_hash,
+            CODE_CACHE_KBC_VER_V1,
+            BRIDGE_SEMANTICS_TS_V1,
+            CODE_CACHE_ABI_VER_V1,
+            entry_pc,
+            is_osr,
+            target_id,
+            1,
+        )
+        if self.jit_store_slot.len() > 0 {
+            if let Some(existing_idx) = self.jit_store_slot.as_mut_slice()[0].cache.lookup(key) {
+                let img_id = self.jit_store_slot.as_slice()[0].cache.entries.as_slice()[existing_idx].image_id
+                self.jit_regions.as_mut_slice()[link_idx].cache_entry_idx = existing_idx
+                self.jit_regions.as_mut_slice()[link_idx].cache_image_id = img_id
+                self.jit_store_slot.as_mut_slice()[0].metrics.code_cache_hits += 1
+                self.tiering.mark_t1_ready(link.region_id)
+                return Some(existing_idx)
+            }
+        }
+
+        if !allow_compile || self.tier_policy != TierPolicy.Adaptive || !self.tiering.platform_wx_supported {
+            return None
+        }
+        let mi = mod_idx as i64
+        let fi = func_idx as i64
+        let can_osr_fn = compiler.can_compile_t1_osr
+        let can_func_fn = compiler.can_compile_t1_func
+        let eligible = if is_osr {
+            can_osr_fn(
+                self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi],
+                self.realm.modules.as_slice()[mi].module.constants.as_slice(),
+                entry_pc,
+                backedge_pc,
+            )
+        } else {
+            can_func_fn(
+                self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi],
+                self.realm.modules.as_slice()[mi].module.constants.as_slice(),
+            )
+        }
+        if !eligible {
+            self.jit_regions.as_mut_slice()[link_idx].t1_unsupported = true
+            return None
+        }
+        if let Some(_) = self.tiering.has_compile_budget(
+            self.tiering.params.t1_compile_cost_us,
+            self.tiering.params.t1_max_code_bytes / 4,
+            4096,
+        ) {
+            self.tiering.record_deopt(link.region_id, DeoptCategory.CompileBudget, 0)
+            return None
+        }
+        let compile_t1_fn = compiler.compile_t1
+        let Some(img) = compile_t1_fn(
+            self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi],
+            func_idx,
+            self.realm.modules.as_slice()[mi].module.constants.as_slice(),
+            BRIDGE_SEMANTICS_TS_V1,
+            entry_pc,
+            is_osr,
+        ) else {
+            self.jit_regions.as_mut_slice()[link_idx].t1_unsupported = true
+            return None
+        }
+        let meta_bytes = img.compute_metadata_bytes()
+        self.ensure_jit_store()
+        let Some(entry_idx) = self.jit_store_slot.as_mut_slice()[0].publish_and_cache(move img) else {
+            if self.jit_store_slot.as_slice()[0].pool.denied {
+                self.tiering.platform_wx_supported = false
+            }
+            return None
+        }
+        let charged = self.jit_store_slot.as_slice()[0].cache.entries.as_slice()[entry_idx].total_charged_bytes
+        let img_id = self.jit_store_slot.as_slice()[0].cache.entries.as_slice()[entry_idx].image_id
+        let _ = self.tiering.charge_compile(self.tiering.params.t1_compile_cost_us, charged, meta_bytes)
+        self.tiering.mark_t1_ready(link.region_id)
+        self.jit_store_slot.as_mut_slice()[0].metrics.t1_compiles += 1
+        if is_osr {
+            self.jit_store_slot.as_mut_slice()[0].metrics.t1_osr_compiles += 1
+        }
+        self.jit_store_slot.as_mut_slice()[0].metrics.code_cache_misses += 1
+        self.jit_regions.as_mut_slice()[link_idx].cache_entry_idx = entry_idx
+        self.jit_regions.as_mut_slice()[link_idx].cache_image_id = img_id
+        return Some(entry_idx)
+    }
+
+    fn run_t1_entry_and_handle_exit(
+        mut self,
+        link_idx: i64,
+        entry_idx: i64,
+        top_idx: i64,
+        mi: i64,
+        base: i64,
+        f_rcount: i64,
+        fb_idx: i64,
+        ticks: i64,
+        is_osr: bool,
+    ) -> T1DispatchOutcome {
+        if self.jit_store_slot.len() == 0 {
+            return T1DispatchOutcome.NotTaken
+        }
+        if base < 0 || f_rcount <= 0 || base + f_rcount > self.realm.exec_state.reg_stack.len() {
+            return T1DispatchOutcome.NotTaken
+        }
+        if self.realm.counters.len() <= CNT_FUEL {
+            return T1DispatchOutcome.NotTaken
+        }
+        let link = self.jit_regions.iter_get(link_idx)
+        let intr_handle = self.interrupt.iter_get(0)
+        if let Err(err) = poll_interrupt(intr_handle) {
+            self.jit_store_slot.as_mut_slice()[0].metrics.t1_interrupt_exits += 1
+            self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = link.entry_pc
+            self.set_frame_pending_err(top_idx, err)
+            return T1DispatchOutcome.ErrorPending
+        }
+
+        // For OSR entries, validate runtime OSR preconditions against the compiled OsrEntryPlan.
+        if is_osr {
+            let mut osr_ok = false
+            if entry_idx >= 0 && entry_idx < self.jit_store_slot.as_slice()[0].cache.entries.len() {
+                if let Some(plan) = self.jit_store_slot.as_slice()[0].cache.entries.as_slice()[entry_idx].osr_plan {
+                    let mut check_frame = self.realm.exec_state.frames.iter_get(top_idx)
+                    check_frame.pc = link.entry_pc
+                    let active_h = self.realm.exec_state.handlers.len() - check_frame.handler_base
+                    let cur_fuel = self.realm.counters.iter_get(CNT_FUEL)
+                    let reg_win = self.realm.exec_state.reg_stack.as_slice()[base..base + f_rcount]
+                    osr_ok = validate_osr_entry(plan, check_frame, reg_win, cur_fuel, active_h)
+                }
+            }
+            if !osr_ok {
+                return T1DispatchOutcome.NotTaken
+            }
+        }
+
+        let stack_base_ptr = builtin.lossy_to[u64](unsafe { builtin.addr(self.realm.exec_state.reg_stack.as_mut_slice().as_ptr()) })
+        let regs_ptr = stack_base_ptr + ((base * BRIDGE_SV_SIZE) as u64)
+        let consts_len = self.realm.modules.as_slice()[mi].module.constants.len()
+        let consts_ptr: u64 = if consts_len > 0 {
+            builtin.lossy_to[u64](unsafe { builtin.addr(self.realm.modules.as_slice()[mi].module.constants.as_slice().as_ptr()) })
+        } else {
+            0
+        }
+        let realm_id = self.realm.realm_id
+
+        self.jit_store_slot.as_mut_slice()[0].metrics.t1_native_entries += 1
+        if is_osr {
+            self.jit_store_slot.as_mut_slice()[0].metrics.t1_osr_entries += 1
+        }
+
+        let mut exit_opt: Option[NativeExitState] = None
+        if let Some(h) = intr_handle {
+            // Chunk fuel in 4096-step slices when an external InterruptHandle is attached
+            // so cross-fiber cancellation & cooperative safepoints fire promptly.
+            let real_fuel = self.realm.counters.iter_get(CNT_FUEL)
+            if real_fuel <= 0 {
+                self.jit_store_slot.as_mut_slice()[0].metrics.t1_fuel_exits += 1
+                self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = link.entry_pc
+                let _ = self.realm.counters.set(CNT_FUEL, 0)
+                self.set_frame_pending_err(top_idx, ScriptError.runtime(ScriptErrKind.FuelExhausted, "RangeError", "script execution fuel limit exceeded"))
+                return T1DispatchOutcome.ErrorPending
+            }
+            let slice = if real_fuel > 4096 { 4096 } else { real_fuel }
+            let mut slice_fuel: i64 = slice
+            let slice_fuel_ptr = builtin.lossy_to[u64](unsafe { builtin.addr(&slice_fuel) })
+            exit_opt = self.jit_store_slot.as_mut_slice()[0].invoke_bound_in_place(
+                entry_idx,
+                realm_id,
+                regs_ptr,
+                f_rcount,
+                consts_ptr,
+                consts_len,
+                slice_fuel_ptr,
+                0,
+                0,
+                0,
+                0,
+            )
+            let consumed = if slice_fuel < 0 { slice } else if slice_fuel > slice { 0 } else { slice - slice_fuel }
+            let new_fuel = if real_fuel > consumed { real_fuel - consumed } else { 0 }
+            let _ = self.realm.counters.set(CNT_FUEL, new_fuel)
+            if let Some(mut ex) = exit_opt {
+                ex.remaining_fuel = new_fuel
+                if ex.kind == NativeExitKind.FuelExhausted && new_fuel > 0 {
+                    if let Err(err) = cooperative_safepoint(Some(h)) {
+                        self.jit_store_slot.as_mut_slice()[0].metrics.t1_interrupt_exits += 1
+                        self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = ex.kbc_pc
+                        self.set_frame_pending_err(top_idx, err)
+                        return T1DispatchOutcome.ErrorPending
+                    }
+                    // Slice elapsed without interrupt: resume seamlessly in interpreter at exact PC.
+                    self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = ex.kbc_pc
+                    return T1DispatchOutcome.ResumeAt(ex.kbc_pc)
+                }
+                exit_opt = Some(ex)
+            }
+        } else {
+            let fuel_base = builtin.lossy_to[u64](unsafe { builtin.addr(self.realm.counters.as_mut_slice().as_ptr()) })
+            let fuel_ptr = fuel_base + ((CNT_FUEL * 8) as u64)
+            exit_opt = self.jit_store_slot.as_mut_slice()[0].invoke_bound_in_place(
+                entry_idx,
+                realm_id,
+                regs_ptr,
+                f_rcount,
+                consts_ptr,
+                consts_len,
+                fuel_ptr,
+                0,
+                0,
+                0,
+                0,
+            )
+        }
+
+        let Some(exit) = exit_opt else {
+            return T1DispatchOutcome.NotTaken
+        }
+
+        if exit.kind == NativeExitKind.Return {
+            return T1DispatchOutcome.Returned(exit.return_val)
+        }
+        if exit.kind == NativeExitKind.FuelExhausted {
+            self.jit_store_slot.as_mut_slice()[0].metrics.t1_fuel_exits += 1
+            self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = exit.kbc_pc
+            let _ = self.realm.counters.set(CNT_FUEL, 0)
+            self.set_frame_pending_err(top_idx, ScriptError.runtime(ScriptErrKind.FuelExhausted, "RangeError", "script execution fuel limit exceeded"))
+            return T1DispatchOutcome.ErrorPending
+        }
+        if exit.kind == NativeExitKind.Interrupt {
+            self.jit_store_slot.as_mut_slice()[0].metrics.t1_interrupt_exits += 1
+            self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = exit.kbc_pc
+            self.set_frame_pending_err(top_idx, interrupted_error())
+            return T1DispatchOutcome.ErrorPending
+        }
+        if exit.kind == NativeExitKind.Deopt {
+            self.jit_store_slot.as_mut_slice()[0].metrics.t1_deopts += 1
+            self.tiering.record_deopt(link.region_id, DeoptCategory.SemanticGuard, exit.deopt_reason.reason_bit())
+            let step = link.backoff_step + 1
+            let backoff: i64 = if step == 1 { 64 } else if step == 2 { 256 } else { 4096 }
+            self.jit_regions.as_mut_slice()[link_idx].backoff_step = step
+            self.jit_regions.as_mut_slice()[link_idx].backoff_remaining = backoff
+            if fb_idx >= 0 && fb_idx < self.feedback.vectors.len() {
+                let _ = self.feedback.vectors.as_mut_slice()[fb_idx].record_deopt(exit.kbc_pc, exit.deopt_reason, ticks)
+            }
+            self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = exit.kbc_pc
+            return T1DispatchOutcome.ResumeAt(exit.kbc_pc)
+        }
+        // NativeExitKind.RuntimeFallback / Safepoint:
+        self.jit_store_slot.as_mut_slice()[0].metrics.t1_fallback_exits += 1
+        if !is_osr || (exit.kbc_pc >= link.entry_pc && exit.kbc_pc <= link.backedge_pc) {
+            self.jit_regions.as_mut_slice()[link_idx].t1_unsupported = true
+        }
+        self.realm.exec_state.frames.as_mut_slice()[top_idx].pc = exit.kbc_pc
+        return T1DispatchOutcome.ResumeAt(exit.kbc_pc)
+    }
+
+    fn try_run_t1_func_entry(
+        mut self,
+        top_idx: i64,
+        mod_idx: u32,
+        func_idx: u32,
+        base: i64,
+        f_rcount: i64,
+        unit_idx: i64,
+        fb_idx: i64,
+        ticks: i64,
+    ) -> T1DispatchOutcome {
+        let entry_count = if unit_idx >= 0 && unit_idx < self.feedback.units.len() {
+            self.feedback.units.as_slice()[unit_idx].entry_count
+        } else {
+            0
+        }
+        let mi = mod_idx as i64
+        let fi = func_idx as i64
+        let has_cached = self.code_cache_len() > 0
+        let allow_compile = self.tier_policy == TierPolicy.Adaptive && entry_count >= self.tiering.params.t1_entry_threshold
+        let want_t2 = self.t2_enabled && self.tier_policy == TierPolicy.Adaptive && entry_count >= self.tiering.params.t2_entry_threshold
+        if !allow_compile && !has_cached && !want_t2 {
+            return T1DispatchOutcome.NotTaken
+        }
+        // Fast one-time T1 eligibility check BEFORE hashing or region allocation
+        // so polymorphic/object-heavy callbacks (e.g. Array.filter/map) pay 0 JIT overhead!
+        let mut t1_eligible = true
+        if unit_idx >= 0 && unit_idx < self.feedback.units.len() {
+            let cur_elig = self.feedback.units.as_slice()[unit_idx].jit_entry_eligible
+            if cur_elig == 2 {
+                t1_eligible = false
+            } else if cur_elig == 0 {
+                if let Some(compiler) = self.jit_compiler {
+                    let can_fn = compiler.can_compile_t1_func
+                    let ok = can_fn(
+                        self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi],
+                        self.realm.modules.as_slice()[mi].module.constants.as_slice(),
+                    )
+                    self.feedback.units.as_mut_slice()[unit_idx].jit_entry_eligible = if ok { 1 } else { 2 }
+                    t1_eligible = ok
+                } else {
+                    t1_eligible = false
+                }
+            }
+        }
+        if !t1_eligible && !want_t2 {
+            return T1DispatchOutcome.NotTaken
+        }
+        if self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].is_async ||
+            self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].is_generator ||
+            self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].is_derived_ctor ||
+            self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].uses_arguments {
+            if unit_idx >= 0 && unit_idx < self.feedback.units.len() {
+                self.feedback.units.as_mut_slice()[unit_idx].jit_entry_eligible = 2
+            }
+            return T1DispatchOutcome.NotTaken
+        }
+        let link_idx = self.find_or_create_jit_region(mod_idx, func_idx, 0, -1, false)
+        let rid = self.jit_regions.as_slice()[link_idx].region_id
+        self.tiering.record_entry(rid)
+
+        if want_t2 && !self.jit_regions.as_slice()[link_idx].t2_attempted {
+            self.try_run_t2_admission(link_idx, mod_idx, func_idx, fb_idx)
+        }
+        if !t1_eligible {
+            self.jit_regions.as_mut_slice()[link_idx].t1_unsupported = true
+            return T1DispatchOutcome.NotTaken
+        }
+
+        if self.jit_regions.as_slice()[link_idx].backoff_remaining > 0 {
+            self.jit_regions.as_mut_slice()[link_idx].backoff_remaining -= 1
+            return T1DispatchOutcome.NotTaken
+        }
+        if let Some(reg_st) = self.tiering.get_region(rid) {
+            if reg_st.cooldown_remaining > 0 || reg_st.tier == ExecTier.Cooldown {
+                return T1DispatchOutcome.NotTaken
+            }
+        }
+        let Some(entry_idx) = self.ensure_t1_entry(link_idx, mod_idx, func_idx, 0, -1, false, allow_compile) else {
+            return T1DispatchOutcome.NotTaken
+        }
+        return self.run_t1_entry_and_handle_exit(link_idx, entry_idx, top_idx, mi, base, f_rcount, fb_idx, ticks, false)
+    }
+
+    fn try_run_t1_osr(
+        mut self,
+        top_idx: i64,
+        mod_idx: u32,
+        func_idx: u32,
+        header_pc: i64,
+        backedge_pc: i64,
+        base: i64,
+        f_rcount: i64,
+        unit_idx: i64,
+        fb_idx: i64,
+        ticks: i64,
+        total_be: i64,
+    ) -> T1DispatchOutcome {
+        let has_cached = self.code_cache_len() > 0
+        let allow_compile = self.tier_policy == TierPolicy.Adaptive && total_be >= self.tiering.params.t1_backedge_threshold
+        if !allow_compile && !has_cached {
+            return T1DispatchOutcome.NotTaken
+        }
+        let mi = mod_idx as i64
+        let fi = func_idx as i64
+        if self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].is_async ||
+            self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].is_generator ||
+            self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].is_derived_ctor {
+            return T1DispatchOutcome.NotTaken
+        }
+        let link_idx = self.find_or_create_jit_region(mod_idx, func_idx, header_pc, backedge_pc, true)
+        if self.jit_regions.as_slice()[link_idx].t1_unsupported && !self.t2_enabled {
+            return T1DispatchOutcome.NotTaken
+        }
+        if !self.jit_regions.as_slice()[link_idx].t1_unsupported {
+            if let Some(compiler) = self.jit_compiler {
+                let can_osr_fn = compiler.can_compile_t1_osr
+                if !can_osr_fn(
+                    self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi],
+                    self.realm.modules.as_slice()[mi].module.constants.as_slice(),
+                    header_pc,
+                    backedge_pc,
+                ) {
+                    self.jit_regions.as_mut_slice()[link_idx].t1_unsupported = true
+                    if !self.t2_enabled {
+                        return T1DispatchOutcome.NotTaken
+                    }
+                }
+            }
+        }
+        let rid = self.jit_regions.as_slice()[link_idx].region_id
+        self.tiering.record_backedges(rid, 16)
+
+        if self.t2_enabled && self.tier_policy == TierPolicy.Adaptive &&
+            total_be >= self.tiering.params.t2_backedge_threshold &&
+            !self.jit_regions.as_slice()[link_idx].t2_attempted {
+            self.try_run_t2_admission(link_idx, mod_idx, func_idx, fb_idx)
+        }
+
+        if self.jit_regions.as_slice()[link_idx].backoff_remaining > 0 {
+            let rem = self.jit_regions.as_slice()[link_idx].backoff_remaining
+            self.jit_regions.as_mut_slice()[link_idx].backoff_remaining = if rem > 16 { rem - 16 } else { 0 }
+            return T1DispatchOutcome.NotTaken
+        }
+        if let Some(reg_st) = self.tiering.get_region(rid) {
+            if reg_st.cooldown_remaining > 0 || reg_st.tier == ExecTier.Cooldown {
+                return T1DispatchOutcome.NotTaken
+            }
+        }
+        let Some(entry_idx) = self.ensure_t1_entry(link_idx, mod_idx, func_idx, header_pc, backedge_pc, true, allow_compile) else {
+            return T1DispatchOutcome.NotTaken
+        }
+        return self.run_t1_entry_and_handle_exit(link_idx, entry_idx, top_idx, mi, base, f_rcount, fb_idx, ticks, true)
     }
 
     pub fn temp_arg_vec_allocs(self) -> i64 {
@@ -3416,6 +4064,7 @@ impl RegisterVm {
         let mut hot_quick_hits: i64 = 0
         let mut hot_super_hits: i64 = 0
         let mut hot_backedges: i64 = 0
+        let mut try_t1_entry: bool = false
         while self.realm.exec_state.frames.len() > floor {
             if reload_frame {
                 ticks = self.dispatch_ticks.iter_get(0)
@@ -3751,7 +4400,49 @@ impl RegisterVm {
             }
             is_isolated = self.frame_meta.as_slice()[top_idx].is_isolated
             code_len = self.realm.modules.as_slice()[mi].module.funcs.as_slice()[fi].code.len()
+            try_t1_entry = pc == 0
             reload_frame = false
+            }
+
+            // ----------------------------------------------------------------
+            // Live Tier-1 Baseline JIT Function-Entry Dispatch
+            // (Cold eval pays ZERO allocations: skipped until entry threshold
+            //  or existing SharedCodeCache hit!)
+            // ----------------------------------------------------------------
+            if try_t1_entry {
+                try_t1_entry = false
+                if pc == 0 && self.tier_policy != TierPolicy.InterpreterOnly && self.jit_compiler != None &&
+                    !is_isolated && unit_idx >= 0 &&
+                    (self.t2_enabled || self.feedback.units.as_slice()[unit_idx].jit_entry_eligible != 2) &&
+                    self.realm.exec_state.handlers.len() == handler_base &&
+                    self.realm.exec_state.disposals.len() == dispose_base &&
+                    self.realm.exec_state.open_upvals.is_empty() {
+                    let t1_res = self.try_run_t1_func_entry(top_idx, mod_idx, fi as u32, base, f_rcount, unit_idx, fb_idx, ticks)
+                    match t1_res {
+                        T1DispatchOutcome.NotTaken => {},
+                        T1DispatchOutcome.Returned(rval) => {
+                            let _ = self.dispatch_ticks.set(0, ticks)
+                            reload_frame = true
+                            let is_derived = self.frame_meta.as_slice()[top_idx].is_derived_ctor
+                            let this_init = self.frame_meta.as_slice()[top_idx].ctor_this_initialized
+                            let popped = self.pop_and_cleanup_top_frame(true)
+                            match self.deliver_return(popped, is_derived, this_init, rval, floor) {
+                                Ok(Some(exit)) => { return exit },
+                                Ok(None) => { continue },
+                                Err(fatal) => { return self.unwind_to_floor(floor, fatal) },
+                            }
+                        },
+                        T1DispatchOutcome.ResumeAt(new_pc) => {
+                            pc = new_pc
+                            continue
+                        },
+                        T1DispatchOutcome.ErrorPending => {
+                            let _ = self.dispatch_ticks.set(0, ticks)
+                            reload_frame = true
+                            continue
+                        },
+                    }
+                }
             }
 
             if pc >= code_len {
@@ -4249,6 +4940,9 @@ impl RegisterVm {
                             if (sh as i32) == q.aux0 && ek == EXOTIC_ORDINARY && (fl & OBJ_FROZEN) == 0 {
                                 let val = self.realm.exec_state.reg_stack.iter_get(base + (q.b as i64))
                                 let _ = self.realm.objects.as_mut_slice()[oid].slots.set(q.aux1 as i64, val)
+                                if self.realm.gc_is_generational_minor_enabled() {
+                                    self.realm.gc_write_barrier_val(oid as u32, val)
+                                }
                                 if self.assumptions.cell_count() > 0 {
                                     self.on_object_assumption_mutated(oid)
                                     if !self.quickening.plans.as_slice()[plan_idx].valid {
@@ -4275,6 +4969,9 @@ impl RegisterVm {
                                 if pslot >= 0 {
                                     let val = self.realm.exec_state.reg_stack.iter_get(base + (q.b as i64))
                                     let _ = self.realm.objects.as_mut_slice()[oid].slots.set(pslot as i64, val)
+                                    if self.realm.gc_is_generational_minor_enabled() {
+                                        self.realm.gc_write_barrier_val(oid as u32, val)
+                                    }
                                     if self.assumptions.cell_count() > 0 {
                                         self.on_object_assumption_mutated(oid)
                                         if !self.quickening.plans.as_slice()[plan_idx].valid {
@@ -4458,6 +5155,7 @@ impl RegisterVm {
                                             }
                                             is_isolated = nf_isolated
                                             code_len = nf_clen
+                                            try_t1_entry = true
                                             continue
                                         }
                                     }
@@ -4580,6 +5278,9 @@ impl RegisterVm {
                                     if pslot >= 0 {
                                         let val = self.realm.exec_state.reg_stack.iter_get(rb)
                                         let _ = self.realm.objects.as_mut_slice()[oid].slots.set(pslot as i64, val)
+                                        if self.realm.gc_is_generational_minor_enabled() {
+                                            self.realm.gc_write_barrier_val(oid as u32, val)
+                                        }
                                         if self.assumptions.cell_count() > 0 {
                                             self.on_object_assumption_mutated(oid)
                                             if plan_idx >= 0 && !self.quickening.plans.as_slice()[plan_idx].valid {
@@ -4661,6 +5362,43 @@ impl RegisterVm {
                             plan_idx = if u.plan_idx >= 0 && u.plan_idx < self.quickening.plans.len() && self.quickening.plans.as_slice()[u.plan_idx].valid { u.plan_idx } else { -1 }
                         }
                     }
+                    if (hot_backedges & 15) == 0 && self.tier_policy != TierPolicy.InterpreterOnly &&
+                        self.jit_compiler != None && !is_isolated &&
+                        self.realm.exec_state.handlers.len() == handler_base &&
+                        self.realm.exec_state.disposals.len() == dispose_base &&
+                        self.realm.exec_state.open_upvals.is_empty() {
+                        if unit_idx >= 0 && plan_idx >= 0 {
+                            self.feedback.units.as_mut_slice()[unit_idx].backedge_count += 16
+                        }
+                        let total_be = if unit_idx >= 0 { self.feedback.units.as_slice()[unit_idx].backedge_count } else { hot_backedges }
+                        if self.code_cache_len() > 0 || total_be >= self.tiering.params.t1_backedge_threshold {
+                            let osr_res = self.try_run_t1_osr(top_idx, mod_idx, fi as u32, ins.imm, ins_pc, base, f_rcount, unit_idx, fb_idx, ticks, total_be)
+                            match osr_res {
+                                T1DispatchOutcome.NotTaken => {},
+                                T1DispatchOutcome.Returned(rval) => {
+                                    let _ = self.dispatch_ticks.set(0, ticks)
+                                    reload_frame = true
+                                    let is_derived = self.frame_meta.as_slice()[top_idx].is_derived_ctor
+                                    let this_init = self.frame_meta.as_slice()[top_idx].ctor_this_initialized
+                                    let popped = self.pop_and_cleanup_top_frame(true)
+                                    match self.deliver_return(popped, is_derived, this_init, rval, floor) {
+                                        Ok(Some(exit)) => { return exit },
+                                        Ok(None) => { continue },
+                                        Err(fatal) => { return self.unwind_to_floor(floor, fatal) },
+                                    }
+                                },
+                                T1DispatchOutcome.ResumeAt(new_pc) => {
+                                    pc = new_pc
+                                    continue
+                                },
+                                T1DispatchOutcome.ErrorPending => {
+                                    let _ = self.dispatch_ticks.set(0, ticks)
+                                    reload_frame = true
+                                    continue
+                                },
+                            }
+                        }
+                    }
                 }
                 pc = ins.imm
                 continue
@@ -4676,6 +5414,43 @@ impl RegisterVm {
                             let u = self.feedback.units.iter_get(unit_idx)
                             fb_idx = u.feedback_idx
                             plan_idx = if u.plan_idx >= 0 && u.plan_idx < self.quickening.plans.len() && self.quickening.plans.as_slice()[u.plan_idx].valid { u.plan_idx } else { -1 }
+                        }
+                    }
+                    if (hot_backedges & 15) == 0 && self.tier_policy != TierPolicy.InterpreterOnly &&
+                        self.jit_compiler != None && !is_isolated &&
+                        self.realm.exec_state.handlers.len() == handler_base &&
+                        self.realm.exec_state.disposals.len() == dispose_base &&
+                        self.realm.exec_state.open_upvals.is_empty() {
+                        if unit_idx >= 0 && plan_idx >= 0 {
+                            self.feedback.units.as_mut_slice()[unit_idx].backedge_count += 16
+                        }
+                        let total_be = if unit_idx >= 0 { self.feedback.units.as_slice()[unit_idx].backedge_count } else { hot_backedges }
+                        if self.code_cache_len() > 0 || total_be >= self.tiering.params.t1_backedge_threshold {
+                            let osr_res = self.try_run_t1_osr(top_idx, mod_idx, fi as u32, ins.imm, ins_pc, base, f_rcount, unit_idx, fb_idx, ticks, total_be)
+                            match osr_res {
+                                T1DispatchOutcome.NotTaken => {},
+                                T1DispatchOutcome.Returned(rval) => {
+                                    let _ = self.dispatch_ticks.set(0, ticks)
+                                    reload_frame = true
+                                    let is_derived = self.frame_meta.as_slice()[top_idx].is_derived_ctor
+                                    let this_init = self.frame_meta.as_slice()[top_idx].ctor_this_initialized
+                                    let popped = self.pop_and_cleanup_top_frame(true)
+                                    match self.deliver_return(popped, is_derived, this_init, rval, floor) {
+                                        Ok(Some(exit)) => { return exit },
+                                        Ok(None) => { continue },
+                                        Err(fatal) => { return self.unwind_to_floor(floor, fatal) },
+                                    }
+                                },
+                                T1DispatchOutcome.ResumeAt(new_pc) => {
+                                    pc = new_pc
+                                    continue
+                                },
+                                T1DispatchOutcome.ErrorPending => {
+                                    let _ = self.dispatch_ticks.set(0, ticks)
+                                    reload_frame = true
+                                    continue
+                                },
+                            }
                         }
                     }
                     pc = ins.imm

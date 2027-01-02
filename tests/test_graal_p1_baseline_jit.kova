@@ -783,6 +783,7 @@ fn test_live_arith_loop_100k_speedup() -> void {
         return
     }
     defer rt.destroy()
+    rt.set_tier_policy(TierPolicy.InterpreterOnly)
 
     let mod_interp = wrap_as_module("arith_loop_100k", build_arith_loop_func(rounds, inner), Vec.new())
     let midx = m1_verify_and_install_module(mut rt.vm.realm, move mod_interp) catch {

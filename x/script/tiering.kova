@@ -16,6 +16,7 @@
 
 package x.script
 
+import runtime_contract
 import std.collections.{Vec}
 
 const TIERING_MAX_I64: i64 = 9223372036854775807
@@ -59,32 +60,6 @@ fn mul_div_floor_nonneg(value: i64, mul: i64, div: i64) -> i64 {
     let lo_num = sat_mul_pos(r, mul)
     return sat_add_nonneg(hi, lo_num / div)
 }
-
-/// Execution policy governing dynamic JIT compilation and shared code cache reuse.
-@derive(BitwiseCopy)
-pub enum TierPolicy {
-    /// Strict sandbox / cold path: zero dynamic compilation, zero shared code execution.
-    InterpreterOnly,
-    /// Serverless / short-lived Realm: zero dynamic compilation, verified shared code allowed.
-    CacheOnly,
-    /// Long-lived service / hot compute: both dynamic compilation and shared cache allowed.
-    Adaptive,
-}
-
-@no_suspend
-fn tier_policy_ord(p: TierPolicy) -> i64 {
-    return match p {
-        TierPolicy.InterpreterOnly => 0,
-        TierPolicy.CacheOnly => 1,
-        TierPolicy.Adaptive => 2,
-    }
-}
-
-impl PartialEq for TierPolicy {
-    @no_suspend
-    pub fn eq(self, other: TierPolicy) -> bool { return tier_policy_ord(self) == tier_policy_ord(other) }
-}
-impl Eq for TierPolicy {}
 
 /// Lifecycle state of a single compilable region (function or natural loop).
 @derive(BitwiseCopy)

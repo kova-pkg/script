@@ -10,12 +10,14 @@ import x.script.{
     BIN_ADD, BIN_DIV, BIN_EQ_LOOSE, BIN_EQ_STRICT, BIN_GE, BIN_GT, BIN_LE, BIN_LT,
     BIN_MOD, BIN_MUL, BIN_NE_LOOSE, BIN_NE_STRICT, BIN_SUB,
     CompiledFunc, DeoptExitDesc, DeoptReason, DeoptValueSource, Instr, NO_REG_U16,
-    OP_BINARY, OP_JUMP, OP_JUMP_IF_FALSE, OP_JUMP_IF_NOT_UNDEF, OP_JUMP_IF_NULLISH,
+    OP_BINARY, OP_CHECK_TDZ, OP_CLOSE_UPVALS, OP_JUMP, OP_JUMP_IF_FALSE,
+    OP_JUMP_IF_NOT_UNDEF, OP_JUMP_IF_NULLISH,
     OP_JUMP_IF_TRUE, OP_JUMP_UNWIND, OP_LOAD_BOOL, OP_LOAD_CONST, OP_LOAD_INT,
     OP_LOAD_NULL, OP_LOAD_UNDEF, OP_LOAD_UNINIT, OP_LOOP_BACKEDGE, OP_MOVE, OP_NOP,
-    OP_PUSH_TRY, OP_RETURN,
+    OP_PUSH_TRY, OP_RETURN, OP_UNARY,
     PcMap, ResumeMode, SafepointStackMap, StackMapTable,
-    TAG_BOOL, TAG_INT, TAG_NULL, TAG_STRING, TAG_UNDEFINED,
+    TAG_BOOL, TAG_INT, TAG_NULL, TAG_STRING, TAG_UNDEFINED, TAG_UNINITIALIZED,
+    UN_NEG, UN_NOT, UN_POS,
 }
 import x.script.jit.{
     ABI_DEOPT_DIV_NON_EXACT, ABI_DEOPT_FUEL_DEPLETED, ABI_DEOPT_INT32_OVERFLOW,
@@ -301,7 +303,8 @@ fn validate_baseline_func(func: CompiledFunc, consts_len: i64) -> Result[void, I
     while pc < n {
         let ins = code[pc]
         if ins.op == OP_LOAD_UNDEF || ins.op == OP_LOAD_NULL || ins.op == OP_LOAD_UNINIT ||
-            ins.op == OP_LOAD_BOOL || ins.op == OP_LOAD_INT || ins.op == OP_RETURN {
+            ins.op == OP_LOAD_BOOL || ins.op == OP_LOAD_INT || ins.op == OP_RETURN ||
+            ins.op == OP_CHECK_TDZ {
             if (ins.a as i64) >= rcount {
                 return Err(IsaError.InvalidOperand)
             }
@@ -309,7 +312,7 @@ fn validate_baseline_func(func: CompiledFunc, consts_len: i64) -> Result[void, I
             if (ins.a as i64) >= rcount || ins.imm < 0 || ins.imm >= consts_len {
                 return Err(IsaError.InvalidOperand)
             }
-        } else if ins.op == OP_MOVE {
+        } else if ins.op == OP_MOVE || ins.op == OP_UNARY {
             if (ins.a as i64) >= rcount || (ins.b as i64) >= rcount {
                 return Err(IsaError.InvalidOperand)
             }
@@ -440,8 +443,27 @@ pub fn emit_baseline_aarch64(
         let is_osr_pt = is_osr && pc == entry_pc
         pc_map.record(buf.position_u32(), pc, is_sp, is_osr_pt, if ins.op == OP_LOOP_BACKEDGE { 1 } else { 0 })
 
-        if ins.op == OP_NOP {
-            // No machine code needed.
+        if ins.op == OP_NOP || ins.op == OP_CLOSE_UPVALS {
+            // No machine code needed (caller enforces open_upvals.is_empty() and no OP_CLOSURE runs natively).
+        } else if ins.op == OP_CHECK_TDZ {
+            if let None = cache.find_int(ins.a) {
+                let fb_lbl = a64_register_deopt_stub(
+                    mut buf,
+                    mut stubs,
+                    mut deopt_exits,
+                    mut stack_maps,
+                    pc,
+                    func.reg_count,
+                    ABI_EXIT_RUNTIME_FALLBACK,
+                    ABI_DEOPT_UNSUPPORTED_OP,
+                    false,
+                    cache.snapshot_dirty_spills(),
+                )
+                a64_emit_load_sv_pair(mut buf, X20, ins.a as i64, X9, X10)?
+                a64_emit_extract_tag(mut buf, X12, X9)?
+                buf.emit_a64(a64_enc_cmp_imm(X12, TAG_UNINITIALIZED as i64))?
+                a64_emit_b_cond(mut buf, Cond.Eq, fb_lbl)?
+            }
         } else if ins.op == OP_LOAD_UNDEF {
             cache.invalidate_vreg(ins.a)
             a64_emit_mov_imm64(mut buf, X9, sv_scalar_meta_word(TAG_UNDEFINED))?
@@ -500,6 +522,71 @@ pub fn emit_baseline_aarch64(
                 cache.invalidate_vreg(ins.a)
                 a64_emit_load_sv_pair(mut buf, X20, ins.b as i64, X9, X10)?
                 a64_emit_store_sv_pair(mut buf, X20, ins.a as i64, X9, X10)?
+            }
+        } else if ins.op == OP_UNARY {
+            let uop = ins.imm as u16
+            if uop == UN_POS {
+                let type_deopt = a64_register_deopt_stub(
+                    mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
+                    ABI_EXIT_DEOPT, ABI_DEOPT_TYPE_GUARD, false, cache.snapshot_dirty_spills(),
+                )
+                let src_slot = a64_load_int_operand(mut buf, mut cache, ins.b, -1, type_deopt)?
+                let dst_acq = cache.acquire_slot(ins.a, TAG_INT, true, src_slot, -1)
+                if dst_acq.has_evict_spill {
+                    a64_emit_spill_single(mut buf, dst_acq.slot_idx, dst_acq.evict_vreg, dst_acq.evict_tag)?
+                }
+                if dst_acq.slot_idx != src_slot {
+                    buf.emit_a64(a64_enc_mov_reg(a64_cache_reg(dst_acq.slot_idx), a64_cache_reg(src_slot)))?
+                }
+            } else if uop == UN_NEG {
+                let type_deopt = a64_register_deopt_stub(
+                    mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
+                    ABI_EXIT_DEOPT, ABI_DEOPT_TYPE_GUARD, false, cache.snapshot_dirty_spills(),
+                )
+                let src_slot = a64_load_int_operand(mut buf, mut cache, ins.b, -1, type_deopt)?
+                let r_src = a64_cache_reg(src_slot)
+                let ovf_deopt = a64_register_deopt_stub(
+                    mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
+                    ABI_EXIT_DEOPT, ABI_DEOPT_INT32_OVERFLOW, false, cache.snapshot_dirty_spills(),
+                )
+                a64_emit_cbz(mut buf, r_src, ovf_deopt)?
+                buf.emit_a64(a64_enc_subs(X9, XZR, r_src))?
+                a64_emit_b_cond(mut buf, Cond.Vs, ovf_deopt)?
+                buf.emit_a64(a64_enc_sxtw(X12, X9))?
+                buf.emit_a64(a64_enc_cmp(X9, X12))?
+                a64_emit_b_cond(mut buf, Cond.Ne, ovf_deopt)?
+                let dst_acq = cache.acquire_slot(ins.a, TAG_INT, true, -1, -1)
+                if dst_acq.has_evict_spill {
+                    a64_emit_spill_single(mut buf, dst_acq.slot_idx, dst_acq.evict_vreg, dst_acq.evict_tag)?
+                }
+                buf.emit_a64(a64_enc_mov_reg(a64_cache_reg(dst_acq.slot_idx), X9))?
+            } else if uop == UN_NOT {
+                if let Some(src_slot) = cache.find_int(ins.b) {
+                    buf.emit_a64(a64_enc_cmp_imm(a64_cache_reg(src_slot), 0))?
+                    buf.emit_a64(a64_enc_cset(X10, Cond.Eq))?
+                } else {
+                    let type_deopt = a64_register_deopt_stub(
+                        mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
+                        ABI_EXIT_DEOPT, ABI_DEOPT_TYPE_GUARD, false, cache.snapshot_dirty_spills(),
+                    )
+                    a64_emit_load_sv_pair(mut buf, X20, ins.b as i64, X9, X10)?
+                    a64_emit_extract_tag(mut buf, X12, X9)?
+                    buf.emit_a64(a64_enc_cmp_imm(X12, TAG_INT as i64))?
+                    a64_emit_b_cond(mut buf, Cond.Gt, type_deopt)?
+                    buf.emit_a64(a64_enc_cmp_imm(X10, 0))?
+                    buf.emit_a64(a64_enc_cset(X10, Cond.Eq))?
+                }
+                cache.invalidate_vreg(ins.a)
+                a64_emit_mov_imm64(mut buf, X9, sv_scalar_meta_word(TAG_BOOL))?
+                a64_emit_store_sv_pair(mut buf, X20, ins.a as i64, X9, X10)?
+            } else {
+                let spills = cache.flush_and_clear()
+                a64_emit_spill_ops(mut buf, spills.as_slice())?
+                let fb_lbl = a64_register_deopt_stub(
+                    mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
+                    ABI_EXIT_RUNTIME_FALLBACK, ABI_DEOPT_UNSUPPORTED_OP, false, Vec[CacheSpillOp].new(),
+                )
+                a64_emit_b(mut buf, fb_lbl)?
             }
         } else if ins.op == OP_BINARY {
             let bop = ins.imm as u16
@@ -968,8 +1055,16 @@ pub fn emit_baseline_x86_64(
         let is_sp = ins.op == OP_LOOP_BACKEDGE || ins.op == OP_JUMP || ins.op == OP_RETURN
         pc_map.record(buf.position_u32(), pc, is_sp, is_osr && pc == entry_pc, if ins.op == OP_LOOP_BACKEDGE { 1 } else { 0 })
 
-        if ins.op == OP_NOP {
-            // No-op.
+        if ins.op == OP_NOP || ins.op == OP_CLOSE_UPVALS {
+            // No-op (caller enforces open_upvals.is_empty() and no OP_CLOSURE runs natively).
+        } else if ins.op == OP_CHECK_TDZ {
+            let fb_lbl = a64_register_deopt_stub(
+                mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
+                ABI_EXIT_RUNTIME_FALLBACK, ABI_DEOPT_UNSUPPORTED_OP, false, Vec[CacheSpillOp].new(),
+            )
+            buf.emit_x64(x64_enc_load_mem(R10, Mem.at(RBX, (ins.a as i64) * SV_SIZE + SV_OFF_TAG), 1, false))?
+            buf.emit_x64(x64_enc_cmp_imm(R10, TAG_UNINITIALIZED as i64))?
+            x64_emit_jcc(mut buf, X64Cond.E, fb_lbl)?
         } else if ins.op == OP_LOAD_INT {
             buf.emit_x64(x64_enc_mov_ri64(R8, sv_scalar_meta_word(TAG_INT)))?
             buf.emit_x64(x64_enc_mov_ri64(R9, ins.imm))?
@@ -1006,6 +1101,65 @@ pub fn emit_baseline_x86_64(
         } else if ins.op == OP_MOVE {
             x64_emit_load_sv(mut buf, RBX, ins.b as i64, R8, R9)?
             x64_emit_store_sv(mut buf, RBX, ins.a as i64, R8, R9)?
+        } else if ins.op == OP_UNARY {
+            let uop = ins.imm as u16
+            if uop == UN_POS {
+                let type_deopt = a64_register_deopt_stub(
+                    mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
+                    ABI_EXIT_DEOPT, ABI_DEOPT_TYPE_GUARD, false, Vec[CacheSpillOp].new(),
+                )
+                buf.emit_x64(x64_enc_load_mem(R10, Mem.at(RBX, (ins.b as i64) * SV_SIZE + SV_OFF_TAG), 1, false))?
+                buf.emit_x64(x64_enc_cmp_imm(R10, TAG_INT as i64))?
+                x64_emit_jcc(mut buf, X64Cond.Ne, type_deopt)?
+                x64_emit_load_sv(mut buf, RBX, ins.b as i64, R8, R9)?
+                x64_emit_store_sv(mut buf, RBX, ins.a as i64, R8, R9)?
+            } else if uop == UN_NEG {
+                let type_deopt = a64_register_deopt_stub(
+                    mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
+                    ABI_EXIT_DEOPT, ABI_DEOPT_TYPE_GUARD, false, Vec[CacheSpillOp].new(),
+                )
+                let ovf_deopt = a64_register_deopt_stub(
+                    mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
+                    ABI_EXIT_DEOPT, ABI_DEOPT_INT32_OVERFLOW, false, Vec[CacheSpillOp].new(),
+                )
+                buf.emit_x64(x64_enc_load_mem(R10, Mem.at(RBX, (ins.b as i64) * SV_SIZE + SV_OFF_TAG), 1, false))?
+                buf.emit_x64(x64_enc_cmp_imm(R10, TAG_INT as i64))?
+                x64_emit_jcc(mut buf, X64Cond.Ne, type_deopt)?
+                buf.emit_x64(x64_enc_mov_rm(R9, Mem.at(RBX, (ins.b as i64) * SV_SIZE)))?
+                buf.emit_x64(x64_enc_test(R9, R9))?
+                x64_emit_jcc(mut buf, X64Cond.E, ovf_deopt)?
+                buf.emit_x64(x64_enc_mov_ri64(R8, 0))?
+                buf.emit_x64(x64_enc_sub(R8, R9))?
+                x64_emit_jcc(mut buf, X64Cond.O, ovf_deopt)?
+                buf.emit_x64(x64_enc_mov_ri64(R10, -2147483648))?
+                buf.emit_x64(x64_enc_cmp(R8, R10))?
+                x64_emit_jcc(mut buf, X64Cond.L, ovf_deopt)?
+                buf.emit_x64(x64_enc_mov_ri64(R10, 2147483647))?
+                buf.emit_x64(x64_enc_cmp(R8, R10))?
+                x64_emit_jcc(mut buf, X64Cond.G, ovf_deopt)?
+                buf.emit_x64(x64_enc_mov_ri64(R10, sv_scalar_meta_word(TAG_INT)))?
+                x64_emit_store_sv(mut buf, RBX, ins.a as i64, R10, R8)?
+            } else if uop == UN_NOT {
+                let type_deopt = a64_register_deopt_stub(
+                    mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
+                    ABI_EXIT_DEOPT, ABI_DEOPT_TYPE_GUARD, false, Vec[CacheSpillOp].new(),
+                )
+                buf.emit_x64(x64_enc_load_mem(R10, Mem.at(RBX, (ins.b as i64) * SV_SIZE + SV_OFF_TAG), 1, false))?
+                buf.emit_x64(x64_enc_cmp_imm(R10, TAG_INT as i64))?
+                x64_emit_jcc(mut buf, X64Cond.G, type_deopt)?
+                buf.emit_x64(x64_enc_mov_rm(R9, Mem.at(RBX, (ins.b as i64) * SV_SIZE)))?
+                buf.emit_x64(x64_enc_mov_ri64(RAX, 0))?
+                buf.emit_x64(x64_enc_test(R9, R9))?
+                buf.emit_x64(x64_enc_setcc(X64Cond.E, RAX))?
+                buf.emit_x64(x64_enc_mov_ri64(R10, sv_scalar_meta_word(TAG_BOOL)))?
+                x64_emit_store_sv(mut buf, RBX, ins.a as i64, R10, RAX)?
+            } else {
+                let fb_lbl = a64_register_deopt_stub(
+                    mut buf, mut stubs, mut deopt_exits, mut stack_maps, pc, func.reg_count,
+                    ABI_EXIT_RUNTIME_FALLBACK, ABI_DEOPT_UNSUPPORTED_OP, false, Vec[CacheSpillOp].new(),
+                )
+                x64_emit_jmp(mut buf, fb_lbl)?
+            }
         } else if ins.op == OP_BINARY {
             let bop = ins.imm as u16
             let supported = bop == BIN_ADD || bop == BIN_SUB || bop == BIN_MUL ||

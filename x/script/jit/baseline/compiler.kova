@@ -15,10 +15,18 @@ import std.collections.{Vec}
 import std.task.{monotonic_now_ns}
 import x.isa.{IsaError, Target}
 import x.script.{
+    BIN_ADD, BIN_DIV, BIN_EQ_LOOSE, BIN_EQ_STRICT, BIN_GE, BIN_GT, BIN_LE, BIN_LT,
+    BIN_MOD, BIN_MUL, BIN_NE_LOOSE, BIN_NE_STRICT, BIN_SUB,
     CODE_CACHE_ABI_VER_V1, CODE_CACHE_KBC_VER_V1, CodeCacheKey, CodeImage,
     CompiledFunc, DeoptCategory, DeoptExitDesc, DeoptReason, ExecFrame,
-    NativeExitKind, NativeExitState, OsrEntryPlan, RealmBinding, RecoveredExecFrame,
-    ScriptValue, SharedCodeCache, TieringController,
+    NativeExitKind, NativeExitState,
+    OP_BINARY, OP_CHECK_TDZ, OP_CLOSE_UPVALS, OP_JUMP, OP_JUMP_IF_FALSE,
+    OP_JUMP_IF_TRUE, OP_LOAD_BOOL, OP_LOAD_CONST, OP_LOAD_INT, OP_LOAD_NULL,
+    OP_LOAD_UNDEF, OP_LOAD_UNINIT, OP_LOOP_BACKEDGE, OP_MOVE, OP_NOP, OP_RETURN,
+    OP_UNARY,
+    OsrEntryPlan, RealmBinding, RecoveredExecFrame,
+    ScriptValue, SharedCodeCache, TAG_STRING, TieringController,
+    UN_NEG, UN_NOT, UN_POS,
     build_osr_entry_plan, compute_code_digest, compute_func_unit_hash,
     reconstruct_exec_frame, validate_osr_entry,
 }
@@ -51,6 +59,88 @@ pub struct BaselineCompileStats {
 pub struct BaselineCompileOutput {
     pub image: CodeImage,
     pub stats: BaselineCompileStats,
+}
+
+fn is_baseline_op_supported(ins: x.script.Instr, constants: []ScriptValue, is_arm64: bool) -> bool {
+    let op = ins.op
+    if op == OP_NOP || op == OP_LOAD_UNDEF || op == OP_LOAD_NULL || op == OP_LOAD_UNINIT ||
+        op == OP_LOAD_BOOL || op == OP_LOAD_INT || op == OP_MOVE || op == OP_JUMP ||
+        op == OP_LOOP_BACKEDGE || op == OP_JUMP_IF_FALSE || op == OP_JUMP_IF_TRUE ||
+        op == OP_RETURN || op == OP_CHECK_TDZ || op == OP_CLOSE_UPVALS {
+        return true
+    }
+    if op == OP_LOAD_CONST {
+        if ins.imm < 0 || ins.imm >= constants.len() {
+            return false
+        }
+        return constants[ins.imm].tag != TAG_STRING
+    }
+    if op == OP_UNARY {
+        let uop = ins.imm as u16
+        return uop == UN_POS || uop == UN_NEG || uop == UN_NOT
+    }
+    if op == OP_BINARY {
+        let bop = ins.imm as u16
+        if bop == BIN_ADD || bop == BIN_SUB || bop == BIN_MUL ||
+            bop == BIN_LT || bop == BIN_LE || bop == BIN_GT || bop == BIN_GE ||
+            bop == BIN_EQ_STRICT || bop == BIN_NE_STRICT || bop == BIN_EQ_LOOSE || bop == BIN_NE_LOOSE {
+            return true
+        }
+        if is_arm64 && (bop == BIN_DIV || bop == BIN_MOD) {
+            return true
+        }
+        return false
+    }
+    return false
+}
+
+/// Returns `true` if every instruction in `[start_pc..=end_pc]` is natively
+/// supported by the Tier-1 Baseline JIT for `target` without immediate fallback.
+pub fn can_compile_baseline_range(
+    func: CompiledFunc,
+    constants: []ScriptValue,
+    start_pc: i64,
+    end_pc: i64,
+    target: Target,
+) -> bool {
+    if func.is_async || func.is_generator || func.is_derived_ctor {
+        return false
+    }
+    let code = func.code.as_slice()
+    let n = code.len()
+    let rcount = func.reg_count as i64
+    if n <= 0 || n > T1_MAX_INSNS || rcount <= 0 {
+        return false
+    }
+    if start_pc < 0 || end_pc < start_pc || end_pc >= n {
+        return false
+    }
+    let is_arm64 = target == Target.AArch64Darwin || target == Target.AArch64Linux
+    let mut pc = start_pc
+    while pc <= end_pc {
+        if !is_baseline_op_supported(code[pc], constants, is_arm64) {
+            return false
+        }
+        pc += 1
+    }
+    return true
+}
+
+/// Returns `true` if the entire `func` is eligible for Tier-1 Baseline JIT
+/// compilation at function entry (`entry_pc = 0`).
+pub fn can_compile_baseline_func(
+    func: CompiledFunc,
+    constants: []ScriptValue,
+    target: Target,
+) -> bool {
+    if func.uses_arguments || func.upvals.len() > 0 {
+        return false
+    }
+    let n = func.code.len()
+    if n <= 0 || n > T1_MAX_INSNS {
+        return false
+    }
+    return can_compile_baseline_range(func, constants, 0, n - 1, target)
 }
 
 /// Compile a verified `CompiledFunc` into a Realm-independent `CodeImage` for

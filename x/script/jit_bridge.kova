@@ -1,0 +1,852 @@
+//! Live Tiering & W^X Execution Bridge for `RegisterVm` (package `x.script`).
+//!
+//! Keeps `package x.script` strictly acyclic (ZERO dependency on `x.isa`,
+//! `x.script.jit`, or `x.script.jit.optimizing`) while enabling:
+//! - Lazy zero-overhead cold startup (`WxExecPool` performs 0 `mmap`s and
+//!   allocates 0 bytes until the first hot function/loop crosses T1 admission).
+//! - Pluggable stateless `JitCompiler` trait implemented by `x.script.jit.engine`.
+//! - Guaranteed `RealmBinding` pin/unbind lifecycle via `defer` on every exit path.
+//! - Zero-leak `Drop` reclamation of all W^X slabs and `SharedCodeCache` entries.
+//! - Safe Multi-Realm `SharedJitStore` sharing via O(1) ownership handoff.
+
+package x.script
+
+import code_cache
+import deopt
+import feedback
+import opcode
+import osr
+import runtime_contract
+import value
+import std.collections.{Vec}
+
+pub const BRIDGE_DEFAULT_SLAB_BYTES: i64 = 262144
+pub const BRIDGE_MAX_SLAB_BYTES: i64 = 4 * 1024 * 1024
+pub const BRIDGE_ABI_VERSION: i64 = 1
+pub const BRIDGE_SV_SIZE: i64 = 16
+pub const BRIDGE_SEMANTICS_TS_V1: u64 = 0x5453323032360001
+
+extern "C" fn memcpy(dst: *mut u8, src: *const u8, count: usize) -> *mut u8
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+extern "C" fn mmap(addr: usize, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> i64
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+extern "C" fn munmap(addr: usize, len: usize) -> i32
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+extern "C" fn getpagesize() -> i32
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+extern "C" fn pthread_jit_write_protect_supported_np() -> i32
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+extern "C" fn pthread_jit_write_protect_np(enabled: i32) -> void
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+extern "C" fn sys_icache_invalidate(start: *mut void, len: usize) -> void
+
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+extern "C" fn mmap(addr: usize, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> i64
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+extern "C" fn munmap(addr: usize, len: usize) -> i32
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+extern "C" fn mprotect(addr: usize, len: usize, prot: i32) -> i32
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+extern "C" fn getpagesize() -> i32
+@cfg(target_os: "linux", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+extern "C" fn __clear_cache(begin: *mut void, end: *mut void) -> void
+
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+extern "C" fn VirtualAlloc(addr: usize, size: usize, allocation_type: u32, protect: u32) -> usize
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+extern "C" fn VirtualFree(addr: usize, size: usize, free_type: u32) -> i32
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+extern "C" fn VirtualProtect(addr: usize, size: usize, protect: u32, old: usize) -> i32
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+extern "C" fn GetCurrentProcess() -> usize
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+extern "C" fn FlushInstructionCache(process: usize, base: usize, size: usize) -> i32
+
+// ============================================================================
+// Telemetry & Compiler Hook Contract (Zero Heap Allocation)
+// ============================================================================
+
+@derive(BitwiseCopy)
+pub struct JitMetrics {
+    pub t1_compiles: i64,
+    pub t1_osr_compiles: i64,
+    pub t1_native_entries: i64,
+    pub t1_osr_entries: i64,
+    pub t1_deopts: i64,
+    pub t1_fuel_exits: i64,
+    pub t1_interrupt_exits: i64,
+    pub t1_fallback_exits: i64,
+    pub t2_compiles: i64,
+    pub t2_pea_scalar_replaced: i64,
+    pub t2_hot_allocs: i64,
+    pub t2_code_bytes: i64,
+    pub code_cache_hits: i64,
+    pub code_cache_misses: i64,
+    pub wx_slab_allocs: i64,
+}
+
+impl JitMetrics {
+    @no_suspend
+    pub fn zero() -> JitMetrics {
+        return JitMetrics {
+            t1_compiles: 0,
+            t1_osr_compiles: 0,
+            t1_native_entries: 0,
+            t1_osr_entries: 0,
+            t1_deopts: 0,
+            t1_fuel_exits: 0,
+            t1_interrupt_exits: 0,
+            t1_fallback_exits: 0,
+            t2_compiles: 0,
+            t2_pea_scalar_replaced: 0,
+            t2_hot_allocs: 0,
+            t2_code_bytes: 0,
+            code_cache_hits: 0,
+            code_cache_misses: 0,
+            wx_slab_allocs: 0,
+        }
+    }
+}
+
+@derive(BitwiseCopy)
+pub struct JitT2Summary {
+    pub compiled: bool,
+    pub nodes: i64,
+    pub pea_scalar_replaced: i64,
+    pub hot_allocs: i64,
+    pub code_bytes: i64,
+}
+
+impl JitT2Summary {
+    @no_suspend
+    pub fn failed() -> JitT2Summary {
+        return JitT2Summary {
+            compiled: false,
+            nodes: 0,
+            pea_scalar_replaced: 0,
+            hot_allocs: 0,
+            code_bytes: 0,
+        }
+    }
+}
+
+pub type JitHostTargetFn = @no_suspend fn() -> u32
+pub type JitCanCompileFuncFn = @no_suspend fn(CompiledFunc, []ScriptValue) -> bool
+pub type JitCanCompileOsrFn = @no_suspend fn(CompiledFunc, []ScriptValue, i64, i64) -> bool
+pub type JitCompileT1Fn = @no_suspend fn(CompiledFunc, u32, []ScriptValue, u64, i64, bool) -> Option[CodeImage]
+pub type JitCompileT2Fn = @no_suspend fn(CompiledFunc, []ScriptValue, u32, []ArithFeedback, []PropFeedback) -> JitT2Summary
+
+/// Zero-allocation stateless compiler hook table installed by `x.script.jit.engine`.
+@derive(BitwiseCopy)
+pub struct JitCompilerHooks {
+    pub host_target_id: JitHostTargetFn,
+    pub can_compile_t1_func: JitCanCompileFuncFn,
+    pub can_compile_t1_osr: JitCanCompileOsrFn,
+    pub compile_t1: JitCompileT1Fn,
+    pub compile_t2_analyze: JitCompileT2Fn,
+}
+
+// ============================================================================
+// Exact `@repr(.c)` ABI Mirror (matches `x.script.jit.runtime_abi` byte-for-byte)
+// ============================================================================
+
+@repr(.c)
+@derive(BitwiseCopy)
+struct BridgeExitOut {
+    exit_kind: i64,
+    exit_pc: i64,
+    deopt_reason: i64,
+    exit_id: i64,
+    ret_header: u64,
+    ret_payload: i64,
+}
+
+impl BridgeExitOut {
+    @no_suspend
+    fn empty() -> BridgeExitOut {
+        return BridgeExitOut {
+            exit_kind: 7,
+            exit_pc: 0,
+            deopt_reason: 0,
+            exit_id: 0,
+            ret_header: 0,
+            ret_payload: 0,
+        }
+    }
+
+    @no_suspend
+    fn decode_return_value(self) -> ScriptValue {
+        let aux = (self.ret_header & 0xffffffff) as u32
+        let extra = ((self.ret_header >> 32) & 0xffff) as u16
+        let tag = ((self.ret_header >> 48) & 0xff) as u8
+        let flags = ((self.ret_header >> 56) & 0xff) as u8
+        return ScriptValue {
+            tag: tag,
+            flags: flags,
+            extra: extra,
+            aux: aux,
+            payload: self.ret_payload,
+        }
+    }
+
+    @no_suspend
+    fn to_native_exit_state(self, remaining_fuel: i64) -> NativeExitState {
+        return NativeExitState {
+            kind: NativeExitKind.from_abi_code(self.exit_kind),
+            kbc_pc: self.exit_pc,
+            deopt_reason: DeoptReason.from_abi_code(self.deopt_reason),
+            exit_id: self.exit_id as u32,
+            return_val: self.decode_return_value(),
+            remaining_fuel: remaining_fuel,
+        }
+    }
+}
+
+@repr(.c)
+@derive(BitwiseCopy)
+struct BridgeFrameCtx {
+    abi_version: i64,
+    regs_ptr: u64,
+    regs_len: i64,
+    consts_ptr: u64,
+    consts_len: i64,
+    fuel_ptr: u64,
+    interrupt_ptr: u64,
+    ic_ptr: u64,
+    realm_ptr: u64,
+    exit_out_ptr: u64,
+}
+
+@no_suspend
+pub fn verify_bridge_abi_layout() -> bool {
+    let sv = ScriptValue { tag: TAG_INT, flags: 0x12, extra: 0x3456, aux: 0x789abcde, payload: 0x1122334455667788 }
+    let sv_base = unsafe { builtin.addr(&sv) } as i64
+    let sv_w0 = unsafe { ptr_load[i64](sv_base, 0) }
+    let sv_w1 = unsafe { ptr_load[u64](sv_base, 1) }
+    let expected_w1: u64 = 0x789abcdeu64 | (0x3456u64 << 32) | ((TAG_INT as u64) << 48) | (0x12u64 << 56)
+    if sv_w0 != 0x1122334455667788 || sv_w1 != expected_w1 {
+        return false
+    }
+    let mut ex = BridgeExitOut.empty()
+    ex.exit_kind = 11
+    ex.exit_pc = 22
+    ex.deopt_reason = 33
+    ex.exit_id = 44
+    ex.ret_header = 55
+    ex.ret_payload = 66
+    let ep = unsafe { builtin.addr(&ex) } as i64
+    if unsafe { ptr_load[i64](ep, 0) } != 11 { return false }
+    if unsafe { ptr_load[i64](ep, 1) } != 22 { return false }
+    if unsafe { ptr_load[i64](ep, 2) } != 33 { return false }
+    if unsafe { ptr_load[i64](ep, 3) } != 44 { return false }
+    if unsafe { ptr_load[u64](ep, 4) } != 55 { return false }
+    if unsafe { ptr_load[i64](ep, 5) } != 66 { return false }
+
+    let ctx = BridgeFrameCtx {
+        abi_version: BRIDGE_ABI_VERSION,
+        regs_ptr: 101,
+        regs_len: 102,
+        consts_ptr: 103,
+        consts_len: 104,
+        fuel_ptr: 105,
+        interrupt_ptr: 106,
+        ic_ptr: 107,
+        realm_ptr: 108,
+        exit_out_ptr: 109,
+    }
+    let cp = unsafe { builtin.addr(&ctx) } as i64
+    if unsafe { ptr_load[i64](cp, 0) } != BRIDGE_ABI_VERSION { return false }
+    if unsafe { ptr_load[u64](cp, 1) } != 101 { return false }
+    if unsafe { ptr_load[i64](cp, 2) } != 102 { return false }
+    if unsafe { ptr_load[u64](cp, 3) } != 103 { return false }
+    if unsafe { ptr_load[i64](cp, 4) } != 104 { return false }
+    if unsafe { ptr_load[u64](cp, 5) } != 105 { return false }
+    if unsafe { ptr_load[u64](cp, 6) } != 106 { return false }
+    if unsafe { ptr_load[u64](cp, 7) } != 107 { return false }
+    if unsafe { ptr_load[u64](cp, 8) } != 108 { return false }
+    if unsafe { ptr_load[u64](cp, 9) } != 109 { return false }
+    return true
+}
+
+@no_suspend
+fn call_bridge_native_entry(exec_addr: u64, ctx_ptr: i64) -> i64 {
+    let raw = unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](exec_addr)) }
+    let entry = unsafe { builtin.bitcast[extern "C" fn(i64) -> i64](raw) }
+    return unsafe { entry(ctx_ptr) }
+}
+
+// ============================================================================
+// Lazy Page-Granular W^X Executable Pool (0 mmap & 0 alloc until first publish)
+// ============================================================================
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+fn bridge_wx_page_size() -> i64 {
+    let sz = unsafe { getpagesize() } as i64
+    return if sz >= 4096 && sz <= 65536 { sz } else { 0 }
+}
+
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+fn bridge_wx_page_size() -> i64 {
+    let sz = unsafe { getpagesize() } as i64
+    return if sz >= 4096 && sz <= 65536 { sz } else { 0 }
+}
+
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+fn bridge_wx_page_size() -> i64 {
+    return 4096
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+fn bridge_wx_alloc(bytes: i64) -> u64 {
+    if unsafe { pthread_jit_write_protect_supported_np() } == 0 {
+        return 0
+    }
+    let raw = unsafe { mmap(0, builtin.lossy_to[usize](bytes), 7, 6146, -1, 0) }
+    if raw == -1 || raw == 0 {
+        return 0
+    }
+    unsafe { pthread_jit_write_protect_np(1) }
+    return builtin.lossy_to[u64](raw)
+}
+
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+fn bridge_wx_alloc(bytes: i64) -> u64 {
+    let raw = unsafe { mmap(0, builtin.lossy_to[usize](bytes), 3, 34, -1, 0) }
+    if raw == -1 || raw == 0 {
+        return 0
+    }
+    return builtin.lossy_to[u64](raw)
+}
+
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+fn bridge_wx_alloc(bytes: i64) -> u64 {
+    let raw = unsafe { VirtualAlloc(0, builtin.lossy_to[usize](bytes), 12288, 4) }
+    return builtin.lossy_to[u64](raw)
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+fn bridge_wx_publish_copy(dest: u64, src_bytes: []u8, _page_bytes: i64) -> bool {
+    let count = src_bytes.len()
+    let dst = unsafe { ptr.from_addr[*mut u8](builtin.lossy_to[usize](dest)) }
+    let src = unsafe { ptr.from_addr[*const u8](builtin.addr(src_bytes.as_ptr())) }
+    unsafe { pthread_jit_write_protect_np(0) }
+    let _ = unsafe { memcpy(dst, src, builtin.lossy_to[usize](count)) }
+    unsafe { pthread_jit_write_protect_np(1) }
+    let start_void = unsafe { ptr.from_addr[*mut void](builtin.lossy_to[usize](dest)) }
+    unsafe { sys_icache_invalidate(start_void, builtin.lossy_to[usize](count)) }
+    return true
+}
+
+@cfg(target_os: "linux", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+fn bridge_wx_sync_icache(dest: u64, count: i64) -> void {
+    let begin = unsafe { ptr.from_addr[*mut void](builtin.lossy_to[usize](dest)) }
+    let end = unsafe { ptr.from_addr[*mut void](builtin.lossy_to[usize](dest + builtin.lossy_to[u64](count))) }
+    unsafe { __clear_cache(begin, end) }
+}
+
+@cfg(target_os: "linux", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+fn bridge_wx_sync_icache(_dest: u64, _count: i64) -> void {}
+
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+fn bridge_wx_publish_copy(dest: u64, src_bytes: []u8, page_bytes: i64) -> bool {
+    let count = src_bytes.len()
+    if unsafe { mprotect(builtin.lossy_to[usize](dest), builtin.lossy_to[usize](page_bytes), 3) } != 0 {
+        return false
+    }
+    let dst = unsafe { ptr.from_addr[*mut u8](builtin.lossy_to[usize](dest)) }
+    let src = unsafe { ptr.from_addr[*const u8](builtin.addr(src_bytes.as_ptr())) }
+    let _ = unsafe { memcpy(dst, src, builtin.lossy_to[usize](count)) }
+    if unsafe { mprotect(builtin.lossy_to[usize](dest), builtin.lossy_to[usize](page_bytes), 5) } != 0 {
+        return false
+    }
+    bridge_wx_sync_icache(dest, count)
+    return true
+}
+
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+fn bridge_wx_publish_copy(dest: u64, src_bytes: []u8, page_bytes: i64) -> bool {
+    let count = src_bytes.len()
+    let mut old: u32 = 0
+    if unsafe { VirtualProtect(builtin.lossy_to[usize](dest), builtin.lossy_to[usize](page_bytes), 4, builtin.addr(&old)) } == 0 {
+        return false
+    }
+    let dst = unsafe { ptr.from_addr[*mut u8](builtin.lossy_to[usize](dest)) }
+    let src = unsafe { ptr.from_addr[*const u8](builtin.addr(src_bytes.as_ptr())) }
+    let _ = unsafe { memcpy(dst, src, builtin.lossy_to[usize](count)) }
+    if unsafe { VirtualProtect(builtin.lossy_to[usize](dest), builtin.lossy_to[usize](page_bytes), 32, builtin.addr(&old)) } == 0 {
+        return false
+    }
+    let _ = unsafe { FlushInstructionCache(GetCurrentProcess(), builtin.lossy_to[usize](dest), builtin.lossy_to[usize](count)) }
+    return true
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+fn bridge_wx_free(base: u64, bytes: i64) -> void {
+    if base != 0 && bytes > 0 {
+        let _ = unsafe { munmap(builtin.lossy_to[usize](base), builtin.lossy_to[usize](bytes)) }
+    }
+}
+
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+fn bridge_wx_free(base: u64, bytes: i64) -> void {
+    if base != 0 && bytes > 0 {
+        let _ = unsafe { munmap(builtin.lossy_to[usize](base), builtin.lossy_to[usize](bytes)) }
+    }
+}
+
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+fn bridge_wx_free(base: u64, _bytes: i64) -> void {
+    if base != 0 {
+        let _ = unsafe { VirtualFree(builtin.lossy_to[usize](base), 0, 32768) }
+    }
+}
+
+@derive(BitwiseCopy)
+pub struct WxPoolSlot {
+    pub slab_id: u64,
+    pub slot_index: i64,
+    pub generation: u64,
+    pub address: u64,
+    pub code_len: i64,
+    pub run_bytes: i64,
+}
+
+@derive(BitwiseCopy)
+struct WxPoolSlotMeta {
+    occupied: bool,
+    start_page: i64,
+    page_count: i64,
+    generation: u64,
+}
+
+/// Lazy W^X executable slab pool owned by `SharedJitStore`.
+/// Performs ZERO OS mmaps and ZERO heap allocations until first `publish`.
+pub struct WxExecPool {
+    pub capacity_bytes: i64,
+    pub slab_id: u64,
+    pub base_addr: u64,
+    pub mapped_bytes: i64,
+    pub page_size: i64,
+    pub page_count: i64,
+    pub used_bytes: i64,
+    pub next_generation: u64,
+    pub denied: bool,
+    page_used: Vec[u8],
+    slots: Vec[WxPoolSlotMeta],
+}
+
+impl WxExecPool {
+    @no_suspend
+    pub fn new_lazy(capacity_bytes: i64) -> WxExecPool {
+        let cap = if capacity_bytes <= 0 {
+            BRIDGE_DEFAULT_SLAB_BYTES
+        } else if capacity_bytes > BRIDGE_MAX_SLAB_BYTES {
+            BRIDGE_MAX_SLAB_BYTES
+        } else {
+            capacity_bytes
+        }
+        return WxExecPool {
+            capacity_bytes: cap,
+            slab_id: 0,
+            base_addr: 0,
+            mapped_bytes: 0,
+            page_size: 0,
+            page_count: 0,
+            used_bytes: 0,
+            next_generation: 1,
+            denied: false,
+            page_used: Vec[u8].with_capacity(0),
+            slots: Vec[WxPoolSlotMeta].with_capacity(0),
+        }
+    }
+
+    @no_suspend
+    pub fn is_mapped(self) -> bool {
+        return self.base_addr != 0
+    }
+
+    fn ensure_mapped(mut self) -> bool {
+        if self.denied {
+            return false
+        }
+        if self.base_addr != 0 {
+            return true
+        }
+        let ps = bridge_wx_page_size()
+        if ps <= 0 {
+            self.denied = true
+            return false
+        }
+        let pcount = (self.capacity_bytes + ps - 1) / ps
+        let mbytes = pcount * ps
+        let base = bridge_wx_alloc(mbytes)
+        if base == 0 {
+            self.denied = true
+            return false
+        }
+        self.page_used = Vec[u8].with_capacity(pcount)
+        let mut i: i64 = 0
+        while i < pcount {
+            self.page_used.push(0)
+            i += 1
+        }
+        let raw_id = unsafe { keel_resource_next_incarnation() }
+        self.slab_id = if raw_id == 0 { 1 } else { raw_id }
+        self.base_addr = base
+        self.mapped_bytes = mbytes
+        self.page_size = ps
+        self.page_count = pcount
+        return true
+    }
+
+    fn find_free_pages(self, needed: i64) -> Option[i64] {
+        let mut start: i64 = 0
+        while start + needed <= self.page_count {
+            let mut ok = true
+            let mut off: i64 = 0
+            while off < needed {
+                if self.page_used.iter_get(start + off) != 0 {
+                    ok = false
+                    break
+                }
+                off += 1
+            }
+            if ok {
+                return Some(start)
+            }
+            start += 1
+        }
+        return None
+    }
+
+    pub fn publish(mut self, code_bytes: []u8) -> Option[WxPoolSlot] {
+        let len = code_bytes.len()
+        if len <= 0 || !self.ensure_mapped() {
+            return None
+        }
+        let needed = (len + self.page_size - 1) / self.page_size
+        let run_bytes = needed * self.page_size
+        let Some(start_page) = self.find_free_pages(needed) else {
+            return None
+        }
+        let dest = self.base_addr + ((start_page * self.page_size) as u64)
+        if !bridge_wx_publish_copy(dest, code_bytes, run_bytes) {
+            self.denied = true
+            return None
+        }
+        let mut i: i64 = 0
+        while i < needed {
+            let _ = self.page_used.set(start_page + i, 1)
+            i += 1
+        }
+        let gen = self.next_generation
+        self.next_generation += 1
+        let meta = WxPoolSlotMeta {
+            occupied: true,
+            start_page: start_page,
+            page_count: needed,
+            generation: gen,
+        }
+        let mut slot_idx: i64 = -1
+        let mut si: i64 = 0
+        while si < self.slots.len() {
+            if !self.slots.iter_get(si).occupied {
+                let _ = self.slots.set(si, meta)
+                slot_idx = si
+                break
+            }
+            si += 1
+        }
+        if slot_idx < 0 {
+            slot_idx = self.slots.len()
+            self.slots.push(meta)
+        }
+        self.used_bytes += run_bytes
+        return Some(WxPoolSlot {
+            slab_id: self.slab_id,
+            slot_index: slot_idx,
+            generation: gen,
+            address: dest,
+            code_len: len,
+            run_bytes: run_bytes,
+        })
+    }
+
+    pub fn reclaim_slot_checked(mut self, slab_id: u64, slot_index: i64, generation: u64) -> bool {
+        if slab_id == 0 || slab_id != self.slab_id {
+            return false
+        }
+        if slot_index < 0 || slot_index >= self.slots.len() {
+            return false
+        }
+        let st = self.slots.iter_get(slot_index)
+        if !st.occupied || st.generation != generation {
+            return false
+        }
+        let mut i: i64 = 0
+        while i < st.page_count {
+            let _ = self.page_used.set(st.start_page + i, 0)
+            i += 1
+        }
+        let run_bytes = st.page_count * self.page_size
+        self.used_bytes -= run_bytes
+        if self.used_bytes < 0 {
+            self.used_bytes = 0
+        }
+        let _ = self.slots.set(slot_index, WxPoolSlotMeta {
+            occupied: false,
+            start_page: 0,
+            page_count: 0,
+            generation: st.generation,
+        })
+        return true
+    }
+
+    pub fn destroy(mut self) -> void {
+        if self.base_addr != 0 {
+            bridge_wx_free(self.base_addr, self.mapped_bytes)
+            self.base_addr = 0
+            self.mapped_bytes = 0
+            self.used_bytes = 0
+            self.page_count = 0
+        }
+    }
+}
+
+impl Drop for WxExecPool {
+    fn drop(move mut self) -> void {
+        self.destroy()
+    }
+}
+
+// ============================================================================
+// SharedJitStore: Shared CodeCache + Lazy W^X Pool + Telemetry (Multi-Realm)
+// ============================================================================
+
+pub struct SharedJitStore {
+    pub cache: SharedCodeCache,
+    pub pool: WxExecPool,
+    pub metrics: JitMetrics,
+    pub abi_verified: bool,
+}
+
+impl SharedJitStore {
+    @no_suspend
+    pub fn new_lazy(max_cache_bytes: i64, slab_capacity_bytes: i64) -> SharedJitStore {
+        return SharedJitStore {
+            cache: SharedCodeCache.new(max_cache_bytes),
+            pool: WxExecPool.new_lazy(slab_capacity_bytes),
+            metrics: JitMetrics.zero(),
+            abi_verified: false,
+        }
+    }
+
+    @no_suspend
+    pub fn new_default() -> SharedJitStore {
+        return SharedJitStore.new_lazy(CODE_CACHE_DEFAULT_MAX_BYTES, BRIDGE_DEFAULT_SLAB_BYTES)
+    }
+
+    pub fn reclaim_retired(mut self) -> void {
+        let retired = self.cache.take_retired_slots()
+        let mut i: i64 = 0
+        while i < retired.len() {
+            let rs = retired.iter_get(i)
+            let _ = self.pool.reclaim_slot_checked(rs.slab_id, rs.slot_index, rs.generation)
+            i += 1
+        }
+    }
+
+    /// Publish an immutable, Realm-independent `CodeImage` into the lazy W^X pool
+    /// and insert it into `SharedCodeCache`, reclaiming any LRU-evicted slots.
+    pub fn publish_and_cache(mut self, move in_img: CodeImage) -> Option[i64] {
+        let mut img = move in_img
+        if img.contains_realm_pointers || img.code_bytes.len() <= 0 {
+            return None
+        }
+        let was_mapped = self.pool.is_mapped()
+        let Some(published) = self.pool.publish(img.code_bytes.as_slice()) else {
+            return None
+        }
+        if !was_mapped && self.pool.is_mapped() {
+            self.metrics.wx_slab_allocs += 1
+        }
+        let meta_bytes = img.compute_metadata_bytes()
+        img.exec_addr = published.address
+        img.exec_len = published.code_len
+        img.exec_slab_id = published.slab_id
+        img.exec_slot_index = published.slot_index
+        img.exec_generation = published.generation
+        img.total_charged_bytes = published.run_bytes + meta_bytes
+
+        let idx = match self.cache.insert(move img) {
+            Ok(i) => i,
+            Err(_) => {
+                let _ = self.pool.reclaim_slot_checked(published.slab_id, published.slot_index, published.generation)
+                return None
+            },
+        }
+        self.reclaim_retired()
+        return Some(idx)
+    }
+
+    /// Pin a shared `CodeImage` for `realm_id`, execute it natively in place, and
+    /// unconditionally unbind via `defer` on every exit path.
+    pub fn invoke_bound_in_place(
+        mut self,
+        entry_idx: i64,
+        realm_id: u64,
+        regs_ptr: u64,
+        regs_len: i64,
+        consts_ptr: u64,
+        consts_len: i64,
+        fuel_ptr: u64,
+        interrupt_ptr: u64,
+        ic_ptr: u64,
+        ic_len: i64,
+        realm_ptr: u64,
+    ) -> Option[NativeExitState] {
+        if !self.abi_verified {
+            if !verify_bridge_abi_layout() {
+                return None
+            }
+            self.abi_verified = true
+        }
+        let Some(binding) = self.cache.bind_for_realm(
+            entry_idx,
+            realm_id,
+            consts_ptr,
+            consts_len,
+            ic_ptr,
+            ic_len,
+            fuel_ptr,
+            interrupt_ptr,
+            realm_ptr,
+        ) else {
+            return None
+        }
+        defer {
+            let _ = self.cache.unbind_for_realm(binding)
+        }
+        if binding.exec_addr == 0 {
+            return None
+        }
+        let mut exit_out = BridgeExitOut.empty()
+        let exit_out_ptr = builtin.lossy_to[u64](unsafe { builtin.addr(&exit_out) })
+        let ctx = BridgeFrameCtx {
+            abi_version: BRIDGE_ABI_VERSION,
+            regs_ptr: regs_ptr,
+            regs_len: regs_len,
+            consts_ptr: binding.consts_ptr,
+            consts_len: binding.consts_len,
+            fuel_ptr: binding.fuel_ptr,
+            interrupt_ptr: binding.interrupt_ptr,
+            ic_ptr: binding.ic_ptr,
+            realm_ptr: binding.realm_ptr,
+            exit_out_ptr: exit_out_ptr,
+        }
+        let ctx_ptr = unsafe { builtin.addr(&ctx) } as i64
+        let _ret_kind = call_bridge_native_entry(binding.exec_addr, ctx_ptr)
+        let remaining_fuel = unsafe { ptr_load[i64](builtin.lossy_to[i64](fuel_ptr), 0) }
+        return Some(exit_out.to_native_exit_state(remaining_fuel))
+    }
+
+    pub fn shutdown(mut self) -> void {
+        let retired = self.cache.retire_all()
+        let mut i: i64 = 0
+        while i < retired.len() {
+            let rs = retired.iter_get(i)
+            let _ = self.pool.reclaim_slot_checked(rs.slab_id, rs.slot_index, rs.generation)
+            i += 1
+        }
+        self.pool.destroy()
+    }
+}
+
+impl Drop for SharedJitStore {
+    fn drop(move mut self) -> void {
+        self.shutdown()
+    }
+}
+
+// ============================================================================
+// Per-VM Region Link Sidecar (tracks T1/OSR/T2 status per (mod, func, entry_pc))
+// ============================================================================
+
+@derive(BitwiseCopy)
+pub struct JitRegionLink {
+    pub mod_idx: u32,
+    pub func_idx: u32,
+    pub entry_pc: i64,
+    pub backedge_pc: i64,
+    pub is_osr: bool,
+    pub region_id: i64,
+    pub unit_hash: u64,
+    pub cache_entry_idx: i64,
+    pub cache_image_id: u64,
+    pub backoff_remaining: i64,
+    pub backoff_step: i64,
+    pub t1_unsupported: bool,
+    pub t2_attempted: bool,
+    pub t2_compiled: bool,
+}

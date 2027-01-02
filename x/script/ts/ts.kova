@@ -13,10 +13,12 @@ import regexp
 import semantics
 
 import x.script.{
-    FrozenModule, HostCallback, LangSemantics, Realm, RegisterVm, SandboxLimits, ScriptError,
-    ScriptModule, ScriptValue, copy_frozen_module, freeze_module,
+    FrozenModule, HostCallback, JitMetrics, LangSemantics, Realm, RegisterVm,
+    SandboxLimits, ScriptError, ScriptModule, ScriptValue, SharedJitStore, TierPolicy,
+    copy_frozen_module, freeze_module,
     m1_decode_verify_and_install_kbc1, m1_gc_safepoint, m1_verify_and_install_module,
 }
+import x.script.jit.engine.{graal_jit_hooks}
 import std.bytes.{ByteSize, Bytes}
 import std.collections.{Vec}
 import std.err.{TrapInfo, isolate}
@@ -57,7 +59,8 @@ impl TsRuntime {
                 Ok(_) => {
                     realm.configure_arena_budget(arena, arena_budget_bytes)
                     let lang: dyn LangSemantics = TsSemantics { dummy: 0 }
-                    let vm = RegisterVm.create(move realm, lang)
+                    let mut vm = RegisterVm.create(move realm, lang)
+                    vm.install_jit_compiler(graal_jit_hooks())
                     Ok(TsRuntime { string_arena: arena, vm: move vm })
                 },
                 Err(err) => Err(copy_error(err)),
@@ -206,6 +209,27 @@ impl TsRuntime {
         }
     }
 
+    pub fn set_tier_policy(mut self, policy: TierPolicy) -> void {
+        self.vm.set_tier_policy(policy)
+    }
+
+    pub fn set_t2_enabled(mut self, enabled: bool) -> void {
+        self.vm.set_t2_enabled(enabled)
+    }
+
+    @no_suspend
+    pub fn jit_metrics(self) -> JitMetrics {
+        return self.vm.jit_metrics()
+    }
+
+    pub fn attach_jit_store(mut self, move store: SharedJitStore) -> Option[SharedJitStore] {
+        return self.vm.attach_jit_store(move store)
+    }
+
+    pub fn detach_jit_store(mut self) -> Option[SharedJitStore] {
+        return self.vm.detach_jit_store()
+    }
+
     pub fn collect_gc(mut self) -> i64 {
         let empty = Vec[ScriptValue].new()
         return self.vm.realm.collect_gc(empty)
@@ -221,6 +245,80 @@ impl TsRuntime {
     fn destroy_vm_only(move self) -> void {
         let TsRuntime { string_arena: _arena, vm: vm } = move self
         let _drop_vm = move vm
+    }
+}
+
+/// Multi-Realm shared Tiered JIT Engine owning a single `SharedJitStore`
+/// (`SharedCodeCache` + lazy `WxExecPool`) reused safely across independent `TsRuntime` Realms.
+pub struct ScriptEngine {
+    jit_store_slot: Vec[SharedJitStore],
+}
+
+impl ScriptEngine {
+    pub fn create() -> ScriptEngine {
+        let mut slot = Vec[SharedJitStore].with_capacity(1)
+        slot.push(SharedJitStore.new_default())
+        return ScriptEngine { jit_store_slot: move slot }
+    }
+
+    pub fn with_caps(max_cache_bytes: i64, slab_capacity_bytes: i64) -> ScriptEngine {
+        let mut slot = Vec[SharedJitStore].with_capacity(1)
+        slot.push(SharedJitStore.new_lazy(max_cache_bytes, slab_capacity_bytes))
+        return ScriptEngine { jit_store_slot: move slot }
+    }
+
+    pub fn eval_in(mut self, mut rt: TsRuntime, code: String) -> Result[ScriptValue, ScriptError] {
+        let Some(shared) = self.jit_store_slot.pop() else {
+            return rt.eval(code)
+        }
+        let prev = rt.attach_jit_store(move shared)
+        let res = rt.eval(code)
+        if let Some(move returned) = rt.detach_jit_store() {
+            self.jit_store_slot.push(move returned)
+        }
+        match move prev {
+            Some(move p) => { let _ = rt.attach_jit_store(move p) },
+            None => {},
+        }
+        return res
+    }
+
+    pub fn eval_frozen_in(mut self, mut rt: TsRuntime, move frozen: FrozenModule) -> Result[ScriptValue, ScriptError] {
+        let Some(shared) = self.jit_store_slot.pop() else {
+            return rt.eval_frozen_module(move frozen)
+        }
+        let prev = rt.attach_jit_store(move shared)
+        let res = rt.eval_frozen_module(move frozen)
+        if let Some(move returned) = rt.detach_jit_store() {
+            self.jit_store_slot.push(move returned)
+        }
+        match move prev {
+            Some(move p) => { let _ = rt.attach_jit_store(move p) },
+            None => {},
+        }
+        return res
+    }
+
+    @no_suspend
+    pub fn metrics(self) -> JitMetrics {
+        if self.jit_store_slot.len() == 0 {
+            return JitMetrics.zero()
+        }
+        return self.jit_store_slot.as_slice()[0].metrics
+    }
+
+    @no_suspend
+    pub fn code_cache_len(self) -> i64 {
+        if self.jit_store_slot.len() == 0 {
+            return 0
+        }
+        return self.jit_store_slot.as_slice()[0].cache.len()
+    }
+
+    pub fn destroy(move mut self) -> void {
+        if let Some(mut s) = self.jit_store_slot.pop() {
+            s.shutdown()
+        }
     }
 }
 
